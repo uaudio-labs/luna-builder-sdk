@@ -10,7 +10,7 @@
  * const t = await luna.sessions.createFromTemplate({ templatePackageUid: uid, name: 'Song' });
  */
 import type { Client } from '../client/client';
-import { derived, type Prop, type WritableProp } from '../store/prop';
+import { derived, writable, type Prop, type WritableProp } from '../store/prop';
 import { RequestTimeout } from '../wire/errors';
 import { Collection } from './collection';
 import { Node } from './node';
@@ -64,6 +64,9 @@ export function normalizePackageUid(uid: string | undefined | null): string {
   return typeof uid === 'string' ? uid.replaceAll('-', '').toLowerCase() : '';
 }
 
+/** What LUNA's `focused_session` reads with no session open (fact 245). */
+const NO_SESSION_UID = '00000000000000000000000000000000';
+
 /** A session uid as LUNA writes them: a v4 UUID without dashes. */
 function newSessionUid(): string {
   const uuid = globalThis.crypto?.randomUUID?.()
@@ -77,8 +80,11 @@ function newSessionUid(): string {
 export class Sessions extends Node {
   /** Open sessions. */
   readonly items: Collection<Session>;
-  /** Uid of the focused session, writable. */
-  readonly focusedUid: WritableProp<string>;
+  /**
+   * Uid of the focused session, writable; `null` when no session is open (LUNA reports 32
+   * zeros then, fact 245).
+   */
+  readonly focusedUid: WritableProp<string | null>;
   /** The focused Session object, when it is among the open ones. */
   readonly focused: Prop<Session | undefined>;
 
@@ -88,7 +94,11 @@ export class Sessions extends Node {
   constructor(client: Client) {
     super(client, '/sessions');
     this.items = new Collection<Session>(client, '/sessions', (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
-    this.focusedUid = this.writableProp<string>('focused_session');
+    const rawFocus = this.writableProp<string | null>('focused_session');
+    this.focusedUid = writable(
+      derived<string | null>([rawFocus], () => (rawFocus.value === NO_SESSION_UID ? null : rawFocus.value)),
+      (uid) => rawFocus.set(uid),
+    );
     this.focused = derived([this.focusedUid, this.items], () => {
       const uid = this.focusedUid.value;
       return uid ? this.items.byId(uid) : undefined;
@@ -108,10 +118,22 @@ export class Sessions extends Node {
         await Promise.all(this.items.items.map((s) => this.readHeader(s)));
         this.items.onChange(() => {
           for (const s of this.items.items) void this.readHeader(s);
+          this.refreshFocus();
         });
       });
     }
     return this.readyPromise;
+  }
+
+  /**
+   * LUNA does not push `focused_session` when a session is loaded over the focused one (fact
+   * 245), so `focusedUid` would keep naming the closed session and `focused` would read
+   * `undefined`. When the list changes and `focusedUid` is not in it, read it again.
+   */
+  private refreshFocus(): void {
+    const uid = this.focusedUid.value;
+    if (!uid || this.items.byId(uid)) return;
+    void this.client.store.load(`${this.path}/focused_session`).catch(() => undefined);
   }
 
   private readonly headers = new WeakSet<Session>();

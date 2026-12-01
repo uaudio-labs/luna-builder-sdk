@@ -38,8 +38,9 @@ from.
    drag (LUNA splits or trims the clip beneath, fact 119), `seg.crossfade(next, ...)` /
    `seg.removeCrossfade(next)` at an edit (fact 117). Clip verbs for the rest:
    `setFadeIn`/`setFadeOut`/`removeFadeIn`/`removeFadeOut`, `split`, `slip`, `setMuted`,
-   `trim`; `session.setFadeCurve(fades, ...)`; `lane.heal`/`addFades`/`deleteFades` (§5-7).
-   Each resolves once LUNA shows the change; do not post raw commands for these.
+   `trim` (check a grow with `clip.sourceRangeAt()` first: LUNA refuses a trim past the
+   file, fact 77); `session.setFadeCurve(fades, ...)`; `lane.heal`/`addFades`/`deleteFades`
+   (§5-7). Each resolves once LUNA shows the change; do not post raw commands for these.
 6. **Interaction** (§8): hit-test the model, one edit in flight, keep a drag's preview until
    its result is painted, keep the view's start as a tick, and draw pointers as SVG images
    (inside LUNA `w-resize`/`e-resize` show nothing, fact 118).

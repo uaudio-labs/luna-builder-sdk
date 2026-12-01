@@ -1,6 +1,6 @@
 /**
  * Live lane for clip and fade editing (fact 117), checked through the compiled clips LUNA
- * publishes (fact 116).
+ * publishes (fact 116), and for trimming (fact 77).
  *
  * Needs LUNA on 4718 with a session open and an audio track with an active playlist, on a
  * LUNA that reports fades on compiled clips. It uploads a file, edits past the end of the
@@ -150,5 +150,38 @@ describe.skipIf(!live)('live: clip and fade editing', () => {
     await wait('batch fades', () => ours().length > 0 && ours().every((s) => s.fadeIn.value && s.fadeOut.value));
     await lane.deleteFades(base, end);
     await wait('fades gone', () => ours().every((s) => !s.fadeIn.value && !s.fadeOut.value));
+  });
+  it('trims both edges, after a Clear too, and maps source time as LUNA does (fact 77)', async () => {
+    const at = base + 64 * B; // clear of the other tests' clips
+    const clip = await insert(at, at + 4 * B, 1e9, 'SDK trim');
+    const range = (from: number, to: number) => clip.sourceRangeAt(from, to);
+    const close = (actual: number | undefined, expected: number) => expect(Math.abs((actual ?? NaN) - expected)).toBeLessThan(1e6);
+
+    // Shorter and longer at each edge; the source offsets follow, as sourceRangeAt predicts.
+    for (const [from, to] of [[at + B, at + 3 * B], [at - B, at + 5 * B]] as const) {
+      const want = await range(from, to);
+      await clip.trim(from, to);
+      close(clip.sourceStart.value, want.sourceStartNs);
+      close(clip.sourceStop.value, want.sourceStopNs);
+    }
+
+    // A Clear over the clip's start moves its source start with it.
+    const before = clip.sourceStart.value!;
+    await session.context.select({ focus: 'timeline', startTick: at - B, stopTick: at, trackUids: [lane.trackUid.value!], playlistUids: [lane.id] });
+    await session.context.clear();
+    await wait('cleared start', () => clip.start.value === at);
+    close(clip.sourceStart.value, before + (t.seconds(at) - t.seconds(at - B)) * 1e9);
+    await clip.trim(at - B, at + 5 * B);
+    close(clip.sourceStart.value, before);
+
+    // Past the file's start, or start not before stop: refused whole, nothing changes.
+    const fileStart = t.tickAtSeconds(t.seconds(at - B) - before / 1e9);
+    const tooEarly = fileStart - B;
+    expect((await range(tooEarly, at + 5 * B)).sourceStartNs).toBeLessThan(0);
+    const snapshot = [clip.start.value, clip.stop.value, clip.sourceStart.value, clip.sourceStop.value];
+    await expect(clip.trim(tooEarly, at + 5 * B)).rejects.toMatchObject({ code: 'uasrv.invalid_value' });
+    await expect(clip.trim(at, at)).rejects.toMatchObject({ code: 'uasrv.invalid_value' });
+    await sleep(300);
+    expect([clip.start.value, clip.stop.value, clip.sourceStart.value, clip.sourceStop.value]).toEqual(snapshot);
   });
 });

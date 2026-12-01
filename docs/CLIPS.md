@@ -123,6 +123,13 @@ await lane.deleteFades(startTick, stopTick);
 - `lane.heal(start, stop)` joins pieces that carry on in their source. `stop` is
   **inclusive**: a clip starting exactly at `stop` that continues the same audio is joined
   too.
+- `clip.trim(start, stop)` moves either edge, shorter or longer, in one undo step;
+  `sourceStart`/`sourceStop` follow (a Clear or split that cuts a clip's start moves its
+  `sourceStart` too). LUNA refuses the whole trim (`uasrv.invalid_value`, nothing changes) when
+  the new bounds need audio before the start or past the end of the file, or start is not
+  before stop. A trim tool checks first: `await clip.sourceRangeAt(start, stop)` maps the ticks
+  to source nanoseconds as LUNA does, through the clip's warps and past its edges; compare with
+  `0` and the source's `length` (fact 77).
 - `clip.slip(byNs)`: positive moves the audio later (an earlier part of the file plays at the
   clip start). The step is one engine sample. Only on the track's active playlist; a slip past
   the start of the file is refused, past its end LUNA ignores it (`no_effect`).

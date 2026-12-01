@@ -273,7 +273,9 @@ The page cannot write to disk by path. To produce a file:
 - Ask the user where with `luna.gui.chooseSavePath({ extensions: ['wav'] })`. It returns a
   path, or `undefined` if they cancel.
 - Give that path to an engine command that writes files, such as a render:
-  `session.bounce({ ..., outputPaths: [path] })`.
+  `session.bounce({ ..., outputPaths: [path] })`, or `session.bounceMain({ outputPath: path,
+  range })` for the main bus. Renders write 32-bit float WAV at the engine's sample rate; LUNA
+  has no option for MP3, another rate or bit depth (fact 252).
 
 To keep small settings or remembered paths, use `session.storage`, not files.
 

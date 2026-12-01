@@ -9,9 +9,33 @@ import { Control } from './control';
 export class Controls extends Collection<Control> {
   private readonly named = new Map<string, Control>();
 
-  /** @internal */
-  constructor(client: Client, path: string) {
+  /**
+   * @internal `onLoad` runs once, the first time the folder is loaded or watched: an effect
+   * slot starts following its plugin then (see `Effect.controls`).
+   */
+  constructor(client: Client, path: string, private onLoad?: () => void) {
     super(client, path, (childPath) => new Control(client, childPath), { levels: 2, commands: false, flatvalue: true });
+  }
+
+  override load(): Promise<void> {
+    this.firstLoad();
+    return super.load();
+  }
+
+  override reload(): Promise<void> {
+    this.firstLoad();
+    return super.reload();
+  }
+
+  override watch(options: { recursive?: boolean } = {}): ReturnType<Collection<Control>['watch']> {
+    this.firstLoad();
+    return super.watch(options);
+  }
+
+  private firstLoad(): void {
+    const hook = this.onLoad;
+    this.onLoad = undefined;
+    hook?.();
   }
 
   /**

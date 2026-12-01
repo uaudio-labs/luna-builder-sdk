@@ -86,10 +86,11 @@ export class AddOn extends Node {
    */
   readonly runHidden: Prop<boolean>;
   /**
-   * The manifest's `unload_on_close`: `false` unless it says `true`. With `true` LUNA unloads
-   * the page when the Add On is closed and loads it fresh when it is opened again, instead of
-   * keeping it running hidden. Meaningful for `'window'`, `'browser'` and `'editor'`.
-   * `undefined` on a LUNA older than the property.
+   * Whether closing the Add On unloads its page (`unload_on_close`): LUNA then loads it fresh
+   * when it is opened again, instead of keeping it running hidden. The manifest's value, else
+   * LUNA's default: `true` unless the Add On sets `run_hidden` (LUNA 3.1.2 and earlier:
+   * `false`). Meaningful for `'window'`, `'browser'` and `'editor'`. `undefined` on a LUNA
+   * older than the property.
    */
   readonly unloadOnClose: Prop<boolean>;
   /** The manifest's `manufacturer`, or `''` when it has none. */

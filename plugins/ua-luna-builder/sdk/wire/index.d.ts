@@ -422,11 +422,26 @@ interface MockEngineOptions {
      * whose Auto Gain feature is off, where the node does not exist (fact 191).
      */
     autoGain?: boolean;
+    /**
+     * Hold a session's pushes while a batch transaction is open on it and deliver them at the
+     * commit (or abort), as LUNA does (fact 74). Default `false`: pushes arrive at once. Turn it
+     * on to test code that must not wait for a push inside `session.transaction()`. The mock does
+     * not roll state back on an abort; reads answer the new state throughout.
+     */
+    holdBatchPushes?: boolean;
+    /**
+     * How long after a touch is released LUNA records the touch's undo entry (`undo_uid` moves),
+     * in ms. LUNA takes about 100 ms (fact 251); the default `0` records it at once so tests stay
+     * fast. Set it to test code that must not undo before the entry exists.
+     */
+    undoEntryDelayMs?: number;
 }
 declare class MockEngine {
     private readonly nodes;
     private readonly ports;
     private readonly faults;
+    /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
+    private readonly sessionUidsUsed;
     private pendingDeliveries;
     private settleWaiters;
     /** Every request any port made, oldest first. Useful for asserting what a model did. */
@@ -448,6 +463,17 @@ declare class MockEngine {
         contextType: string;
     }[];
     private readonly compiledClipFades;
+    private readonly holdBatchPushes;
+    private readonly undoEntryDelayMs;
+    /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
+    private readonly undoStacks;
+    /** Control values when a touch began, by control path. */
+    private readonly touchStarts;
+    private undoSerial;
+    /** Open transactions per session uid, oldest first: `true` for continuous (fact 249). */
+    private readonly openTransactions;
+    /** Pushes held per session uid while a batch transaction is open on it (fact 74). */
+    private readonly heldPushes;
     /** Per playlist path: published compiled-clip node names by start tick, and the next name. */
     private readonly compiled;
     constructor(options?: MockEngineOptions);
@@ -811,6 +837,22 @@ declare class MockEngine {
     addNode(path: string, spec?: MockNodeSpec): void;
     /** Remove a node and its subtree. Pushes `removed` to subscribers. */
     removeNode(path: string): void;
+    /**
+     * Load session `uid` over the focused one, as LUNA does (fact 245): the old session goes with
+     * one `removed` per node (deepest first; LUNA's order is not measured), the new one is added,
+     * and `focused_session` changes with no push.
+     *
+     * @example
+     * engine.addSession('big', { tracks: ['Vox', 'Bass'] });
+     * engine.loadOver('small', { tracks: ['Keys'] });
+     * await engine.settled();
+     * await luna.settled();
+     * luna.sessions.focused.value?.uid; // 'small'
+     */
+    loadOver(uid: string, options?: {
+        tracks?: string[];
+        name?: string;
+    }): void;
     /** Engine-side property change: updates the tree and pushes to every subscribed port. */
     setValue(nodePath: string, property: string, value: unknown): void;
     /**
@@ -847,7 +889,6 @@ declare class MockEngine {
     private fadeRows;
     /** Create or update a fade row the way `set_fade` does: shape only for a new one (fact 117). */
     private putFade;
-    /** The tick `seconds` after `tick` through the tempo map. */
     private tickAfter;
     /** Seconds at `tick`, integrating the session's tempo map (constant tempo between events). */
     private secondsAt;
@@ -902,6 +943,12 @@ declare class MockEngine {
      * (each with `outputs/main/controls/{gain,pan,mute}`, `controls/solo`, a meter and one
      * playlist), and the session-level commands the SDK uses.
      */
+    /**
+     * A uid for a new session: `s<n>` after the sessions open now, skipping any uid a session has
+     * had before. LUNA's are fresh uuids, so a client never sees a closed session's uid come back
+     * (a reused one would leave its cached Session, with the old name and package, in place).
+     */
+    newSessionUid(): string;
     addSession(uid: string, options?: {
         tracks?: string[];
         name?: string;
@@ -1117,8 +1164,7 @@ declare class MockEngine {
     private describe;
     /**
      * A plugin parameter's `real_value` wants a float literal (fact 142): a bare whole number is
-     * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`; the mock cannot
-     * address a control's `value` property, which it reads as the `/value` suffix.) The mock sees
+     * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`.) The mock sees
      * payload objects, so a `FloatLiteral` stands for the literal and a plain integer for the bare
      * token. Throws for a write to refuse.
      */
@@ -1175,7 +1221,16 @@ declare class MockEngine {
     }[]): number[];
     private recordRowId;
     private post;
+    private static readonly CONTROL_VIEWS;
+    private controlViews;
+    private recordUndo;
+    private publishUndo;
+    /** The undo entries of a session, oldest first, as uids. */
+    undoEntries(sessionUid: string): string[];
+    /** The number of transactions open on a session: one a client left open stays (fact 249). */
+    transactionsOpen(sessionUid: string): number;
     private push;
+    private maybeSettled;
 }
 /** One client connection to a {@link MockEngine}. */
 declare class MockPort implements Port {

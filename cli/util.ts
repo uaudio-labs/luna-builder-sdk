@@ -630,7 +630,8 @@ export function readManifest(dir: string): { manifest: Manifest; entries: Manife
       if (e[k] === undefined ? canBeWindow : typeof e[k] !== 'number') problems.push(`${where}: "${k}" must be a number${canBeWindow ? '' : ' when present'}`);
     }
     if ((e.html ? 1 : 0) + (e.url ? 1 : 0) !== 1) problems.push(`${where}: exactly one of "html" or "url" is required`);
-    if (e.html && !existsSync(join(dir, e.html))) problems.push(`${where}: html file not found: ${e.html}`);
+    // LUNA loads "index.html?page=x" as index.html with the query on its URL: only the file must exist.
+    if (e.html && !existsSync(join(dir, e.html.split(/[?#]/)[0]!))) problems.push(`${where}: html file not found: ${e.html}`);
     if (e.target !== undefined && !['window', 'app', 'page', 'browser', 'editor'].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
     if (e.targets !== undefined) {
       if (!Array.isArray(e.targets) || !e.targets.length) problems.push(`${where}: "targets" must be a non-empty array`);

@@ -29,9 +29,11 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 ## Sessions
 
 - List, open and create sessions, and follow the focused one.
-- Read the session's name, undo state and change count; undo, redo and save.
+- Read the session's name, undo state (with the newest entry's uid) and change count; undo and
+  redo, resolving once the restored values are in the model; save.
 - Group many edits into one undo step with `session.transaction()`, or a live gesture with
-  `{ continuous: true }`.
+  `{ continuous: true }`; a transaction is aborted when its page goes away, and
+  `session.abortTransaction()` ends one another client left open.
 - List recent sessions in the workspace, also as a live list that marks the open ones
   (`luna.workspace.recentList`).
 - Wait for a session to open (`luna.session({ wait: true })`), with a timeout instead of a hang.
@@ -57,10 +59,13 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Draw a smooth playback clock (`Luna.bindClock`) and format time as bar|beat, min:sec or a
   time signature.
 - Write varispeed (`transport.tempoPercent`) and the solo mode.
+- Scroll LUNA's timeline to bring a position into view (`session.context.reveal`).
 
 ## Tracks, buses and mixing
 
 - List tracks in order, the master bus and aux buses; find the track the user is working on.
+- Follow the track or bus LUNA has focused, with no fallback when nothing is focused
+  (`session.focusedChannel`).
 - List tracks and buses together in LUNA's order, and reorder them.
 - Create and delete tracks and buses; creating one hands back the new track or bus.
 - Folder tracks: create summing or container folders, create tracks inside a folder, move
@@ -100,6 +105,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Insert, trim, move, split, slip, mute, duplicate, heal and delete clips, each one undo step;
   inserting hands back the new clip, and can set its layer, what its length follows on a tempo
   change, its time-stretch algorithm, or copy another clip.
+- Map a clip's timeline positions to its source file, past its edges too, to see how far a
+  trim can go (`clip.sourceRangeAt()`).
 - Compiled clips: what each lane actually plays once overlapping clips are resolved.
 - Fades and crossfades on audio clips, with fade shapes and curves.
 - Take lanes: make new playlists and switch the active one.
@@ -107,6 +114,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Point LUNA's selection at a range of tracks on the timeline (`session.selectTimeline`) and
   select all of it, cut, copy, paste, clear or duplicate it as LUNA's own keys do.
 - Warp markers: list, set and delete a clip's markers, and remove its time stretch.
+- Follow and set LUNA's selection grouping (`context.selectionGrouping`).
 - Move clips to another track.
 - Delete playlist versions, or a track's unused ones.
 
@@ -154,6 +162,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Devices' inputs and outputs as live lists, with whether each input is in use.
 - Hold an input's live analysis (level, tempo, instrument, stereo) and read its result.
 - Auto Gain: start and stop it on tracks and follow its progress.
+- Check a track is ready to record: its input and MIDI input errors and MIDI input source.
 - Read the active audio engine.
 
 ## Effects and plugins
@@ -161,7 +170,9 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - List installed plugins, find them by name or category, and query LUNA for search text,
   categories, favorites and what a given slot accepts.
 - Insert a plugin, clear a slot and bypass it.
-- Read and write a plugin's parameters as controls.
+- Insert plugins on many tracks or buses as one undo step and wait until all have loaded
+  (`session.insertPlugins()`).
+- Read and write a plugin's parameters as controls, following undo and redo of a plugin load.
 - Open and close a plugin's window in LUNA, and follow whether it is open.
 - Power an insert on or off, and move or copy one with its state to another slot.
 - Read a plugin's format, and helpers for insert slots and LUNA's own extensions.
@@ -218,7 +229,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 ## Bounce and export
 
-- Bounce channels over a range, or run LUNA's main-bus export.
+- Bounce channels over a range, bounce the main bus over a range to a WAV file of your own
+  (`session.bounceMain()`), or run LUNA's export of the whole session.
 - Follow a render's progress, wait for it, and abort or delete it.
 
 ## Storage and secrets
@@ -257,7 +269,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - `show_with_session` windows whose size and open state are saved with each session, and
   app Add Ons a session keeps and reopens with.
 - Windows of a fixed size (`fixed_size`), pages that keep running while hidden
-  (`run_hidden`), and pages unloaded when closed (`unload_on_close`).
+  (`run_hidden`), and pages unloaded when closed (`unload_on_close`, which new Add Ons
+  declare and LUNA now defaults to unless `run_hidden`).
 - Showcase categories (`categories`), checked against `Luna.ADD_ON_CATEGORIES`, with
   `Luna.suggestAddOnCategories()` guessing them from a description.
 - Servers an Add On may reach (`network`), allowed by the user and read back as
@@ -276,7 +289,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 ## Testing
 
 - `Luna.MockEngine`, an in-memory LUNA for fast unit tests, with the requests, touches and
-  transactions it saw.
+  transactions it saw, pushes held inside a batch transaction as LUNA does (`holdBatchPushes`),
+  and an undo stack that records control writes after LUNA's delay (`undoEntryDelayMs`).
 - Inject failures and engine-side changes, and wait deterministically for pushes and
   notifications.
 - Run a served page headless and check what it renders, on LUNA or the mock, with screenshots
@@ -291,6 +305,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - `test`: run an Add On's tests.
 - `install`: link an Add On into LUNA's Add Ons folder.
 - `pack`: build a `.lunaaddon` file to share, leaving out sources and build files.
+- Listing screenshot (`"screenshot"` in the manifest), made by `pack` when missing.
 - `probe`: check a served page in headless Chrome.
 - `doctor`: check the setup and print the SDK version.
 - `tree`: print or snapshot the shape of LUNA's nodes.

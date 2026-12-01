@@ -18,6 +18,7 @@ import { Context } from './context';
 import type { Note } from './midi';
 import { Node } from './node';
 import { midiByte, requireTick, settle } from './settle';
+import type { Musical } from './musical';
 import type { TransactionMode } from './session';
 
 /**
@@ -56,7 +57,7 @@ export class Playlist extends Node {
   private contextView: Context | undefined;
 
   /** @internal */
-  constructor(client: Client, path: string, sessionUid: string, transactionMode?: () => TransactionMode | undefined) {
+  constructor(client: Client, path: string, sessionUid: string, transactionMode?: () => TransactionMode | undefined, musical?: () => Musical) {
 
     super(client, path);
     this.uid = this.prop<string>('uid');
@@ -65,7 +66,7 @@ export class Playlist extends Node {
     this.version = this.prop<number>('version');
     this.stemFormat = this.prop<string>('stem_format');
     this.frozen = this.prop<boolean>('frozen');
-    this.clips = new Collection<Clip>(client, `${path}/clips`, (p) => new Clip(client, p, sessionUid, transactionMode, () => this.clips), { levels: 2, commands: false, flatvalue: true });
+    this.clips = new Collection<Clip>(client, `${path}/clips`, (p) => new Clip(client, p, sessionUid, transactionMode, () => this.clips, musical), { levels: 2, commands: false, flatvalue: true });
     this.compiledClips = new CompiledClips(client, `${path}/compiled_clips`, () => this.property<boolean>('enable_compiled_clips').set(true));
     this.sessionUid = sessionUid;
     this.transactionMode = transactionMode;

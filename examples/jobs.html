@@ -23,7 +23,8 @@
 </style>
 <h1>Bounce and export</h1>
 <p>Pick channels and a bar range, then bounce them through LUNA's render engine, or run
-LUNA's own main-bus export. Renders are objects under <code>/renders</code> with live state
+LUNA's own export of the whole session's main bus (an MP3; it takes no range, so for a range of
+the main bus to a file use <code>session.bounceMain()</code>, fact 252). Renders are objects under <code>/renders</code> with live state
 and progress (fact 44), so every render — including ones started in LUNA itself — appears in
 the table, and any of them can be aborted or deleted from here.</p>
 <p>A bounce without output paths adds its audio to the session as new sources. An offline
@@ -37,7 +38,7 @@ render reports no time remaining, because it runs faster than real time.</p>
   <label>To bar <input id="toBar" type="number" value="9" min="2"></label>
   <label><input id="realtime" type="checkbox"> real time</label>
   <button id="bounce" disabled>Bounce channels</button>
-  <button id="export" disabled>Export main bus</button>
+  <button id="export" disabled>Export whole session</button>
 </div>
 <h2>Renders</h2>
 <table>
@@ -180,10 +181,10 @@ $('bounce').onclick = async () => {
 
 $('export').onclick = async () => {
   try {
+    // LUNA's export renders the whole session, whatever the range (fact 252).
     const { render, file } = await session.exportMain({
       name: $('name').value || 'Export',
       realTime: $('realtime').checked,
-      range: range(),
     });
     await track(render, () => (file ? `file: ${file}` : 'exported'));
   } catch (err) { fail(err); }

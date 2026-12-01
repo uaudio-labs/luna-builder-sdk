@@ -1,11 +1,12 @@
 /** `ua-builder pack` zips the Add On folder into a `.lunaaddon`, leaving dotfiles and OS metadata out. */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isBuildOnly, isJunk, pack } from '../../cli/pack';
-import { bundlePath, parseArgs } from '../../cli/util';
+import { bundlePath, parseArgs, type Args } from '../../cli/util';
 import { crc32, createZip } from '../../cli/zip';
 import { quietly, removeTemps, scaffold } from '../helpers/cli';
 
@@ -46,6 +47,16 @@ async function builtTypeScript(): Promise<{ parent: string; dir: string }> {
 
 beforeAll(() => {
   if (!bundlePath()) throw new Error('run "npm run build" first: the scaffold vendors dist/luna.global.js');
+});
+
+// pack makes a missing screenshot with `ua-builder probe`; stand in for it, so no Chrome is needed.
+const probeRun = vi.hoisted(() => vi.fn());
+vi.mock('../../cli/probe', () => ({ probe: probeRun }));
+beforeEach(() => {
+  probeRun.mockReset().mockImplementation(async (args: Args) => {
+    writeFileSync(String(args.flags['screenshot']), 'png');
+    return 0;
+  });
 });
 
 afterEach(removeTemps);
@@ -136,6 +147,85 @@ describe('ua-builder pack', () => {
     expect(code, log).toBe(0);
     expect(log).toMatch(/warning: index.html: <script type="module" src="main.js"> is a module script, which LUNA on Windows will not run/);
     expect(log).not.toContain('gone.js');
+  });
+
+  it('makes a missing screenshot on the mock engine, names it in manifest.json and packs it', async () => {
+    const { parent, dir } = await scaffold();
+    const out = join(parent, 'demo.lunaaddon');
+    const { result: code, out: log } = await quietly(() => pack(parseArgs([dir, '--out', out])));
+
+    expect(code, log).toBe(0);
+    expect(probeRun).toHaveBeenCalledOnce();
+    const args = probeRun.mock.calls[0]![0] as Args;
+    expect(args.positional[0]).toBe(pathToFileURL(join(dir, 'index.html')).href);
+    expect(args.flags['mock']).toBe(true);
+    expect(args.flags['screenshot']).toBe(join(dir, 'screenshot.png'));
+    expect(readFileSync(join(dir, 'manifest.json'), 'utf8')).toMatch(/\n {4}"screenshot": "screenshot.png"\n\}\n$/);
+    const zip = readZip(readFileSync(out));
+    expect(zip.get('demo/screenshot.png')?.toString()).toBe('png');
+    expect(JSON.parse(zip.get('demo/manifest.json')!.toString()).screenshot).toBe('screenshot.png');
+    expect(log).toContain('Made screenshot.png with the page on the mock engine');
+
+    await quietly(() => pack(parseArgs([dir, '--out', out])));
+    expect(probeRun, 'an existing screenshot is kept').toHaveBeenCalledOnce();
+  });
+
+  it('keeps the screenshot the manifest names, and makes it again once the file is gone', async () => {
+    const { parent, dir } = await scaffold();
+    mkdirSync(join(dir, 'shots'));
+    writeFileSync(join(dir, 'shots', 'mine.png'), 'mine');
+    const manifest = join(dir, 'manifest.json');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"html"', '"screenshot": "shots/mine.png",\n    "html"'));
+    const out = join(parent, 'demo.lunaaddon');
+
+    expect((await quietly(() => pack(parseArgs([dir, '--out', out])))).result).toBe(0);
+    expect(probeRun).not.toHaveBeenCalled();
+    expect(readZip(readFileSync(out)).get('demo/shots/mine.png')?.toString()).toBe('mine');
+
+    rmSync(join(dir, 'shots', 'mine.png'));
+    expect((await quietly(() => pack(parseArgs([dir, '--out', out])))).result).toBe(0);
+    expect((probeRun.mock.calls[0]![0] as Args).flags['screenshot']).toBe(join(dir, 'shots', 'mine.png'));
+  });
+
+  it('names a screenshot per Add On in the add_ons shape', async () => {
+    const { parent, dir } = await scaffold();
+    const manifest = join(dir, 'manifest.json');
+    const entry = JSON.parse(readFileSync(manifest, 'utf8'));
+    writeFileSync(manifest, JSON.stringify({ add_ons: [entry, { ...entry, id: `${entry.id}.two` }] }, null, 2));
+
+    expect((await quietly(() => pack(parseArgs([dir, '--out', join(parent, 'demo.lunaaddon')])))).result).toBe(0);
+    const written = JSON.parse(readFileSync(manifest, 'utf8'));
+    expect(written.add_ons.map((e: { screenshot: string }) => e.screenshot)).toEqual([`screenshot-${entry.id}.png`, `screenshot-${entry.id}.two.png`]);
+    for (const e of written.add_ons) expect(existsSync(join(dir, e.screenshot))).toBe(true);
+  });
+
+  it('packs without a screenshot when one cannot be made, warning how to add one', async () => {
+    probeRun.mockResolvedValue(1);
+    const { parent, dir } = await scaffold();
+    const before = readFileSync(join(dir, 'manifest.json'), 'utf8');
+    const out = join(parent, 'demo.lunaaddon');
+    const { result: code, out: log } = await quietly(() => pack(parseArgs([dir, '--out', out])));
+
+    expect(code, log).toBe(0);
+    expect(log).toContain('no screenshot, and one could not be made');
+    expect(log).toContain('"screenshot": "screenshot.png"');
+    expect(existsSync(out)).toBe(true);
+    expect(readZip(readFileSync(out)).has('demo/screenshot.png')).toBe(false);
+    expect(readFileSync(join(dir, 'manifest.json'), 'utf8'), 'manifest left as it was').toBe(before);
+  });
+
+  it('refuses a screenshot path outside the Add On folder', async () => {
+    const { parent, dir } = await scaffold();
+    const manifest = join(dir, 'manifest.json');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('"html"', '"screenshot": "../outside.png",\n    "html"'));
+    const out = join(parent, 'demo.lunaaddon');
+    const { result: code, out: log } = await quietly(() => pack(parseArgs([dir, '--out', out])));
+
+    expect(code).toBe(1);
+    expect(log).toContain('"screenshot" must be a path inside the Add On folder');
+    expect(probeRun).not.toHaveBeenCalled();
+    expect(existsSync(join(parent, 'outside.png'))).toBe(false);
+    expect(existsSync(out)).toBe(false);
   });
 
   it('ships src/ when the Add On has no build step', async () => {

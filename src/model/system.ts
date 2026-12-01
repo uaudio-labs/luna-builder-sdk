@@ -320,6 +320,9 @@ export class Render extends Node {
   readonly totalSamples: Prop<number | undefined>;
   /** 0..1, ready for a `<progress>` element. */
   readonly progress: Prop<number>;
+  /** How the render ended, once {@link follow} saw it: kept after LUNA drops the node (fact 44). */
+  private ended: { state: string; error: string | null } | undefined;
+  private stopFollowing: (() => void) | undefined;
 
   /** @internal */
   constructor(client: Client, path: string) {
@@ -342,12 +345,51 @@ export class Render extends Node {
   }
 
   /**
+   * @internal Follow `/renders` from now until this render ends, and keep how it ended, so
+   * {@link done} still knows after LUNA drops a short render's node (fact 44). `session.bounce()`,
+   * `bounceMain()` and `exportMain()` call it before the render can finish.
+   */
+  async follow(): Promise<void> {
+    if (this.stopFollowing || this.ended) return;
+    const watch = this.client.store.watch('/renders', { recursive: true, load: false });
+    const terminal = new Set(['completed', 'aborted', 'failed']);
+    let error: string | null = null;
+    const off = this.client.store.onEvent((e) => {
+      if (e.path === `${this.path}/error_message` && typeof e.data === 'string') error = e.data;
+      if (e.path === `${this.path}/state` && typeof e.data === 'string' && terminal.has(e.data)) {
+        this.ended ??= { state: e.data, error: error ?? this.errorMessage.value ?? null };
+        queueMicrotask(() => this.stopFollowing?.());
+      }
+      if (e.operation === 'removed' && (e.path === this.path || e.path === '/renders')) queueMicrotask(() => this.stopFollowing?.());
+    }) as () => void;
+    const timer = setTimeout(() => this.stopFollowing?.(), 60 * 60_000);
+    (timer as { unref?: () => void }).unref?.();
+    this.stopFollowing = () => {
+      clearTimeout(timer);
+      off();
+      watch.release();
+      this.stopFollowing = undefined;
+    };
+    await watch.ready;
+  }
+
+  /**
    * Resolve when the render completes; reject when it is aborted, fails, or the engine
-   * removes the node before it was seen to finish. A short offline render can finish and
-   * vanish before anything observes it (fact 44), which surfaces as a `removed` rejection
-   * even though the output was written.
+   * removes the node before it was seen to finish. A render from `session.bounce()`,
+   * `bounceMain()` or `exportMain()` is followed from its start, so even a short one that LUNA
+   * drops at once (fact 44) resolves; one found another way (`luna.renders`) is followed only
+   * from this call, and can still reject with `removed` though its output was written.
+   *
+   * @example
+   * const { render } = await session.bounceMain({ outputPath, range });
+   * await render.done();
    */
   done(timeoutMs = 10 * 60_000): Promise<void> {
+    const ended = this.ended;
+    if (ended) {
+      if (ended.state === 'completed') return Promise.resolve();
+      return Promise.reject(new UAError(ended.state, `render ${this.name.value ?? this.id} ${ended.state}${ended.error ? `: ${ended.error}` : ''}`, { path: this.path }));
+    }
     // Pushes only reach subscribed paths (fact 34), and nothing else here necessarily
     // watches `/renders`, so this owns a subscription for as long as it waits. Recursive,
     // because it needs both this node's `state` and its removal from the folder.
@@ -379,6 +421,9 @@ export class Render extends Node {
         if (settle()) return;
         if (!(renders.value ?? []).includes(this.id)) {
           finish();
+          // Seen to end by follow() before the node went (fact 44).
+          if (this.ended?.state === 'completed') return resolve();
+          if (this.ended) return reject(new UAError(this.ended.state, `render ${this.name.value ?? this.id} ${this.ended.state}${this.ended.error ? `: ${this.ended.error}` : ''}`, { path: this.path }));
           reject(new UAError('removed', `render ${this.id} was removed before it was seen to finish`, { path: this.path }));
         }
       });

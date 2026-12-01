@@ -109,7 +109,8 @@ close(): Promise<void>;
 forget(nodePath): void;
 ```
 
-Drop a subtree from the mirror (after a `removed`, or when a view is disposed).
+Drop a subtree from the mirror (after a `removed`, or when a view is disposed). Costs the
+size of the subtree, not of the mirror.
 
 #### Parameters
 
@@ -269,6 +270,27 @@ sent, for a value whose wire form differs, such as a number that must go as a fl
 #### Returns
 
 `Promise`\<`void`\>
+
+***
+
+### wasRead()
+
+```ts
+wasRead(nodePath): boolean;
+```
+
+True once a read reply (of the node or of a folder above it) carried `nodePath`'s
+properties: all of them are known, unlike after a push of one.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `nodePath` | `string` |
+
+#### Returns
+
+`boolean`
 
 ***
 

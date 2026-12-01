@@ -63,6 +63,63 @@ describe('Session.focusedTrack', () => {
   });
 });
 
+describe('Session.focusedChannel', () => {
+  it('is the focused track or bus, with no fallback', async () => {
+    const { engine, luna, session } = await connected();
+    const main = '/sessions/abc/contexts/main';
+    // Nothing focused: undefined, even with a selection and visible tracks.
+    engine.setValue(main, 'selection_tracks', ['Keys']);
+    await engine.settled();
+    expect(session.focusedChannel.value).toBeUndefined();
+
+    engine.setValue(main, 'last_selected_track', 'Bass');
+    await engine.settled();
+    expect(session.focusedChannel.value).toBe(session.tracks.byId('Bass'));
+
+    engine.setValue(main, 'last_selected_track', 'master_abc');
+    await engine.settled();
+    expect(session.focusedChannel.value).toBe(session.master);
+    expect(session.focusedChannel.value).toBeInstanceOf(Luna.Bus);
+
+    // A uid that names no channel is not focus.
+    engine.setValue(main, 'last_selected_track', 'nope');
+    await engine.settled();
+    expect(session.focusedChannel.value).toBeUndefined();
+    await luna.close();
+  });
+
+  it('keeps the focus when the selection is cleared (fact 248)', async () => {
+    const { engine, luna, session } = await connected();
+    const main = '/sessions/abc/contexts/main';
+    engine.setValue(main, 'last_selected_track', 'Keys');
+    engine.setValue(main, 'selection_tracks', ['Keys']);
+    await engine.settled();
+    engine.setValue(main, 'selection_tracks', null);
+    await engine.settled();
+    expect(session.focusedChannel.value?.id).toBe('Keys');
+    await luna.close();
+  });
+
+  it('notifies when the focus moves, and goes undefined when the channel is deleted', async () => {
+    const { engine, luna, session } = await connected();
+    const main = '/sessions/abc/contexts/main';
+    const seen: (string | undefined)[] = [];
+    session.focusedChannel.onChange(() => seen.push(session.focusedChannel.value?.id));
+
+    engine.setValue(main, 'last_selected_track', 'Keys');
+    await engine.settled();
+    await luna.settled();
+    engine.setValue(main, 'selection_tracks', ['Bass']);
+    await engine.settled();
+    await luna.settled();
+    await session.deleteTracks(['Keys']);
+    await luna.settled();
+    expect(seen).toEqual(['Keys', undefined]);
+    expect(session.focusedChannel.value).toBeUndefined();
+    await luna.close();
+  });
+});
+
 describe('Collection: a member the engine adds', () => {
   async function withLane() {
     const ctx = await connected(['Vocal']);

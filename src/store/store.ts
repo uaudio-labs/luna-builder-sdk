@@ -39,11 +39,20 @@ export class Store {
   private readonly loaded = new Map<string, GetOptions | undefined>();
   /** Nodes that have had at least one property written, by a read or a push. */
   private readonly propertied = new Set<string>();
+  /** Nodes whose properties a read reply carried, so all of them are known. */
+  private readonly read_ = new Set<string>();
   /** Reads sent and not yet answered, for {@link readsSettled}. */
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly eventListeners = new Set<(event: Event) => void>();
   /** The last value the engine confirmed for each property cell, for rolling back a refused write. */
   private readonly confirmed = new Map<string, unknown>();
+  /**
+   * Every node path the maps above hold something for, by parent, and the property-cell keys of
+   * each, so {@link forget} walks only the subtree it drops. LUNA sends one `removed` per node
+   * when a session closes (fact 245): scanning every key for each was minutes of CPU.
+   */
+  private readonly kids = new Map<string, Set<string>>();
+  private readonly cellKeys = new Map<string, Set<string>>();
   private readonly statusUnsub: Unsubscribe;
   private wasDisconnected = false;
   private closed = false;
@@ -66,6 +75,10 @@ export class Store {
     if (!cell) {
       cell = new Cell<unknown>(this.scheduler);
       this.cells.set(key, cell);
+      this.track(nodePath);
+      let keys = this.cellKeys.get(nodePath);
+      if (!keys) this.cellKeys.set(nodePath, (keys = new Set()));
+      keys.add(key);
     }
     return cell as Cell<T>;
   }
@@ -76,6 +89,7 @@ export class Store {
     if (!cell) {
       cell = new Cell<string[]>(this.scheduler);
       this.childCells.set(nodePath, cell);
+      this.track(nodePath);
     }
     return cell;
   }
@@ -124,6 +138,14 @@ export class Store {
     return this.propertied.has(nodePath);
   }
 
+  /**
+   * True once a read reply (of the node or of a folder above it) carried `nodePath`'s
+   * properties: all of them are known, unlike after a push of one.
+   */
+  wasRead(nodePath: string): boolean {
+    return this.read_.has(nodePath);
+  }
+
   private async read(path: string, options?: GetOptions): Promise<unknown> {
     const opts: GetOptions = { flatvalue: true, commands: false, ...options };
     // Stamp the reply with the moment the read was sent: anything that lands while it is in
@@ -131,6 +153,7 @@ export class Store {
     const version = nextVersion();
     const data = await this.port.get(path, opts);
     this.loaded.set(path, options);
+    this.track(path);
     // How deep the reply's child lists are complete. Below that depth a child appears as a bare
     // name, and a missing `children` section says nothing about its children (fact 18).
     const depth = opts.children === false ? 0 : opts.recursive ? Infinity : (opts.levels ?? 1);
@@ -233,22 +256,42 @@ export class Store {
     this.applyEvent(arg);
   }
 
-  /** Drop a subtree from the mirror (after a `removed`, or when a view is disposed). */
+  /**
+   * Drop a subtree from the mirror (after a `removed`, or when a view is disposed). Costs the
+   * size of the subtree, not of the mirror.
+   */
   forget(nodePath: string): void {
-    for (const key of [...this.cells.keys()]) {
-      if (key.startsWith(nodePath + '/')) this.cells.delete(key);
+    const stack = [nodePath];
+    while (stack.length > 0) {
+      const path = stack.pop()!;
+      const below = this.kids.get(path);
+      if (below) stack.push(...below);
+      this.kids.delete(path);
+      const keys = this.cellKeys.get(path);
+      if (keys) {
+        for (const key of keys) {
+          this.cells.delete(key);
+          this.confirmed.delete(key);
+        }
+        this.cellKeys.delete(path);
+      }
+      this.childCells.delete(path);
+      this.loaded.delete(path);
+      this.propertied.delete(path);
+      this.read_.delete(path);
     }
-    for (const key of [...this.confirmed.keys()]) {
-      if (key.startsWith(nodePath + '/')) this.confirmed.delete(key);
-    }
-    for (const key of [...this.childCells.keys()]) {
-      if (key === nodePath || key.startsWith(nodePath + '/')) this.childCells.delete(key);
-    }
-    for (const key of [...this.loaded.keys()]) {
-      if (key === nodePath || key.startsWith(nodePath + '/')) this.loaded.delete(key);
-    }
-    for (const key of [...this.propertied]) {
-      if (key === nodePath || key.startsWith(nodePath + '/')) this.propertied.delete(key);
+    if (nodePath !== '/') this.kids.get(splitPath(nodePath).node)?.delete(nodePath);
+  }
+
+  /** Record `path` and its ancestors in {@link kids}. */
+  private track(path: string): void {
+    while (path !== '/' && path !== '') {
+      const parent = splitPath(path).node;
+      let set = this.kids.get(parent);
+      if (!set) this.kids.set(parent, (set = new Set()));
+      if (set.has(path)) return;
+      set.add(path);
+      path = parent;
     }
   }
 
@@ -300,6 +343,7 @@ export class Store {
   private write(node: string, name: string, value: unknown, version: number): void {
     const cell = this.cell(node, name);
     this.propertied.add(node);
+    this.track(node);
     cell.update(value, version);
     if (cell.version === version) this.confirmed.set(`${node}/${name}`, value);
   }
@@ -319,6 +363,7 @@ export class Store {
     if (isNodeReply(data)) {
       if (data.properties) {
         for (const [name, raw] of Object.entries(data.properties)) this.write(path, name, propertyValue(raw), version);
+        this.read_.add(path);
       }
       if (!Array.isArray(data.children)) {
         // Section omitted: no children (fact 18), when the read asked this deep.

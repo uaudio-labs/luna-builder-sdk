@@ -35,6 +35,20 @@ import type { PluginQueryOptions, PluginRow } from './plugins';
  */
 export type InsertSlot = 'console' | 'instrument' | 'reserved_0' | `effect_${number}` | `record_fx_${number}` | 'sidechain_filter' | (string & {});
 
+/** Options for {@link Effect.setPlugin} and {@link Channel.insert}. */
+export interface SetPluginOptions {
+  /** The plugin's name, stored with the slot. */
+  pluginName?: string;
+  /** A label for the effect; LUNA replaces it with the preset's own name when `presetUid` is given (fact 99). */
+  presetName?: string;
+  /** A preset uid from `luna.presets.find()` to load in the same undo step (fact 99). */
+  presetUid?: string;
+  /** Wait until the plugin has loaded or failed. Default `true`, and `false` inside a batch transaction. */
+  wait?: boolean;
+  /** How long to wait, in ms. Default 10 000. */
+  timeoutMs?: number;
+}
+
 /** The engine reports a missing plugin with this error string. */
 export const PLUGIN_ERROR_MISSING = 'mixer.missing_plug-in';
 
@@ -76,7 +90,9 @@ export class Effect extends Node {
   readonly editorOpen: Prop<boolean | undefined>;
   /**
    * Every child of the slot's `controls` folder, including parameters a cleared plugin left
-   * behind (fact 86). Prefer {@link params}.
+   * behind (fact 86). Prefer {@link params}. Once loaded, the folder is read again whenever
+   * the slot's plugin changes (a load, a clear, an undo or redo of either), because LUNA does
+   * not push every parameter change those make (fact 250).
    */
   readonly controls: Controls;
 
@@ -104,7 +120,7 @@ export class Effect extends Node {
     this.pluginLicenseError = this.prop<string | null>('plugin_license_error');
     this.bypassControl = this.prop<string | null>('bypass_control');
     this.bypassControlActiveLow = this.prop<boolean | null>('bypass_control_active_low');
-    this.controls = new Controls(client, `${path}/controls`);
+    this.controls = new Controls(client, `${path}/controls`, () => this.followPlugin());
     this.instanceId = this.prop<number | null>('external_sdk_instance_id');
     this.loaded = derived([this.pluginId, this.instanceId, this.pluginError], () => !this.isEmpty && this.instanceId.value !== null && this.instanceId.value !== undefined && !this.pluginError.value);
     this.editorOpen = derived([client.gui.pluginWindows], () => client.gui.isPluginOpen(this.channelUid, this.id, this.sessionUid));
@@ -122,6 +138,19 @@ export class Effect extends Node {
       const nonzero = v !== 0;
       return this.bypassControlActiveLow.value === true ? nonzero : !nonzero;
     });
+  }
+
+  /**
+   * Read the controls again whenever the plugin or its instance changes. An undo of a load
+   * leaves the parameters marked initialized for this client, and a redo can rebuild them,
+   * without LUNA pushing either (fact 250).
+   */
+  private followPlugin(): void {
+    const instance = derived([this.pluginId, this.instanceId], () => `${this.pluginId.value ?? ''}|${this.instanceId.value ?? ''}`, { distinct: true });
+    const off = instance.onChange(() => {
+      this.controls.reload().catch(() => undefined);
+    });
+    this.onDispose(off);
   }
 
   get isEmpty(): boolean {
@@ -160,6 +189,11 @@ export class Effect extends Node {
    * `plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
    * to resolve on the reply alone.
    *
+   * Inside a batch {@link Session.transaction} it resolves on the reply: LUNA holds the slot's
+   * pushes until the commit (fact 74), so waiting there could only time out. Wait after the
+   * commit with {@link waitForPlugin}, or use {@link Session.insertPlugins}, which does. `wait:
+   * true` inside a batch rejects with `unavailable` before anything is sent.
+   *
    * A preset can ride in the same call: `presetUid` (from {@link Presets.find}) makes LUNA
    * load that preset onto the effect — state and identity, which is what the preset browser
    * keys on — while `presetName` alone only labels the effect (fact 99).
@@ -169,14 +203,23 @@ export class Effect extends Node {
    * slot.loaded.value; // true
    * const preset = await luna.presets.find('uaudio_qi', '4-Band EQ');
    * await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
+   *
+   * @example
+   * // Several slots as one undo step: insert inside the batch, wait after the commit.
+   * await session.transaction('Add EQs', async () => {
+   *   for (const s of slots) await s.setPlugin('uaudio_qi');
+   * });
+   * await Promise.all(slots.map((s) => s.waitForPlugin(10_000, 'uaudio_qi')));
    */
-  async setPlugin(pluginId: string, options: { pluginName?: string; presetName?: string; presetUid?: string; wait?: boolean; timeoutMs?: number } = {}): Promise<unknown> {
+  async setPlugin(pluginId: string, options: SetPluginOptions = {}): Promise<unknown> {
+    const batch = this.client.openTransactions.get(this.sessionUid) === 'batch';
+    if (batch && options.wait === true) throw new UAError('unavailable', `setPlugin(): cannot wait for ${pluginId} inside a batch transaction, which holds the slot's pushes until the commit; call slot.waitForPlugin() after it`, { path: this.path });
     const insert: Record<string, unknown> = { insert_type: this.id, plugin_id: pluginId };
     if (options.pluginName !== undefined) insert['plugin_name'] = options.pluginName;
     if (options.presetName !== undefined) insert['preset_name'] = options.presetName;
     if (options.presetUid !== undefined) insert['preset_uid'] = options.presetUid;
     const reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
-    if (options.wait === false) return reply;
+    if (options.wait === false || batch) return reply;
     await this.waitForPlugin(options.timeoutMs, pluginId);
     const error = this.pluginError.value;
     if (error) throw new UAError(error, `${pluginId} did not load into ${this.id}: ${error}`, { path: this.path });

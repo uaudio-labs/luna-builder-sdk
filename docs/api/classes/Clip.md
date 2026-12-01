@@ -19,8 +19,8 @@
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
 | <a id="rendersourceuid"></a> `renderSourceUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `undefined`\> | The time-stretched source LUNA renders when the clip's tick span does not match its source span at the session tempo, and the state of that render (`current` when it is the audio actually played). [clipAudio](../functions/clipAudio.md) picks between this and `sourceUid` (fact 73). | - |
 | <a id="renderstate"></a> `renderState` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `undefined`\> | - | - |
-| <a id="sourcestart"></a> `sourceStart` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | Offset into the source file, nanoseconds. | - |
-| <a id="sourcestop"></a> `sourceStop` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | End offset into the source file, nanoseconds. | - |
+| <a id="sourcestart"></a> `sourceStart` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | Where the clip's audio starts in its source file, nanoseconds: the source position heard at [start](#start). A trim, or a Clear or split that cuts the clip's start, moves it with the edge (fact 77). Between `start` and `stop` the mapping is linear in time only for a clip without warp markers; use [sourceRangeAt](#sourcerangeat) for any other position. | - |
+| <a id="sourcestop"></a> `sourceStop` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | Where the clip's audio ends in its source file, nanoseconds: the source position at [stop](#stop). | - |
 | <a id="sourceuid"></a> `sourceUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | Uid of the source audio file under the session's workspace `audio` folder. | - |
 | <a id="start"></a> `start` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | Timeline start, ticks. | - |
 | <a id="stop"></a> `stop` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | Timeline end, ticks. | - |
@@ -801,6 +801,48 @@ playlist.clips.onChange(() => draw(playlist.clips.items.map((c) => c.snapshot())
 
 ***
 
+### sourceRangeAt()
+
+```ts
+sourceRangeAt(startTick, stopTick): Promise<{
+  sourceStartNs: number;
+  sourceStopNs: number;
+}>;
+```
+
+The source-file range, in nanoseconds, that this clip would play between two timeline
+positions, as LUNA maps them for a trim (fact 77). The positions may lie outside the clip:
+the mapping carries on past its edges, so a trim tool can see how far the clip can grow
+before it runs out of audio (`sourceStartNs < 0`, or `sourceStopNs` past the source's
+`length`). It follows the clip's warp markers, through time, between `start` and `stop`
+and the markers; for a clip whose length follows ticks across a tempo change, LUNA maps in
+ticks and the answer is close rather than exact. Audio and video clips only; others reject
+with `unavailable`. Loads the warp markers and the tempo map on first use.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `startTick` | `number` |
+| `stopTick` | `number` |
+
+#### Returns
+
+`Promise`\<\{
+  `sourceStartNs`: `number`;
+  `sourceStopNs`: `number`;
+\}\>
+
+#### Example
+
+```ts
+const source = session.sources!.byId(clip.sourceUid.value!)!;
+const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(clip.start.value! - Luna.WHOLE_NOTE, clip.stop.value!);
+const canGrow = sourceStartNs >= 0 && sourceStopNs <= source.length.value!;
+```
+
+***
+
 ### split()
 
 ```ts
@@ -838,10 +880,14 @@ trim(
 options): Promise<unknown>;
 ```
 
-Set new timeline bounds (ticks). With `split`, cut the clip instead of trimming it; with
+Set new timeline bounds (ticks), shorter or longer at either edge, as one undo step. The
+source offsets move with the edges. With `split`, cut the clip instead of trimming it; with
 `stretch`, time-compress or expand the content to fit rather than revealing or hiding
 source audio.
 
+LUNA refuses the whole trim with `uasrv.invalid_value`, changing nothing, when an audio
+clip would need audio before the start or past the end of its source file, or when start is
+not before stop (fact 77). Check first with [sourceRangeAt](#sourcerangeat) and the source's length.
 `trim_clip` is a command of the **edit context**, not of the session.
 
 #### Parameters
@@ -858,10 +904,17 @@ source audio.
 
 `Promise`\<`unknown`\>
 
-#### Example
+#### Examples
 
 ```ts
 await clip.trim(clip.start.value!, clip.stop.value! - Luna.QUARTER_NOTE);
+```
+
+```ts
+// Grow the start by a beat only if the file has audio there.
+const start = clip.start.value! - Luna.QUARTER_NOTE;
+const { sourceStartNs } = await clip.sourceRangeAt(start, clip.stop.value!);
+if (sourceStartNs >= 0) await clip.trim(start, clip.stop.value!);
 ```
 
 ***

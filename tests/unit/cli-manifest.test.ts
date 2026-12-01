@@ -74,6 +74,12 @@ describe('readManifest', () => {
     expect(() => readManifest(addOn({ target: 'panel' }))).toThrow(/unknown target "panel"/);
   });
 
+  it('finds an html page that carries a query or fragment, which LUNA passes to the page', () => {
+    expect(() => readManifest(addOn({ html: 'index.html?app=lessons' }))).not.toThrow();
+    expect(() => readManifest(addOn({ html: 'index.html#top' }))).not.toThrow();
+    expect(() => readManifest(addOn({ html: 'other.html?app=lessons' }))).toThrow(/html file not found: other\.html\?app=lessons/);
+  });
+
   it('accepts floating true, false, or absent', () => {
     expect(readManifest(addOn({ floating: true })).entries[0]!.floating).toBe(true);
     expect(readManifest(addOn({ floating: false })).entries[0]!.floating).toBe(false);

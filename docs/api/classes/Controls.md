@@ -108,7 +108,7 @@ Fetch the member list (and, with the default `levels: 2`, each member's properti
 
 `Promise`\<`void`\>
 
-#### Inherited from
+#### Overrides
 
 [`Collection`](Collection.md).[`load`](Collection.md#load)
 
@@ -223,7 +223,7 @@ the members. Use it after an edit whose push LUNA held back, or inside a transac
 await session.tracks.reload();
 ```
 
-#### Inherited from
+#### Overrides
 
 [`Collection`](Collection.md).[`reload`](Collection.md#reload)
 
@@ -264,6 +264,6 @@ await w.ready;
 luna.renders.onChange(() => draw(luna.renders.items));
 ```
 
-#### Inherited from
+#### Overrides
 
 [`Collection`](Collection.md).[`watch`](Collection.md#watch)

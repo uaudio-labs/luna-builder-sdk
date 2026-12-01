@@ -71,8 +71,8 @@ try {
     render: bounce.render.id, seconds: Number(seconds.toFixed(3)), progressUpdates: seen.length,
   });
 
-  // 2. LUNA's own export of the main bus.
-  const exported = await session.exportMain({ name: 'SDK check export', range });
+  // 2. LUNA's own export of the main bus: the whole session, an MP3 named .wav (fact 252).
+  const exported = await session.exportMain({ name: 'SDK check export' });
   startedRenders.push(exported.render.id);
   let exportOutcome = 'completed';
   // A short offline export can finish and be dropped before it is observed (fact 44).

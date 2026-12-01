@@ -10,7 +10,7 @@
 | ------ | ------ | ------ | ------ | ------ |
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
 | <a id="focused"></a> `focused` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Session`](Session.md) \| `undefined`\> | The focused Session object, when it is among the open ones. | - |
-| <a id="focuseduid"></a> `focusedUid` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`\> | Uid of the focused session, writable. | - |
+| <a id="focuseduid"></a> `focusedUid` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string` \| `null`\> | Uid of the focused session, writable; `null` when no session is open (LUNA reports 32 zeros then, fact 245). | - |
 | <a id="items"></a> `items` | `readonly` | [`Collection`](Collection.md)\<[`Session`](Session.md)\> | Open sessions. | - |
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
 

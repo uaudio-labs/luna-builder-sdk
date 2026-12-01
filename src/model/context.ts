@@ -13,8 +13,8 @@
  * await ctx.nudge(Luna.SIXTEENTH_NOTE);
  */
 import type { Client } from '../client/client';
-import { derived, type Prop, type WritableProp } from '../store/prop';
-import { UAError } from '../wire/errors';
+import { derived, writable, type Prop, type WritableProp } from '../store/prop';
+import { UAError, Unsupported } from '../wire/errors';
 import { midiOperationPayload, type MidiOperation } from './midi-operations';
 import { Node } from './node';
 import { postControlValues, type ControlValue, type ControlValueRange } from './control-values';
@@ -57,7 +57,10 @@ export function selectedNotes(value: unknown): readonly SelectedNotes[] {
 
 export class Context extends Node {
   readonly contextType: Prop<ContextType>;
-  /** Selection range in ticks; `null` when nothing is selected. */
+  /**
+   * Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection
+   * property as the string `"null"` (fact 246); these four props read it as `null`.
+   */
   readonly selectionStart: WritableProp<number | null>;
   readonly selectionStop: WritableProp<number | null>;
   readonly selectionTracks: WritableProp<string[] | null>;
@@ -78,6 +81,7 @@ export class Context extends Node {
    * The tick at the left edge of this window's timeline view, with {@link pixelsPerTick} the
    * horizontal scroll (fact 159). Stored with the session, not undoable; `undefined` until
    * something has set it. A page that draws its own timeline can share its scroll through it.
+   * LUNA's own timeline neither reads nor writes it: to scroll that, use {@link reveal}.
    *
    * @example
    * const x = (tick: number) => (tick - (ctx.timelineViewStartTick.value ?? 0)) * ctx.pixelsPerTick.value!;
@@ -88,6 +92,15 @@ export class Context extends Node {
   /** Grid size such as `1_4`, `1_8`, `bar`. */
   readonly grid: WritableProp<string>;
   readonly linkEditAndPlay: WritableProp<boolean>;
+  /**
+   * LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected
+   * track moves the same control on the other selected tracks. LUNA keeps one setting for every
+   * window, so writing it on one context changes it on all (fact 247).
+   *
+   * @example
+   * const others = ctx.selectionGrouping.value ? selected.filter((t) => t !== dragged) : [];
+   */
+  readonly selectionGrouping: WritableProp<boolean>;
   readonly focus: Prop<string>;
   /** The window's saved settings, a JSON string LUNA writes on a delayed save. */
   readonly settings: Prop<string>;
@@ -110,10 +123,10 @@ export class Context extends Node {
   ) {
     super(client, path);
     this.contextType = this.prop<ContextType>('context_type');
-    this.selectionStart = this.writableProp<number | null>('selection_start');
-    this.selectionStop = this.writableProp<number | null>('selection_stop');
-    this.selectionTracks = this.writableProp<string[] | null>('selection_tracks');
-    this.selectionPlaylists = this.writableProp<string[] | null>('selection_playlists');
+    this.selectionStart = this.nullableProp<number>('selection_start');
+    this.selectionStop = this.nullableProp<number>('selection_stop');
+    this.selectionTracks = this.nullableProp<string[]>('selection_tracks');
+    this.selectionPlaylists = this.nullableProp<string[]>('selection_playlists');
     this.selectionNotes = this.writableProp<SelectedNotes[] | null>('selection_notes');
     this.lastSelectedTrack = this.writableProp<string | null>('last_selected_track');
     this.collapsedFolders = this.writableProp<string[] | null>('collapsed_folders');
@@ -124,10 +137,18 @@ export class Context extends Node {
     this.gridEnable = this.writableProp<boolean>('grid_enable');
     this.grid = this.writableProp<string>('grid');
     this.linkEditAndPlay = this.writableProp<boolean>('link_edit_and_play');
+    this.selectionGrouping = this.writableProp<boolean>('selection_grouping');
     this.focus = this.prop<string>('focus');
     this.settings = this.prop<string>('settings');
     const settings = this.settings;
     this.waveformZoom = derived([settings], () => waveformZoomFrom(settings.value));
+  }
+
+  /** A writable prop that reads LUNA's string `"null"` as `null` (fact 246). */
+  private nullableProp<T>(name: string): WritableProp<T | null> {
+    const raw = this.writableProp<T | null>(name);
+    const view = derived<T | null>([raw], () => ((raw.value as unknown) === 'null' ? null : raw.value));
+    return writable(view, (v) => raw.set(v));
   }
 
   /**
@@ -149,6 +170,37 @@ export class Context extends Node {
     // selection write (a bounce) still sees the previous selection, and a read-back is enough
     // to order them (fact 87). The reply is not applied, so it cannot undo the optimistic write.
     if (writes.length) await this.wire.get(this.path, { children: false, commands: false, flatvalue: true, propfilter: ['focus', 'selection_start', 'selection_stop', 'selection_tracks', 'selection_playlists'] });
+  }
+
+  /**
+   * Scroll this window's timeline in LUNA so `tick` is in view, the way LUNA follows a jog
+   * wheel (fact 253): when the tick is off screen, or within about 40 pixels of the edge it is
+   * moving towards, the view scrolls to put it in the middle; otherwise nothing moves. The zoom
+   * and the selection are left alone. LUNA scrolls only as far as the timeline reaches: past the
+   * last clip, marker or other content it stops at the end.
+   *
+   * `direction` says which edge counts as "near": `'forward'` (the default) for a tick the
+   * user is moving towards on the right, `'back'` for one on the left. It resolves once LUNA
+   * has taken the command; the scroll follows on LUNA's next UI pass. Nothing scrolls while the
+   * window shows another page or LUNA is playing with auto-scroll on. With no LUNA UI (a
+   * headless or wasm engine) it rejects with `Luna.Unsupported`.
+   *
+   * @example
+   * // Jump to a marker and bring it into view.
+   * await session.transport.setPlayStart(marker.location.value!);
+   * await session.context.reveal(marker.location.value!);
+   */
+  async reveal(tick: number, options: { direction?: 'forward' | 'back' } = {}): Promise<void> {
+    if (typeof tick !== 'number' || !Number.isFinite(tick) || tick < 0) {
+      throw new UAError('out_of_range', `reveal(): tick must be a number of ticks, 0 or more, not ${String(tick)}`, { path: this.path });
+    }
+    const direction = options.direction ?? 'forward';
+    if (direction !== 'forward' && direction !== 'back') {
+      throw new UAError('out_of_range', `reveal(): direction must be 'forward' or 'back', not ${String(direction)}`, { path: this.path });
+    }
+    if (!(await this.client.gui.available())) throw new Unsupported("reveal(): scrolling LUNA's timeline needs LUNA's UI, and this engine has no /gui");
+    const contextType = this.path.slice(this.path.lastIndexOf('/') + 1);
+    await this.client.gui.execute('scroll_timeline_to', { location: Math.round(tick), next: direction === 'forward', context_type: contextType });
   }
 
   /** The selected notes, decoded. Empty when nothing is selected. */

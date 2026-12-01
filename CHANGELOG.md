@@ -2,6 +2,137 @@
 
 Versions of `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries.
 
+## 3.1.2 Update 2
+
+Changed (breaking)
+- Add Ons scaffolded by `ua-builder new` (both templates) declare `"unload_on_close": true`:
+  closing one frees its page and its memory, and reopening loads it fresh. LUNA releases after
+  3.1.2 make that the default for every Add On that does not set `run_hidden`; LUNA 3.1.2 and
+  earlier keep closed pages loaded unless the manifest says `true`. `luna.gui.addOns` items'
+  `unloadOnClose` reports LUNA's answer, default included, and `Luna.MockEngine`'s demo Add On
+  reports `true`. docs/MANIFEST.md and the create-add-on skill say how to keep state across a
+  close. Add Ons already scaffolded keep their own manifest.
+- `session.exportMain({ range })` rejects with `Luna.Unsupported`. LUNA's export renders the
+  whole session whatever the selection (fact 252), so the range never limited it; use
+  `session.bounceMain({ range, outputPath })`. `exportMain()`'s docs say what LUNA writes: an
+  MP3 named `<session> - Main Output.wav` in the package's `Exported Files` folder.
+  `Luna.MockEngine`'s export answers that path too (was `/exports/<name> - MAIN.wav`).
+- `luna.sessions.focusedUid` is `null` when no session is open, instead of the 32 zeros LUNA
+  reports then (fact 245), and its type is `WritableProp<string | null>`. Code that tested for
+  the zeros, or that passes the value on as a `string`, must handle `null`. `Luna.MockEngine`
+  now starts with LUNA's 32 zeros (was `''`); `luna.raw` still reads them as LUNA sends them.
+
+Added
+- `session.context.reveal(tick, { direction })` scrolls LUNA's timeline so the tick is in view,
+  as LUNA does for a jog wheel (fact 253): only when it is off screen or near the edge, then
+  centred; zoom and selection are left alone. LUNA scrolls no further than the session's
+  content (clips, markers). Rejects with `Luna.Unsupported` without LUNA's UI. GitHub issue #16.
+- A `"screenshot"` manifest field: a picture of the Add On for its listing, a path resolved like
+  `html`. `ua-builder pack` makes a missing one from the page on the mock engine (`ua-builder
+  probe --mock --screenshot`, so it needs Chrome), writes it as `screenshot.png`
+  (`screenshot-<id>.png` in the `add_ons` shape) and names it in `manifest.json`. A named file
+  that exists is kept; a named file that is missing is made at that path. When none can be made,
+  `pack` warns and packs without one; a `screenshot` outside the Add On folder is refused.
+  Contributed in GitHub issue #12.
+- `session.bounceMain({ outputPath, range, name, realTime })` renders the main bus over an exact
+  range to a WAV at a path of your own (32-bit float at the engine's sample rate), and puts the
+  user's selection back. LUNA's renders take no format, sample rate, bit depth or bitrate
+  (fact 252); convert in the Add On for anything else.
+- `session.undoUid`, the uid of the newest undo entry (`null` when there is none).
+- `Luna.MockEngine` keeps an undo stack: a touched control write that changes the value is one
+  entry, recorded `undoEntryDelayMs` after the release (default `0`; LUNA takes about 100 ms),
+  and `undo`/`redo` restore it, answering `{ uid }` or `null` as LUNA does (was
+  `{ did_undo: true }` whatever happened). `engine.undoEntries(uid)` lists the entries.
+- `clip.sourceRangeAt(startTick, stopTick)`: the source-file range, in nanoseconds, a clip
+  plays between two positions, mapped as LUNA maps a trim (through the clip's warp markers, and
+  past its edges), so a trim tool can tell how far a clip can grow before asking LUNA.
+- `session.insertPlugins([{ channel, pluginId, slot? }])` loads plugins on several tracks or
+  buses as one undo step and resolves once every one has loaded: the inserts go out in a batch
+  transaction and the wait comes after the commit. Entries on the same channel take successive
+  empty slots.
+- `track.insert(pluginId, { slot, wait, timeoutMs, presetUid, ... })`: `insert()` takes the
+  options of `slot.setPlugin()`; `insert(pluginId, 'effect_2')` still works.
+- `session.abortTransaction()` ends a transaction a client left open: LUNA keeps one open after
+  the page that began it reloads or disconnects, and edits then fail with
+  `uasrv.invalid_object` (fact 249). It resolves `false` when none was open.
+- `Luna.MockEngine({ holdBatchPushes: true })` holds a session's pushes while a batch
+  transaction is open, as LUNA does; `engine.transactionsOpen(uid)` counts open transactions,
+  and `abort_transaction` with none open answers `uasrv.invalid_object` as LUNA does.
+- `session.focusedChannel`: LUNA's focused channel (the main context's `lastSelectedTrack`, what
+  the Focus channel strip shows) as a `Prop<Track | Bus>`. It covers buses and is `undefined`
+  when nothing is focused, with no fallback, so an action such as mute touches only the channel
+  the user picked; `session.focusedTrack` still skips buses and falls back to the selection and
+  the first visible track. LUNA keeps the focus when the selection is cleared (fact 248).
+- `context.selectionGrouping`, LUNA's selection grouping (Control+G): on by default, and one
+  setting for every window (fact 247).
+- `track.inputError` and `track.midiInputError` (`null` when the input is fine; LUNA reports
+  `''`) and `track.midiInputSource` (fact 247), for a "ready to record?" check. The click
+  settings were already there as `session.transport.clickDuringPlay` and `clickDuringRecord`.
+- `output.loadDestinations()` loads an output and its destinations in one call.
+- `Luna.MockEngine.loadOver(uid, { tracks, name })` loads a session over the focused one as
+  LUNA does: one `removed` per node and no `focused_session` push.
+
+Changed
+- The docs say that a prop's `value` moves before its `onChange` listeners run (they run at
+  the next frame), and how a frame loop should notice a change from the value itself:
+  `Prop`'s API docs, `docs/DRAWING.md` rule 6, and the Props section of `docs/QUICKSTART.md`.
+
+Fixed
+- `ua-builder pack` and `install` accept an `html` with a query string or fragment
+  (`"index.html?app=lessons"`), as LUNA does, so two Add Ons in one manifest can share a page.
+  Only the file is checked; before, the check looked for a file named with the query and failed.
+- `Luna.MockEngine` gives a session made after another closed a uid of its own, as LUNA does.
+  It reused `s1` once every session had closed, so clients kept the closed session's name and
+  package uid.
+- `render.done()` resolves for a short render that LUNA drops as soon as it ends. Renders from
+  `session.bounce()`, `bounceMain()` and `exportMain()` are followed from their start, so the
+  ending is kept after the node goes (fact 44); before, `done()` could reject with `removed`
+  although the file was written.
+- `session.undo()` straight after a one-shot control write undoes that write. LUNA records the
+  write's undo entry about 100 ms after the write resolves (fact 251), so an undo sent sooner
+  undid the step before it (a new track, say). `undo()` and `redo()` now wait for an entry
+  this client is about to record.
+- `session.undo()` and `redo()` resolve with the restored values in the model. LUNA answers
+  before it pushes them; the SDK now waits for its `undo_uid` push and for the session's
+  pushes to pause (each wait capped at 2 s).
+- `clip.trim()` explains LUNA's refusal. LUNA answers only `uasrv.invalid_value` when a trim
+  would need audio outside the source file, or start is not before stop; the error keeps that
+  code and now names the cause. Fact 77 is rewritten: `trim_clip` works on LUNA 3.1.2 (it was a
+  no-op on a 1.0 dev build), and the docs give what `sourceStart`/`sourceStop` mean and how a
+  Clear moves them. `Luna.MockEngine`'s `trim_clip` moves the source offsets and refuses as LUNA
+  does.
+- `track.insert()` and `slot.setPlugin()` no longer time out inside a batch
+  `session.transaction()`. LUNA holds the slot's pushes until the commit, so they now resolve
+  on LUNA's reply there; wait after the commit with `slot.waitForPlugin()`. `wait: true` inside
+  a batch rejects with `unavailable` before anything is sent.
+- `session.transaction()` aborts the transaction when the page goes away (`pagehide`) while it
+  is open. LUNA did not end it when the page's connection closed (fact 249).
+- An effect slot's `controls` and `params` follow undo and redo of a plugin load. Once loaded,
+  the controls are read again whenever the slot's plugin changes, because LUNA does not push the
+  parameter changes an undo or redo makes (fact 250).
+- `output.assigned` reads the output's `assignments` rows, which arrive with the output, so it
+  no longer depends on the assignment objects having been read. `channel.loadStrip()` also
+  loads the main output and its destinations, so `main.assigned` and `main.destination` are
+  current when it resolves.
+- `context.selectionStart`, `selectionStop`, `selectionTracks` and `selectionPlaylists` read
+  `null` for a cleared selection. LUNA keeps a selection property set to `null` as the string
+  `"null"` and pushes it that way (fact 246), which reached pages as a string. `Luna.MockEngine`
+  stores it as LUNA does.
+- A page stays responsive when a session closes or another loads over it. LUNA sends one
+  `removed` per node of the closed session (fact 245), and the store scanned its whole cache for
+  each one: a 42-track session froze the page for about a minute. Dropping a node now costs the
+  size of its subtree.
+- `luna.sessions.focusedUid` and `focused` follow a session loaded over the focused one. LUNA
+  does not push `focused_session` then (fact 245), so `focused` read `undefined` until the next
+  push; the SDK now reads it again when the list no longer holds the focused session.
+- `luna.settled()` no longer waits 20 s or more after `luna.plugins.load()`. A collection read
+  every member again after the folder read had already filled them, and one plugin id ends in
+  a space, a path LUNA never answers (fact 244). Members a folder read filled are no longer
+  read again, and a request whose path has whitespace is refused at once with code
+  `invalid_path`.
+- `Luna.MockEngine` accepts a write to a control's own `value` (`control.value.set(x)`); it
+  took the path for the `/value` suffix and refused it with `uasrv.invalid_object`.
+
 ## 3.1.2 Update 1
 
 Changed (breaking)

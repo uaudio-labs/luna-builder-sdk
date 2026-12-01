@@ -45,6 +45,10 @@ byId(id): T | undefined;
 onChange(listener): Unsubscribe;
 ```
 
+Call `listener` (no arguments; read `value`) when the value moves. Runs at the next
+animation frame, after `value` has already changed; several changes in one frame call it
+once. Returns the function that stops it.
+
 #### Parameters
 
 | Parameter | Type |
@@ -54,6 +58,12 @@ onChange(listener): Unsubscribe;
 #### Returns
 
 [`Unsubscribe`](../type-aliases/Unsubscribe.md)
+
+#### Example
+
+```ts
+const stop = track.name.onChange(() => (label.textContent = track.name.value ?? ''));
+```
 
 #### Inherited from
 

@@ -110,9 +110,30 @@ export class Output extends Node {
     });
   }
 
-  /** Whether the output routes anywhere. */
+  /**
+   * Whether the output routes anywhere. Read from the `assignments` rows, which arrive with the
+   * output, so it is right once the output is loaded ({@link loadDestinations}, or a channel's
+   * `loadStrip()`), before the assignment objects behind {@link destinations} have been read.
+   */
   get assigned(): boolean {
-    return this.list().length > 0;
+    const rows = this.assignments.value;
+    return (Array.isArray(rows) && rows.length > 0) || this.list().length > 0;
+  }
+
+  /**
+   * Load this output's properties and its assignment objects, so {@link assigned},
+   * {@link destinations} and {@link busUid} are all current when it resolves.
+   *
+   * @example
+   * await track.main.loadDestinations();
+   * track.main.assigned;               // routed anywhere?
+   * track.main.destination.value?.name; // 'Main Output'
+   */
+  async loadDestinations(): Promise<void> {
+    await Promise.all([
+      this.load({ flatvalue: true, commands: false, children: false }),
+      this.client.store.load(`${this.path}/assignment_objects`, { levels: 2, commands: false, flatvalue: true }),
+    ]);
   }
 
   /**

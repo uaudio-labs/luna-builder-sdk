@@ -25,6 +25,13 @@ describe('WebSocketPort', () => {
     vi.useRealTimers();
   });
 
+  it('refuses a path with whitespace at once instead of sending it (fact 244)', async () => {
+    const { port, socket } = await openPort();
+    const sentBefore = socket.sent.length;
+    await expect(port.get('/plugins/com.appl.au.aumu_dls ')).rejects.toMatchObject({ code: 'invalid_path', path: '/plugins/com.appl.au.aumu_dls ' });
+    expect(socket.sent.length).toBe(sentBefore);
+  });
+
   it('defaults to LUNA on localhost and builds the URL from host/port', () => {
     expect(makePort().url).toBe('ws://localhost:4718');
     expect(makePort({ host: '10.0.0.5', port: 4719 }).url).toBe('ws://10.0.0.5:4719');

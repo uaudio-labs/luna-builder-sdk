@@ -11,7 +11,7 @@
  * await t.delete();
  */
 import type { Client } from '../client/client';
-import type { Prop, WritableProp } from '../store/prop';
+import { derived, type Prop, type WritableProp } from '../store/prop';
 import { Channel } from './channel';
 import { MidiOutputs } from './midi-routing';
 import type { Control } from './control';
@@ -51,6 +51,25 @@ export class Track extends Channel {
   /** Description of the assigned input. */
   readonly inputDesc: Prop<unknown>;
   readonly inputNodeUid: WritableProp<string | null>;
+  /**
+   * Why the track's audio input cannot be used, as LUNA's error code, or `null` when it is fine
+   * (`input_connection_error`; LUNA reports `''` then, fact 247). A "ready to record?" check
+   * reads it with {@link midiInputError}.
+   *
+   * @example
+   * const problems = session.tracks.items.filter((t) => t.recordEnabled.value && (t.inputError.value || t.midiInputError.value));
+   */
+  readonly inputError: Prop<string | null>;
+  /** The same for the track's MIDI input (`midi_input_connection_error`, fact 247). */
+  readonly midiInputError: Prop<string | null>;
+  /**
+   * The MIDI input source the track records from (`midi_input_source`), or `null` when none is
+   * chosen, as on a new instrument track (fact 247).
+   *
+   * @example
+   * label.textContent = t.midiInputSource.value ?? 'No MIDI input';
+   */
+  readonly midiInputSource: Prop<string | null>;
   /** Uid of the active playlist; the playlist object lives under `session.playlists`. */
   readonly playlistUid: Prop<string>;
   readonly hasPreamp: Prop<boolean>;
@@ -112,6 +131,9 @@ export class Track extends Channel {
     this.inputMonitoring = this.prop<boolean>('input_monitor_state');
     this.inputDesc = this.prop<unknown>('input_desc');
     this.inputNodeUid = this.writableProp<string | null>('input_node_uid');
+    this.inputError = errorProp(this.prop<string | null>('input_connection_error'));
+    this.midiInputError = errorProp(this.prop<string | null>('midi_input_connection_error'));
+    this.midiInputSource = this.prop<string | null>('midi_input_source');
     this.playlistUid = this.prop<string>('playlist_uid');
     this.hasPreamp = this.prop<boolean>('has_preamp');
     this.recordMute = this.prop<boolean>('record_mute');
@@ -214,4 +236,12 @@ export class Track extends Channel {
 /** A fresh channel uid as LUNA writes them: 32 lowercase hex digits. */
 function newChannelUid(): string {
   return globalThis.crypto.randomUUID().replaceAll('-', '');
+}
+
+/** An error-code property read as `null` when LUNA reports `''` (no error, fact 247). */
+function errorProp(source: Prop<string | null>): Prop<string | null> {
+  return derived([source], () => {
+    const v = source.value;
+    return v === undefined ? undefined : v ? v : null;
+  });
 }

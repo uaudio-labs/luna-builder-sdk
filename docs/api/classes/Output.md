@@ -29,7 +29,9 @@
 get assigned(): boolean;
 ```
 
-Whether the output routes anywhere.
+Whether the output routes anywhere. Read from the `assignments` rows, which arrive with the
+output, so it is right once the output is loaded ([loadDestinations](#loaddestinations), or a channel's
+`loadStrip()`), before the assignment objects behind [destinations](#destinations) have been read.
 
 ##### Returns
 
@@ -397,6 +399,29 @@ Pushes keep the cells current afterwards as long as an ancestor is watched.
 #### Inherited from
 
 [`Node`](Node.md).[`load`](Node.md#load)
+
+***
+
+### loadDestinations()
+
+```ts
+loadDestinations(): Promise<void>;
+```
+
+Load this output's properties and its assignment objects, so [assigned](#assigned),
+[destinations](#destinations) and [busUid](#busuid) are all current when it resolves.
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Example
+
+```ts
+await track.main.loadDestinations();
+track.main.assigned;               // routed anywhere?
+track.main.destination.value?.name; // 'Main Output'
+```
 
 ***
 

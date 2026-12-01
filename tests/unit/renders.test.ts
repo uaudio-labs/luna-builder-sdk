@@ -92,12 +92,64 @@ describe('Luna.Session.bounce', () => {
 });
 
 describe('Luna.Session.exportMain', () => {
-  it('starts LUNA\'s own export and hands back the path it wrote', async () => {
+  it('starts LUNA\'s own export and hands back the path it wrote, named after the session (fact 252)', async () => {
     const { session } = await connected();
     const { render, file } = await session.exportMain({ name: 'Rough mix' });
-    expect(file).toBe('/exports/Rough mix - MAIN.wav');
+    const folder = session.sessionPackagePath.value!.slice(0, session.sessionPackagePath.value!.lastIndexOf('/'));
+    expect(file).toBe(`${folder}/Exported Files/Demo - Main Output.wav`);
     expect(render.renderType.value).toBe('export');
     expect(render.state.value).toBe('running');
+  });
+
+  it('refuses a range, which LUNA\'s export ignores, before sending anything (fact 252)', async () => {
+    const { engine, session } = await connected();
+    await expect(session.exportMain({ range: { startTick: 0, stopTick: Luna.WHOLE_NOTE } })).rejects.toBeInstanceOf(Luna.Unsupported);
+    expect(engine.requests.some((r) => r.path.endsWith('/export_session'))).toBe(false);
+  });
+});
+
+describe('Luna.Session.bounceMain', () => {
+  it('bounces the main bus over the range to the path, and restores the selection', async () => {
+    const { engine, session } = await connected();
+    await session.context.select({ startTick: 5, stopTick: 7 });
+    const range = { startTick: Luna.WHOLE_NOTE, stopTick: Luna.WHOLE_NOTE * 2 };
+    const { render, file } = await session.bounceMain({ outputPath: '/tmp/out/01 - Intro.wav', range, name: 'Intro' });
+    expect(file).toBe('/tmp/out/01 - Intro.wav');
+    const created = engine.requests.find((r) => r.path === '/renders/new')!.data as Record<string, Record<string, string>>;
+    expect(Object.keys(created['buses']!)).toEqual([session.master!.id]);
+    expect(Object.values(created['output_paths']!)).toEqual(['/tmp/out/01 - Intro.wav']);
+    const selected = engine.requests.filter((r) => r.verb === 'set' && r.path.endsWith('/selection_start')).map((r) => r.data);
+    expect(selected.slice(-2)).toEqual([Luna.WHOLE_NOTE, 5]); // the range, then the user's selection back
+    expect(render.name.value).toBe('Intro');
+  });
+
+  it('refuses a relative path', async () => {
+    const { session } = await connected();
+    await expect(session.bounceMain({ outputPath: 'out.wav' })).rejects.toMatchObject({ code: 'out_of_range' });
+    await expect(session.bounceMain({ outputPath: 'C:\\Exports\\a.wav' })).resolves.toMatchObject({ file: 'C:\\Exports\\a.wav' });
+  });
+});
+
+describe('Render.done() for a render LUNA drops at once (fact 44)', () => {
+  it('resolves for a bounce that completed and vanished before done() was called', async () => {
+    const { engine, luna, session } = await connected();
+    const other = await Luna.connect({ port_: engine.port() }); // a page that does not watch /renders
+    const s = await other.session();
+    const { render } = await s.bounceMain({ outputPath: '/tmp/x.wav' });
+    engine.finishRender(render.id, { state: 'completed', remove: true });
+    await engine.settled();
+    await expect(render.done(1000)).resolves.toBeUndefined();
+    await other.close();
+    void luna;
+    void session;
+  });
+
+  it('rejects with the failure and its message once the node is gone', async () => {
+    const { engine, session } = await connected();
+    const { render } = await session.bounce({ channelUids: ['Vocal'] });
+    engine.finishRender(render.id, { state: 'failed', error: 'disk full', remove: true });
+    await engine.settled();
+    await expect(render.done(1000)).rejects.toMatchObject({ code: 'failed', message: expect.stringContaining('disk full') });
   });
 });
 

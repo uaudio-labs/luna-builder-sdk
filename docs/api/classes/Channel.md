@@ -238,21 +238,35 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 ### insert()
 
 ```ts
-insert(pluginId, slot?): Promise<Effect | undefined>;
+insert(pluginId, slotOrOptions?): Promise<Effect | undefined>;
 ```
 
-Load a plugin into the first empty effect slot (or a named slot).
+Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
+once the plugin has loaded (see [Effect.setPlugin](Effect.md#setplugin) for `wait`, `timeoutMs` and the
+preset options). `undefined` when there is no empty slot or no slot of that name.
+
+Inside a batch [Session.transaction](Session.md#transaction) it resolves on LUNA's reply without waiting,
+and the slot still reads empty until the commit (fact 74): a second `insert()` on the same
+channel in that batch would pick the same slot. Name the slots, or use
+[Session.insertPlugins](Session.md#insertplugins), which places and waits for several at once.
 
 #### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
 | `pluginId` | `string` |
-| `slot?` | `string` |
+| `slotOrOptions?` | `string` \| [`InsertOptions`](../interfaces/InsertOptions.md) |
 
 #### Returns
 
 `Promise`\<[`Effect`](Effect.md) \| `undefined`\>
+
+#### Example
+
+```ts
+const slot = await track.insert('com.uaudio.uadx.1176');
+await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
+```
 
 ***
 
@@ -287,7 +301,8 @@ Pushes keep the cells current afterwards as long as an ancestor is watched.
 loadStrip(): Promise<void>;
 ```
 
-Load this strip's properties plus the main output's controls in two round trips.
+Load this strip's properties, the main output's controls, and its destinations, so
+`main.assigned` and `main.destination` are right when it resolves.
 
 #### Returns
 

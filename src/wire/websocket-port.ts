@@ -282,6 +282,11 @@ export class WebSocketPort implements Port {
     if (!socket || socket.readyState !== OPEN || !this.connected) {
       return Promise.reject(new ConnectionLost(verb, path));
     }
+    // The request line is space-separated, so a path with whitespace reaches LUNA cut short
+    // and is never answered (fact 244): refuse it now rather than wait out the timeout.
+    if (/\s/.test(path)) {
+      return Promise.reject(new UAError('invalid_path', `${verb} ${JSON.stringify(path)}: a path with whitespace cannot be sent to LUNA`, { cmd: verb, path }));
+    }
     if (ignoreResponse) {
       socket.send(encodeRequest(verb, path, params, data));
       return Promise.resolve(undefined);

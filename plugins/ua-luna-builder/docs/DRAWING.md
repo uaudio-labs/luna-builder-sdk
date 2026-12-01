@@ -28,6 +28,22 @@ alone brought it back to 60 with meters stepping every 33 ms, LUNA's own rate.
    = text;` for counters and readouts; a rewrite that changes nothing can still repaint.
 5. **Listen only to what is shown.** `meter.onChange` subscribes the meter while it has a
    listener; release it when the strip goes away (`Luna.Bindings` does this).
+6. **In your own frame loop, read values, not listener state.** A prop's `value` moves as soon
+   as the push lands, and its `onChange` listeners run at the next frame. A
+   `requestAnimationFrame` loop can therefore see `playing.value === true` before a
+   `playing.onChange` listener has set up the play start, and draw one frame from stale state
+   (a playhead that jumps on Play). Work out what the frame needs from the values it reads:
+
+   ```js
+   let playStart;
+   function frame(now) {
+     const playing = session.transport.playing.value === true;
+     if (playing && playStart === undefined) playStart = now;   // noticed here, not in onChange
+     if (!playing) playStart = undefined;
+     requestAnimationFrame(frame);
+   }
+   requestAnimationFrame(frame);
+   ```
 
 ## A meter bar
 

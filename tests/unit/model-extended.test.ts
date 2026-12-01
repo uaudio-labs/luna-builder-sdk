@@ -55,7 +55,8 @@ describe('Luna.Effect and Luna.Plugins', () => {
     await engine.settled();
     expect(slot!.isEmpty).toBe(true);
     await slot!.nextPreset();
-    expect(engine.requests.at(-1)?.path).toBe(`${slot!.path}/commands/preset_browser_increment`);
+    // The clear also re-reads the loaded controls (fact 250), so look at the last command.
+    expect(engine.requests.filter((r) => r.verb === 'post').at(-1)?.path).toBe(`${slot!.path}/commands/preset_browser_increment`);
   });
 
   it('reads and writes IN/OUT with LUNA\'s polarity: zero is IN unless the control is active low (fact 29)', async () => {
@@ -192,6 +193,18 @@ describe('Luna.Effect and Luna.Plugins', () => {
     const from = engine.requests.length;
     await input.normalized.set(0.25);
     expect(engine.requests.slice(from).map((r) => `${r.verb} ${r.path.slice(slot.path.length)}`)).toEqual(['post /controls/input/set_touch', 'set /controls/input/normalized_value', 'post /controls/input/set_touch']);
+  });
+
+  it("writes a control's own value property on the mock (HBH-36773)", async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.uaudio.uadx.1176'))!;
+    await slot.controls.load();
+    const input = slot.params.find((p) => p.id === 'input')!;
+    await input.value.set(0.5);
+    expect(engine.value(input.path, 'value')).toBe(0.5);
+    expect(input.value.value).toBe(0.5);
   });
 
   it('sends whole numbers to a continuous parameter as float literals, and leaves discrete ones alone (fact 142)', async () => {
@@ -764,7 +777,7 @@ describe('Luna.Markers, Luna.Context, Luna.Automation, MIDI, Luna.Gui, Luna.Jobs
     expect(luna.gui.addOns.items[0]!.showWithSession.value).toBe(false);
     expect(luna.gui.addOns.items[0]!.fixedSize.value).toBe(false);
     expect(luna.gui.addOns.items[0]!.runHidden.value).toBe(false);
-    expect(luna.gui.addOns.items[0]!.unloadOnClose.value).toBe(false);
+    expect(luna.gui.addOns.items[0]!.unloadOnClose.value).toBe(true); // LUNA's default without run_hidden
     expect(luna.gui.addOns.items[0]!.manufacturer.value).toBe('Example Co');
     expect(luna.gui.addOns.items[0]!.description.value).toBe('A demo Add On.');
     expect(luna.gui.addOns.items[0]!.categories.value).toEqual(['Utility']);

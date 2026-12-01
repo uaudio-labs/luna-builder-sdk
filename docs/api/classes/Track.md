@@ -19,12 +19,15 @@
 | <a id="frozen"></a> `frozen` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | [`Channel`](Channel.md).[`frozen`](Channel.md#frozen) |
 | <a id="haspreamp"></a> `hasPreamp` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
 | <a id="inputdesc"></a> `inputDesc` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`unknown`\> | Description of the assigned input. | - |
+| <a id="inputerror"></a> `inputError` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | Why the track's audio input cannot be used, as LUNA's error code, or `null` when it is fine (`input_connection_error`; LUNA reports `''` then, fact 247). A "ready to record?" check reads it with [midiInputError](#midiinputerror). **Example** `const problems = session.tracks.items.filter((t) => t.recordEnabled.value && (t.inputError.value || t.midiInputError.value));` | - |
 | <a id="inputmonitor"></a> `inputMonitor` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | The track's input monitor switch (`input_monitor`). LUNA can monitor the input while this is off, for example auto-monitoring an armed track; read `inputMonitoring` for what is happening now. Turning it on rejects with `uasrv.invalid_value` while the record mute preference is on and no Apollo is active (fact 88). **Example** `await t.inputMonitor.set(true); t.inputMonitor.onChange(() => console.log('switch', t.inputMonitor.value));` | - |
 | <a id="inputmonitoring"></a> `inputMonitoring` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | Whether LUNA is monitoring this track's input right now (`input_monitor_state`, read-only). It can be true while `inputMonitor` is false: an armed track is monitored while stopped or punched in (fact 88). **Example** `t.inputMonitoring.onChange(() => led.classList.toggle('on', t.inputMonitoring.value === true));` | - |
 | <a id="inputnodeuid"></a> `inputNodeUid` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string` \| `null`\> | - | - |
 | <a id="instrumentdetermined"></a> `instrumentDetermined` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The instrument LUNA detected on this track (`instrument_determined`), e.g. `"Electric Guitar"`, or `null` (fact 233). Read-only here: it is LUNA's analysis result. **Example** `label.textContent = track.instrumentDetermined.value ?? '';` | - |
 | <a id="iotype"></a> `ioType` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | - | - |
 | <a id="main"></a> `main` | `readonly` | [`Output`](Output.md) | The `main` output, always present. | [`Channel`](Channel.md).[`main`](Channel.md#main) |
+| <a id="midiinputerror"></a> `midiInputError` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The same for the track's MIDI input (`midi_input_connection_error`, fact 247). | - |
+| <a id="midiinputsource"></a> `midiInputSource` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The MIDI input source the track records from (`midi_input_source`), or `null` when none is chosen, as on a new instrument track (fact 247). **Example** `label.textContent = t.midiInputSource.value ?? 'No MIDI input';` | - |
 | <a id="midioutputs"></a> `midiOutputs` | `readonly` | [`MidiOutputs`](MidiOutputs.md) | Where this track sends its MIDI (facts 219-220). `await track.midiOutputs.load()` once. **Example** `await track.midiOutputs.set([{ track: synth, channel: 0 }]);` | - |
 | <a id="name"></a> `name` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`\> | - | [`Channel`](Channel.md).[`name`](Channel.md#name) |
 | <a id="namemodified"></a> `nameModified` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | True once the name was set as the user's own (LUNA's rename, or [rename](#rename)): a track or instrument preset loaded later keeps it (fact 165). `name.set` leaves it as it is. | - |
@@ -339,21 +342,35 @@ copy.name.value; // LUNA's name for the copy
 ### insert()
 
 ```ts
-insert(pluginId, slot?): Promise<Effect | undefined>;
+insert(pluginId, slotOrOptions?): Promise<Effect | undefined>;
 ```
 
-Load a plugin into the first empty effect slot (or a named slot).
+Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
+once the plugin has loaded (see [Effect.setPlugin](Effect.md#setplugin) for `wait`, `timeoutMs` and the
+preset options). `undefined` when there is no empty slot or no slot of that name.
+
+Inside a batch [Session.transaction](Session.md#transaction) it resolves on LUNA's reply without waiting,
+and the slot still reads empty until the commit (fact 74): a second `insert()` on the same
+channel in that batch would pick the same slot. Name the slots, or use
+[Session.insertPlugins](Session.md#insertplugins), which places and waits for several at once.
 
 #### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
 | `pluginId` | `string` |
-| `slot?` | `string` |
+| `slotOrOptions?` | `string` \| [`InsertOptions`](../interfaces/InsertOptions.md) |
 
 #### Returns
 
 `Promise`\<[`Effect`](Effect.md) \| `undefined`\>
+
+#### Example
+
+```ts
+const slot = await track.insert('com.uaudio.uadx.1176');
+await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
+```
 
 #### Inherited from
 
@@ -423,7 +440,8 @@ track.presetName.value; // that preset's name
 loadStrip(): Promise<void>;
 ```
 
-Load this strip's properties plus the main output's controls in two round trips.
+Load this strip's properties, the main output's controls, and its destinations, so
+`main.assigned` and `main.destination` are right when it resolves.
 
 #### Returns
 

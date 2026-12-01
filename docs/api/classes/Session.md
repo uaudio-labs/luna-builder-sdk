@@ -17,7 +17,8 @@
 | <a id="commandstatus"></a> `commandStatus` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | - | - |
 | <a id="context"></a> `context` | `readonly` | [`Context`](Context.md) | The `main` edit context: selection, zoom and the context edit commands. | - |
 | <a id="contexts"></a> `contexts` | `readonly` | [`Collection`](Collection.md)\<[`Context`](Context.md)\> | Edit contexts (`main`, `editor`, `alt_<n>`). | - |
-| <a id="focusedtrack"></a> `focusedTrack` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Track`](Track.md)\> | The track the user is working on: the main context's `lastSelectedTrack`, else the first selected track, else the first visible track. `undefined` only when the session has no visible track. Notifies when the answer moves to a different track, not on every selection write. The last fallback follows tracks being added and removed, not a reorder. **Example** `const draw = () => (label.textContent = session.focusedTrack.value?.name.value ?? 'No track'); session.focusedTrack.onChange(draw); draw();` | - |
+| <a id="focusedchannel"></a> `focusedChannel` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Track`](Track.md) \| [`Bus`](Bus.md)\> | LUNA's focused channel, the one its Focus channel strip shows: the main context's `lastSelectedTrack` resolved to a [Track](Track.md) or a [Bus](Bus.md). `undefined` when nothing has been focused or the channel is gone. Unlike [focusedTrack](#focusedtrack) it covers buses and never falls back to another channel, so it suits an action that should touch only the channel the user picked. LUNA keeps the focus when the selection is cleared (fact 248): check `context.selectionTracks` too if the channel must still be selected. **Example** `const muteFocused = async () => { const channel = session.focusedChannel.value; if (!channel) return; // nothing focused: do nothing rather than guess await channel.mute.set(!channel.mute.value); }; session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));` | - |
+| <a id="focusedtrack"></a> `focusedTrack` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Track`](Track.md)\> | The track the user is working on: the main context's `lastSelectedTrack`, else the first selected track, else the first visible track. `undefined` only when the session has no visible track. Notifies when the answer moves to a different track, not on every selection write. The last fallback follows tracks being added and removed, not a reorder. For an action that must touch only the channel the user picked, use [focusedChannel](#focusedchannel). **Example** `const draw = () => (label.textContent = session.focusedTrack.value?.name.value ?? 'No track'); session.focusedTrack.onChange(draw); draw();` | - |
 | <a id="groups"></a> `groups` | `readonly` | [`Groups`](Groups.md) | Mix, edit, plugin and send groups (facts 215-218). Not loaded by `ready()`: `await session.groups.load()`. | - |
 | <a id="loaded"></a> `loaded` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
 | <a id="lyrics"></a> `lyrics` | `readonly` | [`Lyrics`](Lyrics.md) | The session's lyrics, ruler and transcribed (fact 152). | - |
@@ -36,6 +37,7 @@
 | <a id="tracks"></a> `tracks` | `readonly` | [`Collection`](Collection.md)\<[`Track`](Track.md)\> | - | - |
 | <a id="transport"></a> `transport` | `readonly` | [`Transport`](Transport.md) | - | - |
 | <a id="uid"></a> `uid` | `readonly` | `string` | - | - |
+| <a id="undouid"></a> `undoUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the newest undo entry, `null` when there is none: it moves when an edit is recorded and on every undo or redo. A touched control write's entry is recorded about 100 ms after the write resolves (fact 251). | - |
 
 ## Accessors
 
@@ -231,6 +233,36 @@ Tracks a user sees: `tracksInOrder` without LUNA's system `click` and `count_in`
 
 ## Methods
 
+### abortTransaction()
+
+```ts
+abortTransaction(): Promise<boolean>;
+```
+
+Abort the session's open transaction, to recover from one a client left open: LUNA keeps
+a transaction open after the page that began it reloads or disconnects (fact 249), and
+edits such as `set_inserts` then answer `uasrv.invalid_object`. Resolves `true` when one
+was open and is now aborted, `false` when none was. LUNA aborts the session's newest
+transaction whichever client began it, so this can end another client's batch: use it to
+recover, not to end your own [transaction](#transaction) (throw from its function instead).
+
+#### Returns
+
+`Promise`\<`boolean`\>
+
+#### Example
+
+```ts
+try {
+  await slot.setPlugin('com.uaudio.uadx.1176');
+} catch (err) {
+  if (err.code === 'uasrv.invalid_object' && (await session.abortTransaction())) await slot.setPlugin('com.uaudio.uadx.1176');
+  else throw err;
+}
+```
+
+***
+
 ### addMarker()
 
 ```ts
@@ -297,6 +329,46 @@ channel, under the returned `fileUids`; with them it is written to those paths i
 
 ```ts
 const { render } = await session.bounce({ channelUids: [vocal.id], range: { startTick: 0, stopTick: 8 * Luna.TICKS_PER_BEAT } });
+await render.done();
+```
+
+***
+
+### bounceMain()
+
+```ts
+bounceMain(options): Promise<{
+  file: string;
+  render: Render;
+}>;
+```
+
+Render the main bus to a WAV file at `outputPath`, over `range` when given (LUNA honours a
+bounce's range exactly), restoring the user's selection afterwards. The file is 32-bit
+float at the engine's sample rate with the main bus's channels; LUNA takes no format,
+sample rate or bit depth (fact 252), so convert in the Add On for anything else. Resolves
+once the render has started; `render.done()` resolves when it completes, however short.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `options` | [`BounceMainOptions`](../interfaces/BounceMainOptions.md) |
+
+#### Returns
+
+`Promise`\<\{
+  `file`: `string`;
+  `render`: [`Render`](Render.md);
+\}\>
+
+#### Example
+
+```ts
+const { render, file } = await session.bounceMain({
+  outputPath: '/Users/me/Music/Exports/01 - Intro.wav',
+  range: { startTick: marker.location.value!, stopTick: next.location.value! },
+});
 await render.done();
 ```
 
@@ -475,12 +547,12 @@ exportMain(options): Promise<{
 }>;
 ```
 
-LUNA's own export (`export_session`): the main bus over the timeline selection, or
-`range`, to the session's export folder. The reply carries the path it wrote.
-
-The render is already running when this resolves, so a very short offline export can
-finish and be dropped before anything observes it; `render.done()` then rejects with
-`removed` although the file was written (fact 44).
+LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
+320 kbit/s VBR), into the package's `Exported Files` folder, named
+`<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
+that path. LUNA takes no range, format, sample rate or bitrate here, so a `range` rejects
+with `Luna.Unsupported`: for a range, or a path of your own, use [bounceMain](#bouncemain), which
+writes a WAV.
 
 #### Parameters
 
@@ -499,6 +571,7 @@ finish and be dropped before anything observes it; `render.done()` then rejects 
 
 ```ts
 const { render, file } = await session.exportMain({ name: 'Rough mix' });
+await render.done();
 ```
 
 ***
@@ -700,6 +773,46 @@ clip.start.value; // 0
 ```ts
 // Repeat a slice four bars later, in front of what is there.
 const again = await session.insertClip({ playlistUid: lane.id, copyOf: slice, startTick: slice.start.value! + 4 * Luna.WHOLE_NOTE, stopTick: slice.stop.value! + 4 * Luna.WHOLE_NOTE });
+```
+
+***
+
+### insertPlugins()
+
+```ts
+insertPlugins(inserts, options): Promise<Effect[]>;
+```
+
+Load plugins on several tracks or buses as one undo step, and resolve to their slots once
+every one has loaded. The inserts go out inside a batch transaction, and the wait comes
+after the commit, since LUNA holds the slots' pushes until then (fact 74). Each entry
+takes its channel's first empty effect slot that an earlier entry has not taken, or the
+slot it names. Nothing is sent when a channel has no free slot (`unavailable`) or two
+entries name the same slot (`invalid_slot`). A plugin that fails to load rejects with its
+`plugin_error` as the code (for example `mixer.missing_plug-in`) after the commit; the
+others stay loaded. Inside a transaction of your own, the inserts join it and this
+resolves without waiting: wait after your commit with [Effect.waitForPlugin](Effect.md#waitforplugin).
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `inserts` | readonly [`PluginInsert`](../interfaces/PluginInsert.md)[] |
+| `options` | [`InsertPluginsOptions`](../interfaces/InsertPluginsOptions.md) |
+
+#### Returns
+
+`Promise`\<[`Effect`](Effect.md)[]\>
+
+#### Example
+
+```ts
+const slots = await session.insertPlugins(
+  session.tracks.items.map((track) => ({ channel: track, pluginId: 'uaudio_neve_1073' })),
+  { name: 'Neve on every track' },
+);
+await Promise.all(slots.map((s) => s.controls.load()));
+slots[0].params.map((p) => p.name.value);
 ```
 
 ***
@@ -1226,6 +1339,9 @@ console.log(take.name.value, take.length! / Luna.TICKS_PER_BEAT, 'beats');
 redo(count): Promise<unknown>;
 ```
 
+Redo the last `count` undone steps, resolving once LUNA has pushed what changed, as
+[undo](#undo) does.
+
 #### Parameters
 
 | Parameter | Type | Default value |
@@ -1235,6 +1351,13 @@ redo(count): Promise<unknown>;
 #### Returns
 
 `Promise`\<`unknown`\>
+
+#### Example
+
+```ts
+await session.undo();
+await session.redo();
+```
 
 ***
 
@@ -1533,6 +1656,12 @@ await clip.midi.refresh();
 undo(count): Promise<unknown>;
 ```
 
+Undo the last `count` steps, and resolve once LUNA has pushed what the undo restored, so
+the model reads the restored values. LUNA answers `undo` before it pushes them, and records
+a one-shot control write's own undo entry about 100 ms after the write resolves (fact 251):
+an undo straight after such a write from this client first waits for that entry, so it
+undoes the write and not the step before it. Each wait is capped at 2 s.
+
 #### Parameters
 
 | Parameter | Type | Default value |
@@ -1542,6 +1671,14 @@ undo(count): Promise<unknown>;
 #### Returns
 
 `Promise`\<`unknown`\>
+
+#### Example
+
+```ts
+await track.gain.real.set(-6);
+await session.undo();
+track.gain.real.value; // 0 again
+```
 
 ***
 

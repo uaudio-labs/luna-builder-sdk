@@ -99,13 +99,14 @@ An entry missing any of these is dropped. One that can open as a `"window"` (the
 | `fixed_size` | boolean | `false` | `"window"` only: the window always opens at `width` x `height` and the user cannot resize, maximize or zoom it, or make it full screen. See below. |
 | `min_width`, `min_height`, `max_width`, `max_height` | int | none | `"window"` only: the smallest and largest page size, in pixels, the user can resize the window to, and that a size the page asks for is clamped to. See below. |
 | `run_hidden` | boolean | `false` | The page keeps running at full speed while it is hidden: timers are not slowed and the page is not suspended. For Add Ons that keep time, such as a sequencer. See below. |
-| `unload_on_close` | boolean | `false` | `"window"`, `"browser"` and `"editor"`: closing the Add On unloads its page, and opening it again loads it fresh, instead of keeping it running hidden. For Add Ons that hold the microphone, play audio or should reopen on their first screen. See below. |
+| `unload_on_close` | boolean | `true`, or `false` with `run_hidden` (`false` on LUNA 3.1.2 and earlier) | `"window"`, `"browser"` and `"editor"`: closing the Add On unloads its page, freeing its memory, and opening it again loads it fresh. `false` keeps a closed page loaded and running hidden. New Add Ons from `ua-builder new` declare `true`. See below. |
 | `version` | string | none | The Add On's own semver. LUNA reads it; a non-string value is ignored and never drops the entry. |
 | `manufacturer` | string | none | Who makes the Add On: your company or your own name. LUNA shows it in the **MANUFACTURER** column of **Settings > Add Ons**, where it also sorts and is matched by the search field; the column is blank without it. LUNA reports it as the `manufacturer` property under `/gui/add_ons/<id>` (`manufacturer` on `luna.gui.addOns` items in the SDK), `""` when there is none. A non-string value is ignored and never drops the entry. `ua-builder` rejects it. In the `add_ons` shape it can also go at the top level, where it is the default for every entry without one of its own; an entry's own value wins. A top-level value that is not a string is ignored. |
 | `description` | string or string[] | none | What the Add On does. An array of strings is concatenated with no separator, so a long description can be split across lines of JSON; the text carries its own line breaks: write `\n` where a new line should start (`["First sentence. ", "Second sentence.\n", "A new line."]`). LUNA reports the concatenated text as the `description` property under `/gui/add_ons/<id>` (`description` on `luna.gui.addOns` items in the SDK), `""` when there is none. It is not yet shown in LUNA's UI. Any other value, including an array holding something that is not a string, is ignored and never drops the entry. `ua-builder` rejects it. In the `add_ons` shape it can also go at the top level, describing the Add Ons together, where it is the default for every entry without one of its own; an entry's own value wins. A top-level value LUNA cannot read is ignored. |
 | `categories` | string[] | none | Where the Add On belongs in the showcase: one or more of the names in [Categories](#categories), written exactly as listed (`["MIDI", "Workflow"]`). LUNA reports them as the `categories` property under `/gui/add_ons/<id>` (`categories` on `luna.gui.addOns` items in the SDK), `[]` when there are none. LUNA does not check the names; anything other than an array of strings is ignored and never drops the entry. `ua-builder` rejects a name not on the list, a repeated one and an empty array, and warns when an Add On has none, suggesting some from its name and description. In the `add_ons` shape it can also go at the top level, where it is the default for every entry without its own; an entry's own value wins. |
 | `network` | string[] | none | The servers the page may reach, once the user allows them: `"api.example.com"`, `"*.example.com"` (subdomains only) or `"api.example.com:8443"`, over `https` and `wss`. **Without it the page reaches no server but LUNA on this computer.** See [Network](#network). LUNA drops an entry it cannot read and keeps the rest; `ua-builder` rejects it. In the `add_ons` shape it can also go at the top level, where it is the default for every entry without its own; an entry's own value (even `[]`) wins. |
 | `icon` | string | none | Image path, resolved like `html`. Works for `url` entries too. See below. |
+| `screenshot` | string | none | Image path, resolved like `html`: a picture of the Add On for its listing. Every Add On should have one: `ua-builder pack` makes a missing one with `ua-builder probe --mock --screenshot` and, when there is no `screenshot`, writes it as `screenshot.png` (`screenshot-<id>.png` in the `add_ons` shape) and adds it here. Replace the file with your own picture any time, or delete it to make a fresh one. When it cannot make one (it needs Chrome, and the page to load on the mock engine) it warns and packs without. A path outside the Add On folder is refused. |
 | `local_content_offset` | string | none | `html` only. Relative path from the manifest folder to the folder your page loads resources from. See below. |
 
 `target` values:
@@ -285,15 +286,19 @@ On in the wrong menu rather than an error. `ua-builder` rejects it.
 
 `unload_on_close`:
 
-- By default LUNA keeps an Add On's page loaded when the user closes it, so it reopens at
-  once, where the user left it. Until then the page keeps running hidden: a microphone it
-  opened stays open, audio it plays keeps playing, its timers keep firing (slowed, unless
-  `run_hidden`).
-- `true`: closing the Add On unloads its page, as if the tab were closed, which releases
-  everything the page held. Opening it again loads the page fresh, from its first screen.
-  LUNA removes the page's web view as it hides it, so do not count on `pagehide`,
-  `beforeunload` or `visibilitychange` running first: save what must survive as it changes
-  (session storage, or LUNA itself).
+- By default LUNA unloads an Add On's page when the user closes it, as if the tab were
+  closed, which releases everything the page held, its memory included. Opening it again
+  loads the page fresh, from its first screen. LUNA removes the page's web view as it hides
+  it, so do not count on `pagehide`, `beforeunload` or `visibilitychange` running first:
+  save what must survive as it changes (`session.storage`, or LUNA itself).
+- The default is `false` for an Add On that sets `run_hidden`: it keeps running when closed,
+  as a sequencer that keeps time must.
+- `false`: closing the Add On keeps its page loaded, so it reopens at once, where the user
+  left it. Until then the page keeps running hidden: a microphone it opened stays open, audio
+  it plays keeps playing, its timers keep firing (slowed, unless `run_hidden`), and it keeps
+  its memory, which adds up across Add Ons. Use it only when reopening must be instant.
+- LUNA 3.1.2 and earlier keep a closed page loaded unless the manifest says `true`. Declare
+  `"unload_on_close": true` (as `ua-builder new` does) for the same behaviour on every LUNA.
 - What counts as closing it:
   - `"window"`: its close button, Close Window, choosing its menu item while the window is in
     front, and, for a `show_with_session` window, the session closing.
@@ -307,10 +312,11 @@ On in the wrong menu rather than an error. `ua-builder` rejects it.
 - It has no effect on `"app"` entries: closing one already unloads its page.
 - It works with `run_hidden`: a page that sets both runs at full speed while hidden but open,
   and is unloaded when closed.
-- A value that is not a boolean is ignored, so the page stays loaded. `ua-builder` rejects it.
-- LUNA reports it as the `unload_on_close` property under `/gui/add_ons/<id>`
-  (`unloadOnClose` on `luna.gui.addOns` items in the SDK). A LUNA that predates
-  `unload_on_close` ignores it, and the page stays loaded when closed.
+- A value that is not a boolean is ignored, so the default applies. `ua-builder` rejects it.
+- LUNA reports what it will do on close as the `unload_on_close` property under
+  `/gui/add_ons/<id>` (`unloadOnClose` on `luna.gui.addOns` items in the SDK), default
+  included. A LUNA that predates `unload_on_close` ignores it, and the page stays loaded when
+  closed.
 
 `icon`:
 

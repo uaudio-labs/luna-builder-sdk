@@ -42,7 +42,7 @@ Every observable value is a `Prop`:
 
 ```js
 track.name.value;                       // read the cached value (undefined until loaded)
-const stop = track.name.onChange(() => render());   // no arguments; read .value
+const stop = track.name.onChange(() => render());   // no arguments; read .value; runs next frame, after .value moved
 await track.name.set('Lead Vocal');     // optimistic write, rolls back on rejection
 stop();
 ```
@@ -56,7 +56,7 @@ read. Notifications coalesce per frame. Writes resolve on acknowledgement; `.val
 ```js
 const session = await luna.session();   // focused session, subscribed and loaded
 session.name.value; session.canUndo.value; session.changeCount.value;
-await session.undo(); await session.redo(); await session.save({ label: 'v2' });
+await session.undo(); await session.redo(); await session.save({ label: 'v2' }); // undo/redo resolve with the restored values in the model
 await session.transaction('Rename all', async () => { /* many writes -> one undo step */ }); // { continuous: true } for a drag: each command replaces the last
 ```
 
@@ -179,7 +179,7 @@ for (const seg of pl.compiledClips.inOrder()) {             // non-overlapping, 
 ```js
 await luna.plugins.load();
 const comp = luna.plugins.find('1176')[0];          // or byCategory('Compressor')
-const slot = await track.insert(comp.id);           // first empty slot; resolves once loaded, rejects with plugin_error (fact 86)
+const slot = await track.insert(comp.id);           // first empty slot; resolves once loaded, rejects with plugin_error (fact 86); in a batch transaction it does not wait: use session.insertPlugins([{ channel, pluginId }]) for many in one undo step
 slot.loaded.value; slot.params; await slot.setIn(false); // parameters are Controls, touched on write; bypass is setIn, not `enabled`
 const sel = luna.presets.selection(slot.pluginId.value); await sel.ready();   // preset picker; sel.groups = tag chips by group (fact 120)
 await sel.search.set('warm'); await sel.toggleTag('Clean'); await sel.settled(); // filters names + tags, debounced, stale replies dropped
@@ -194,7 +194,7 @@ await session.addMarker(Luna.WHOLE_NOTE * 8, 'Chorus'); session.markers.sorted; 
 await marker.rename('Verse'); await marker.moveTo(Luna.WHOLE_NOTE * 12); Luna.formatBarBeat(marker.barBeat.value); marker.seconds.value; // both follow the tempo map
 await session.musical.setChords([{ tick: 0, name: 'C' }, { tick: Luna.WHOLE_NOTE, name: 'Am7/G' }]); // Chord ruler, one undo entry; session.musical.chords.sorted[1].parsed → { root: 'A', type: 'm7', bass: 'G' }
 await session.musical.setTempo(96); await session.musical.setTimeSignature(3, 4, 5);
-session.focusedTrack.value;  // last selected track, else first selected, else first visible
+session.focusedTrack.value; session.focusedChannel.value; // track to work on (falls back) | focused track or bus, else undefined
 await session.context.select({ startTick, stopTick, trackUids: [track.id] });
 await session.context.duplicate(); await session.context.nudge(Luna.SIXTEENTH_NOTE);
 await session.moveClips(toTick, { copy: true });    // uses the selection when no range given
@@ -258,7 +258,7 @@ Every command self-describes: `get <node>?properties=0&children=0` returns its J
 ## 13. Errors
 
 All errors are `Luna.Error` with `.code`: the engine's string (`uasrv.invalid_property`, `uasrv.read_only`,
-`uasrv.invalid_object`), or `not_running`, `timeout`, `disconnected`, `no_session`, `unsupported`, `unavailable`, `no_effect` (the edit
+`uasrv.invalid_object`), or `not_running`, `timeout`, `disconnected`, `invalid_path`, `no_session`, `unsupported`, `unavailable`, `no_effect` (the edit
 never showed, fact 71) or `disposed` (the node is gone; `node.onDispose(fn)`). A `get` on a missing path answers `{}`, not an error.
 
 ## 14. Testing

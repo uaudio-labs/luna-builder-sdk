@@ -345,11 +345,26 @@ interface MockEngineOptions {
      * whose Auto Gain feature is off, where the node does not exist (fact 191).
      */
     autoGain?: boolean;
+    /**
+     * Hold a session's pushes while a batch transaction is open on it and deliver them at the
+     * commit (or abort), as LUNA does (fact 74). Default `false`: pushes arrive at once. Turn it
+     * on to test code that must not wait for a push inside `session.transaction()`. The mock does
+     * not roll state back on an abort; reads answer the new state throughout.
+     */
+    holdBatchPushes?: boolean;
+    /**
+     * How long after a touch is released LUNA records the touch's undo entry (`undo_uid` moves),
+     * in ms. LUNA takes about 100 ms (fact 251); the default `0` records it at once so tests stay
+     * fast. Set it to test code that must not undo before the entry exists.
+     */
+    undoEntryDelayMs?: number;
 }
 declare class MockEngine {
     private readonly nodes;
     private readonly ports;
     private readonly faults;
+    /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
+    private readonly sessionUidsUsed;
     private pendingDeliveries;
     private settleWaiters;
     /** Every request any port made, oldest first. Useful for asserting what a model did. */
@@ -371,6 +386,17 @@ declare class MockEngine {
         contextType: string;
     }[];
     private readonly compiledClipFades;
+    private readonly holdBatchPushes;
+    private readonly undoEntryDelayMs;
+    /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
+    private readonly undoStacks;
+    /** Control values when a touch began, by control path. */
+    private readonly touchStarts;
+    private undoSerial;
+    /** Open transactions per session uid, oldest first: `true` for continuous (fact 249). */
+    private readonly openTransactions;
+    /** Pushes held per session uid while a batch transaction is open on it (fact 74). */
+    private readonly heldPushes;
     /** Per playlist path: published compiled-clip node names by start tick, and the next name. */
     private readonly compiled;
     constructor(options?: MockEngineOptions);
@@ -734,6 +760,22 @@ declare class MockEngine {
     addNode(path: string, spec?: MockNodeSpec): void;
     /** Remove a node and its subtree. Pushes `removed` to subscribers. */
     removeNode(path: string): void;
+    /**
+     * Load session `uid` over the focused one, as LUNA does (fact 245): the old session goes with
+     * one `removed` per node (deepest first; LUNA's order is not measured), the new one is added,
+     * and `focused_session` changes with no push.
+     *
+     * @example
+     * engine.addSession('big', { tracks: ['Vox', 'Bass'] });
+     * engine.loadOver('small', { tracks: ['Keys'] });
+     * await engine.settled();
+     * await luna.settled();
+     * luna.sessions.focused.value?.uid; // 'small'
+     */
+    loadOver(uid: string, options?: {
+        tracks?: string[];
+        name?: string;
+    }): void;
     /** Engine-side property change: updates the tree and pushes to every subscribed port. */
     setValue(nodePath: string, property: string, value: unknown): void;
     /**
@@ -770,7 +812,6 @@ declare class MockEngine {
     private fadeRows;
     /** Create or update a fade row the way `set_fade` does: shape only for a new one (fact 117). */
     private putFade;
-    /** The tick `seconds` after `tick` through the tempo map. */
     private tickAfter;
     /** Seconds at `tick`, integrating the session's tempo map (constant tempo between events). */
     private secondsAt;
@@ -825,6 +866,12 @@ declare class MockEngine {
      * (each with `outputs/main/controls/{gain,pan,mute}`, `controls/solo`, a meter and one
      * playlist), and the session-level commands the SDK uses.
      */
+    /**
+     * A uid for a new session: `s<n>` after the sessions open now, skipping any uid a session has
+     * had before. LUNA's are fresh uuids, so a client never sees a closed session's uid come back
+     * (a reused one would leave its cached Session, with the old name and package, in place).
+     */
+    newSessionUid(): string;
     addSession(uid: string, options?: {
         tracks?: string[];
         name?: string;
@@ -1040,8 +1087,7 @@ declare class MockEngine {
     private describe;
     /**
      * A plugin parameter's `real_value` wants a float literal (fact 142): a bare whole number is
-     * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`; the mock cannot
-     * address a control's `value` property, which it reads as the `/value` suffix.) The mock sees
+     * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`.) The mock sees
      * payload objects, so a `FloatLiteral` stands for the literal and a plain integer for the bare
      * token. Throws for a write to refuse.
      */
@@ -1098,7 +1144,16 @@ declare class MockEngine {
     }[]): number[];
     private recordRowId;
     private post;
+    private static readonly CONTROL_VIEWS;
+    private controlViews;
+    private recordUndo;
+    private publishUndo;
+    /** The undo entries of a session, oldest first, as uids. */
+    undoEntries(sessionUid: string): string[];
+    /** The number of transactions open on a session: one a client left open stays (fact 249). */
+    transactionsOpen(sessionUid: string): number;
     private push;
+    private maybeSettled;
 }
 /** One client connection to a {@link MockEngine}. */
 declare class MockPort implements Port {
@@ -1371,9 +1426,36 @@ declare function decodeMessage(text: string): WireMessage | undefined;
  * Notifications are coalesced: many changes in one frame produce one call per listener.
  */
 
-/** A readable, observable value. `value` is `undefined` until the first load or push. */
+/**
+ * A readable, observable value. `value` is `undefined` until the first load or push.
+ *
+ * `value` moves the moment a push or write lands; `onChange` listeners run later, once per
+ * animation frame (they are coalesced). So for a moment `value` can already hold the new state
+ * while no listener has run. Code that reads `value` on its own schedule, such as a
+ * `requestAnimationFrame` loop, must not assume a listener has prepared for the new value: work
+ * out what it needs from the values it reads, in the same frame.
+ *
+ * @example
+ * // A playhead loop: notice Play from the value itself, not from a playing.onChange listener.
+ * let playStart;
+ * function frame(now) {
+ *   const playing = session.transport.playing.value === true;
+ *   if (playing && playStart === undefined) playStart = now;
+ *   if (!playing) playStart = undefined;
+ *   requestAnimationFrame(frame);
+ * }
+ * requestAnimationFrame(frame);
+ */
 interface Prop<T> {
     readonly value: T | undefined;
+    /**
+     * Call `listener` (no arguments; read `value`) when the value moves. Runs at the next
+     * animation frame, after `value` has already changed; several changes in one frame call it
+     * once. Returns the function that stops it.
+     *
+     * @example
+     * const stop = track.name.onChange(() => (label.textContent = track.name.value ?? ''));
+     */
     onChange(listener: () => void): Unsubscribe;
 }
 /** A {@link Prop} that can be written. `set` is optimistic: `value` moves at once and rolls back on rejection. */
@@ -1470,11 +1552,20 @@ declare class Store {
     private readonly loaded;
     /** Nodes that have had at least one property written, by a read or a push. */
     private readonly propertied;
+    /** Nodes whose properties a read reply carried, so all of them are known. */
+    private readonly read_;
     /** Reads sent and not yet answered, for {@link readsSettled}. */
     private readonly inflight;
     private readonly eventListeners;
     /** The last value the engine confirmed for each property cell, for rolling back a refused write. */
     private readonly confirmed;
+    /**
+     * Every node path the maps above hold something for, by parent, and the property-cell keys of
+     * each, so {@link forget} walks only the subtree it drops. LUNA sends one `removed` per node
+     * when a session closes (fact 245): scanning every key for each was minutes of CPU.
+     */
+    private readonly kids;
+    private readonly cellKeys;
     private readonly statusUnsub;
     private wasDisconnected;
     private closed;
@@ -1504,6 +1595,11 @@ declare class Store {
     get pendingReads(): number;
     /** True once any property of `nodePath` has been written by a read or a push. */
     hasProperties(nodePath: string): boolean;
+    /**
+     * True once a read reply (of the node or of a folder above it) carried `nodePath`'s
+     * properties: all of them are known, unlike after a push of one.
+     */
+    wasRead(nodePath: string): boolean;
     private read;
     /**
      * Subscribe to `path` and load it. Refcounted: the wire subscription is shared and released
@@ -1528,8 +1624,13 @@ declare class Store {
     set(nodePath: string, property: string, value: unknown, wire?: unknown, params?: Record<string, string>): Promise<void>;
     /** Raw event tap, called before cells are written. For delta-stream properties. */
     onEvent(listener: (event: Event$1) => void): Unsubscribe;
-    /** Drop a subtree from the mirror (after a `removed`, or when a view is disposed). */
+    /**
+     * Drop a subtree from the mirror (after a `removed`, or when a view is disposed). Costs the
+     * size of the subtree, not of the mirror.
+     */
     forget(nodePath: string): void;
+    /** Record `path` and its ancestors in {@link kids}. */
+    private track;
     /** Re-`get` every loaded path. Called automatically after a reconnect. */
     reloadAll(): Promise<void>;
     close(): Promise<void>;
@@ -2673,6 +2774,12 @@ declare class Control extends Node {
      * panKnob.addEventListener('dblclick', () => track.main.pans[0]?.resetToDefault()); // centre
      */
     resetToDefault(): Promise<void>;
+    /**
+     * The session's `undo_uid` before a one-shot write, so an `undo` straight after can wait for
+     * the entry LUNA records about 100 ms after the touch is released (fact 251). `undefined`
+     * inside a transaction, whose commit makes the entry.
+     */
+    private undoMark;
     /** True while inside a {@link begin}/{@link end} pair. */
     get inGesture(): boolean;
     /** Raw touch state on the engine (`set_touch` command). Prefer begin/end; errors are swallowed. */
@@ -2682,7 +2789,14 @@ declare class Control extends Node {
 }
 
 declare class Controls extends Collection<Control> {
+    private onLoad?;
     private readonly named;
+    load(): Promise<void>;
+    reload(): Promise<void>;
+    watch(options?: {
+        recursive?: boolean;
+    }): ReturnType<Collection<Control>['watch']>;
+    private firstLoad;
     /**
      * The control called `name`. Always returns an object; its props are `undefined` until the
      * folder is loaded or the engine pushes it.
@@ -2914,6 +3028,19 @@ declare class Plugins extends Collection<Plugin> {
  * `effect_N` inserts. {@link isRecordFxSlot} and {@link insertSlotForAlias} help with the rest.
  */
 type InsertSlot = 'console' | 'instrument' | 'reserved_0' | `effect_${number}` | `record_fx_${number}` | 'sidechain_filter' | (string & {});
+/** Options for {@link Effect.setPlugin} and {@link Channel.insert}. */
+interface SetPluginOptions {
+    /** The plugin's name, stored with the slot. */
+    pluginName?: string;
+    /** A label for the effect; LUNA replaces it with the preset's own name when `presetUid` is given (fact 99). */
+    presetName?: string;
+    /** A preset uid from `luna.presets.find()` to load in the same undo step (fact 99). */
+    presetUid?: string;
+    /** Wait until the plugin has loaded or failed. Default `true`, and `false` inside a batch transaction. */
+    wait?: boolean;
+    /** How long to wait, in ms. Default 10 000. */
+    timeoutMs?: number;
+}
 /** The engine reports a missing plugin with this error string. */
 declare const PLUGIN_ERROR_MISSING = "mixer.missing_plug-in";
 declare class Effect extends Node {
@@ -2956,9 +3083,17 @@ declare class Effect extends Node {
     readonly editorOpen: Prop<boolean | undefined>;
     /**
      * Every child of the slot's `controls` folder, including parameters a cleared plugin left
-     * behind (fact 86). Prefer {@link params}.
+     * behind (fact 86). Prefer {@link params}. Once loaded, the folder is read again whenever
+     * the slot's plugin changes (a load, a clear, an undo or redo of either), because LUNA does
+     * not push every parameter change those make (fact 250).
      */
     readonly controls: Controls;
+    /**
+     * Read the controls again whenever the plugin or its instance changes. An undo of a load
+     * leaves the parameters marked initialized for this client, and a redo can rebuild them,
+     * without LUNA pushing either (fact 250).
+     */
+    private followPlugin;
     get isEmpty(): boolean;
     /** True for the user-facing `effect_N` slots. */
     get isEffectSlot(): boolean;
@@ -2981,6 +3116,11 @@ declare class Effect extends Node {
      * `plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
      * to resolve on the reply alone.
      *
+     * Inside a batch {@link Session.transaction} it resolves on the reply: LUNA holds the slot's
+     * pushes until the commit (fact 74), so waiting there could only time out. Wait after the
+     * commit with {@link waitForPlugin}, or use {@link Session.insertPlugins}, which does. `wait:
+     * true` inside a batch rejects with `unavailable` before anything is sent.
+     *
      * A preset can ride in the same call: `presetUid` (from {@link Presets.find}) makes LUNA
      * load that preset onto the effect — state and identity, which is what the preset browser
      * keys on — while `presetName` alone only labels the effect (fact 99).
@@ -2990,14 +3130,15 @@ declare class Effect extends Node {
      * slot.loaded.value; // true
      * const preset = await luna.presets.find('uaudio_qi', '4-Band EQ');
      * await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
+     *
+     * @example
+     * // Several slots as one undo step: insert inside the batch, wait after the commit.
+     * await session.transaction('Add EQs', async () => {
+     *   for (const s of slots) await s.setPlugin('uaudio_qi');
+     * });
+     * await Promise.all(slots.map((s) => s.waitForPlugin(10_000, 'uaudio_qi')));
      */
-    setPlugin(pluginId: string, options?: {
-        pluginName?: string;
-        presetName?: string;
-        presetUid?: string;
-        wait?: boolean;
-        timeoutMs?: number;
-    }): Promise<unknown>;
+    setPlugin(pluginId: string, options?: SetPluginOptions): Promise<unknown>;
     /**
      * The installed plugins LUNA would put in this slot, sorted by name: what LUNA's plugins
      * browser offers here (fact 127). An instrument slot lists instruments, an effect slot
@@ -3184,8 +3325,22 @@ declare class Output extends Node {
     /** The current destinations; `Prop.value` is typed as possibly undefined. */
     private list;
     private requestObjects;
-    /** Whether the output routes anywhere. */
+    /**
+     * Whether the output routes anywhere. Read from the `assignments` rows, which arrive with the
+     * output, so it is right once the output is loaded ({@link loadDestinations}, or a channel's
+     * `loadStrip()`), before the assignment objects behind {@link destinations} have been read.
+     */
     get assigned(): boolean;
+    /**
+     * Load this output's properties and its assignment objects, so {@link assigned},
+     * {@link destinations} and {@link busUid} are all current when it resolves.
+     *
+     * @example
+     * await track.main.loadDestinations();
+     * track.main.assigned;               // routed anywhere?
+     * track.main.destination.value?.name; // 'Main Output'
+     */
+    loadDestinations(): Promise<void>;
     /**
      * True on a stereo channel, where pan is two controls, `pan_left` and `pan_right`
      * (fact 84). Read from the owning channel's `stem_format`, or from the controls when
@@ -3277,6 +3432,11 @@ declare class Output extends Node {
 
 type AutomationMode = 'off' | 'read' | 'write' | 'touch' | 'latch';
 type StemFormat = 'mono' | 'stereo' | (string & {});
+/** Options for {@link Channel.insert}: a slot, and the plugin options of {@link Effect.setPlugin}. */
+interface InsertOptions extends SetPluginOptions {
+    /** The slot to load into, such as `effect_2`. Default: the first empty effect slot. */
+    slot?: string;
+}
 declare abstract class Channel extends Node {
     /** Uid of the owning session, for session-level commands that name this channel. */
     readonly sessionUid: string;
@@ -3302,8 +3462,21 @@ declare abstract class Channel extends Node {
     get effectSlots(): Effect[];
     /** Effect slots that hold a plugin. */
     get loadedEffects(): Effect[];
-    /** Load a plugin into the first empty effect slot (or a named slot). */
-    insert(pluginId: string, slot?: string): Promise<Effect | undefined>;
+    /**
+     * Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
+     * once the plugin has loaded (see {@link Effect.setPlugin} for `wait`, `timeoutMs` and the
+     * preset options). `undefined` when there is no empty slot or no slot of that name.
+     *
+     * Inside a batch {@link Session.transaction} it resolves on LUNA's reply without waiting,
+     * and the slot still reads empty until the commit (fact 74): a second `insert()` on the same
+     * channel in that batch would pick the same slot. Name the slots, or use
+     * {@link Session.insertPlugins}, which places and waits for several at once.
+     *
+     * @example
+     * const slot = await track.insert('com.uaudio.uadx.1176');
+     * await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
+     */
+    insert(pluginId: string, slotOrOptions?: string | InsertOptions): Promise<Effect | undefined>;
     /**
      * Set this track's or bus's automation mode (`off | read | write | touch | latch`) in one
      * undo step. `set_automode_on_tracks` takes track and bus uids alike (fact 167);
@@ -3322,7 +3495,10 @@ declare abstract class Channel extends Node {
     get mute(): Control;
     /** Main output level meter. */
     get meter(): Meter;
-    /** Load this strip's properties plus the main output's controls in two round trips. */
+    /**
+     * Load this strip's properties, the main output's controls, and its destinations, so
+     * `main.assigned` and `main.destination` are right when it resolves.
+     */
     loadStrip(): Promise<void>;
     protected release(): void;
 }
@@ -4348,9 +4524,14 @@ declare class Clip extends Node {
     readonly start: Prop<number>;
     /** Timeline end, ticks. */
     readonly stop: Prop<number>;
-    /** Offset into the source file, nanoseconds. */
+    /**
+     * Where the clip's audio starts in its source file, nanoseconds: the source position heard at
+     * {@link start}. A trim, or a Clear or split that cuts the clip's start, moves it with the
+     * edge (fact 77). Between `start` and `stop` the mapping is linear in time only for a clip
+     * without warp markers; use {@link sourceRangeAt} for any other position.
+     */
     readonly sourceStart: Prop<number>;
-    /** End offset into the source file, nanoseconds. */
+    /** Where the clip's audio ends in its source file, nanoseconds: the source position at {@link stop}. */
     readonly sourceStop: Prop<number>;
     /** Uid of the source audio file under the session's workspace `audio` folder. */
     readonly sourceUid: Prop<string>;
@@ -4436,19 +4617,48 @@ declare class Clip extends Node {
      */
     delete(): Promise<unknown>;
     /**
-     * Set new timeline bounds (ticks). With `split`, cut the clip instead of trimming it; with
+     * Set new timeline bounds (ticks), shorter or longer at either edge, as one undo step. The
+     * source offsets move with the edges. With `split`, cut the clip instead of trimming it; with
      * `stretch`, time-compress or expand the content to fit rather than revealing or hiding
      * source audio.
      *
+     * LUNA refuses the whole trim with `uasrv.invalid_value`, changing nothing, when an audio
+     * clip would need audio before the start or past the end of its source file, or when start is
+     * not before stop (fact 77). Check first with {@link sourceRangeAt} and the source's length.
      * `trim_clip` is a command of the **edit context**, not of the session.
      *
      * @example
      * await clip.trim(clip.start.value!, clip.stop.value! - Luna.QUARTER_NOTE);
+     *
+     * @example
+     * // Grow the start by a beat only if the file has audio there.
+     * const start = clip.start.value! - Luna.QUARTER_NOTE;
+     * const { sourceStartNs } = await clip.sourceRangeAt(start, clip.stop.value!);
+     * if (sourceStartNs >= 0) await clip.trim(start, clip.stop.value!);
      */
     trim(startTick: number, stopTick: number, options?: {
         split?: boolean;
         stretch?: boolean;
     }): Promise<unknown>;
+    /**
+     * The source-file range, in nanoseconds, that this clip would play between two timeline
+     * positions, as LUNA maps them for a trim (fact 77). The positions may lie outside the clip:
+     * the mapping carries on past its edges, so a trim tool can see how far the clip can grow
+     * before it runs out of audio (`sourceStartNs < 0`, or `sourceStopNs` past the source's
+     * `length`). It follows the clip's warp markers, through time, between `start` and `stop`
+     * and the markers; for a clip whose length follows ticks across a tempo change, LUNA maps in
+     * ticks and the answer is close rather than exact. Audio and video clips only; others reject
+     * with `unavailable`. Loads the warp markers and the tempo map on first use.
+     *
+     * @example
+     * const source = session.sources!.byId(clip.sourceUid.value!)!;
+     * const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(clip.start.value! - Luna.WHOLE_NOTE, clip.stop.value!);
+     * const canGrow = sourceStartNs >= 0 && sourceStopNs <= source.length.value!;
+     */
+    sourceRangeAt(startTick: number, stopTick: number): Promise<{
+        sourceStartNs: number;
+        sourceStopNs: number;
+    }>;
     /**
      * Move the clip so it starts at `toTick`, keeping its length, on its own playlist. One undo
      * step. Resolves to this clip, or with `copy` to the new copy once it is listed. LUNA's
@@ -5526,7 +5736,10 @@ declare function selectedNotes(value: unknown): readonly SelectedNotes[];
 declare class Context extends Node {
     readonly sessionUid: string;
     readonly contextType: Prop<ContextType>;
-    /** Selection range in ticks; `null` when nothing is selected. */
+    /**
+     * Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection
+     * property as the string `"null"` (fact 246); these four props read it as `null`.
+     */
     readonly selectionStart: WritableProp<number | null>;
     readonly selectionStop: WritableProp<number | null>;
     readonly selectionTracks: WritableProp<string[] | null>;
@@ -5547,6 +5760,7 @@ declare class Context extends Node {
      * The tick at the left edge of this window's timeline view, with {@link pixelsPerTick} the
      * horizontal scroll (fact 159). Stored with the session, not undoable; `undefined` until
      * something has set it. A page that draws its own timeline can share its scroll through it.
+     * LUNA's own timeline neither reads nor writes it: to scroll that, use {@link reveal}.
      *
      * @example
      * const x = (tick: number) => (tick - (ctx.timelineViewStartTick.value ?? 0)) * ctx.pixelsPerTick.value!;
@@ -5557,6 +5771,15 @@ declare class Context extends Node {
     /** Grid size such as `1_4`, `1_8`, `bar`. */
     readonly grid: WritableProp<string>;
     readonly linkEditAndPlay: WritableProp<boolean>;
+    /**
+     * LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected
+     * track moves the same control on the other selected tracks. LUNA keeps one setting for every
+     * window, so writing it on one context changes it on all (fact 247).
+     *
+     * @example
+     * const others = ctx.selectionGrouping.value ? selected.filter((t) => t !== dragged) : [];
+     */
+    readonly selectionGrouping: WritableProp<boolean>;
     readonly focus: Prop<string>;
     /** The window's saved settings, a JSON string LUNA writes on a delayed save. */
     readonly settings: Prop<string>;
@@ -5570,6 +5793,8 @@ declare class Context extends Node {
      * const gain = session.context.waveformZoom.value * 10 ** ((clip.gain.value ?? 0) / 20);
      */
     readonly waveformZoom: Prop<number>;
+    /** A writable prop that reads LUNA's string `"null"` as `null` (fact 246). */
+    private nullableProp;
     /**
      * Set range, tracks, playlists and/or focus in one go; omitted parts are left alone. `focus`
      * is what LUNA's selection commands act on: `timeline` for clips (fact 117).
@@ -5583,6 +5808,27 @@ declare class Context extends Node {
         trackUids?: string[];
         playlistUids?: string[];
         focus?: string;
+    }): Promise<void>;
+    /**
+     * Scroll this window's timeline in LUNA so `tick` is in view, the way LUNA follows a jog
+     * wheel (fact 253): when the tick is off screen, or within about 40 pixels of the edge it is
+     * moving towards, the view scrolls to put it in the middle; otherwise nothing moves. The zoom
+     * and the selection are left alone. LUNA scrolls only as far as the timeline reaches: past the
+     * last clip, marker or other content it stops at the end.
+     *
+     * `direction` says which edge counts as "near": `'forward'` (the default) for a tick the
+     * user is moving towards on the right, `'back'` for one on the left. It resolves once LUNA
+     * has taken the command; the scroll follows on LUNA's next UI pass. Nothing scrolls while the
+     * window shows another page or LUNA is playing with auto-scroll on. With no LUNA UI (a
+     * headless or wasm engine) it rejects with `Luna.Unsupported`.
+     *
+     * @example
+     * // Jump to a marker and bring it into view.
+     * await session.transport.setPlayStart(marker.location.value!);
+     * await session.context.reveal(marker.location.value!);
+     */
+    reveal(tick: number, options?: {
+        direction?: 'forward' | 'back';
     }): Promise<void>;
     /** The selected notes, decoded. Empty when nothing is selected. */
     get notes(): readonly SelectedNotes[];
@@ -6656,13 +6902,21 @@ declare class Render extends Node {
     readonly totalSamples: Prop<number | undefined>;
     /** 0..1, ready for a `<progress>` element. */
     readonly progress: Prop<number>;
+    /** How the render ended, once {@link follow} saw it: kept after LUNA drops the node (fact 44). */
+    private ended;
+    private stopFollowing;
     /** `completed`, `aborted` or `failed`: nothing more will happen. */
     get isTerminal(): boolean;
     /**
      * Resolve when the render completes; reject when it is aborted, fails, or the engine
-     * removes the node before it was seen to finish. A short offline render can finish and
-     * vanish before anything observes it (fact 44), which surfaces as a `removed` rejection
-     * even though the output was written.
+     * removes the node before it was seen to finish. A render from `session.bounce()`,
+     * `bounceMain()` or `exportMain()` is followed from its start, so even a short one that LUNA
+     * drops at once (fact 44) resolves; one found another way (`luna.renders`) is followed only
+     * from this call, and can still reject with `removed` though its output was written.
+     *
+     * @example
+     * const { render } = await session.bounceMain({ outputPath, range });
+     * await render.done();
      */
     done(timeoutMs?: number): Promise<void>;
     abort(): Promise<unknown>;
@@ -6819,6 +7073,25 @@ declare class Track extends Channel {
     /** Description of the assigned input. */
     readonly inputDesc: Prop<unknown>;
     readonly inputNodeUid: WritableProp<string | null>;
+    /**
+     * Why the track's audio input cannot be used, as LUNA's error code, or `null` when it is fine
+     * (`input_connection_error`; LUNA reports `''` then, fact 247). A "ready to record?" check
+     * reads it with {@link midiInputError}.
+     *
+     * @example
+     * const problems = session.tracks.items.filter((t) => t.recordEnabled.value && (t.inputError.value || t.midiInputError.value));
+     */
+    readonly inputError: Prop<string | null>;
+    /** The same for the track's MIDI input (`midi_input_connection_error`, fact 247). */
+    readonly midiInputError: Prop<string | null>;
+    /**
+     * The MIDI input source the track records from (`midi_input_source`), or `null` when none is
+     * chosen, as on a new instrument track (fact 247).
+     *
+     * @example
+     * label.textContent = t.midiInputSource.value ?? 'No MIDI input';
+     */
+    readonly midiInputSource: Prop<string | null>;
     /** Uid of the active playlist; the playlist object lives under `session.playlists`. */
     readonly playlistUid: Prop<string>;
     readonly hasPreamp: Prop<boolean>;
@@ -7176,12 +7449,31 @@ interface BounceOptions {
     };
 }
 interface ExportOptions {
+    /** The render's name. LUNA names the file after the session, not this (fact 252). */
     name?: string;
     realTime?: boolean;
+    /**
+     * @deprecated LUNA's export renders the whole session whatever the selection (fact 252), so
+     * `exportMain()` rejects a range with `Luna.Unsupported`. Use {@link Session.bounceMain}.
+     */
     range?: {
         startTick: number;
         stopTick: number;
     };
+}
+/** Options for {@link Session.bounceMain}. */
+interface BounceMainOptions {
+    /** Absolute path of the WAV file to write. */
+    outputPath: string;
+    /** Absolute ticks to render. Without it, the timeline selection (LUNA renders the whole session when there is none). */
+    range?: {
+        startTick: number;
+        stopTick: number;
+    };
+    /** The render's name. Default `'Main'`. */
+    name?: string;
+    /** Render in real time instead of offline. */
+    realTime?: boolean;
 }
 interface NewTrackOptions {
     /** Default `'Untitled'`. */
@@ -7283,6 +7575,22 @@ interface ReorderOptions {
      */
     after?: Channel | string | null;
 }
+/** One plugin for {@link Session.insertPlugins}. */
+interface PluginInsert extends Omit<SetPluginOptions, 'wait' | 'timeoutMs'> {
+    /** The track or bus to insert on. */
+    channel: Channel;
+    /** The plugin to load. */
+    pluginId: string;
+    /** The slot, such as `effect_2`. Default: the channel's first empty effect slot not taken by an earlier entry. */
+    slot?: string;
+}
+/** Options for {@link Session.insertPlugins}. */
+interface InsertPluginsOptions {
+    /** The undo entry's name. Default `'Insert plug-ins'`. */
+    name?: string;
+    /** How long to wait for each plugin after the commit, in ms. Default 10 000. */
+    timeoutMs?: number;
+}
 interface TransactionOptions {
     /**
      * A live gesture (a drag, a slider, a preview being regenerated) instead of a batch. Each
@@ -7306,6 +7614,12 @@ declare class Session extends Node {
     readonly sessionPackagePath: Prop<string>;
     readonly canUndo: Prop<boolean>;
     readonly canRedo: Prop<boolean>;
+    /**
+     * The uid of the newest undo entry, `null` when there is none: it moves when an edit is
+     * recorded and on every undo or redo. A touched control write's entry is recorded about
+     * 100 ms after the write resolves (fact 251).
+     */
+    readonly undoUid: Prop<string | null>;
     readonly changeCount: Prop<number>;
     /**
      * The session's solo mode, writable (fact 157). LUNA refuses any value but the two
@@ -7345,6 +7659,7 @@ declare class Session extends Node {
      * selected track, else the first visible track. `undefined` only when the session has no
      * visible track. Notifies when the answer moves to a different track, not on every
      * selection write. The last fallback follows tracks being added and removed, not a reorder.
+     * For an action that must touch only the channel the user picked, use {@link focusedChannel}.
      *
      * @example
      * const draw = () => (label.textContent = session.focusedTrack.value?.name.value ?? 'No track');
@@ -7352,11 +7667,29 @@ declare class Session extends Node {
      * draw();
      */
     readonly focusedTrack: Prop<Track>;
+    /**
+     * LUNA's focused channel, the one its Focus channel strip shows: the main context's
+     * `lastSelectedTrack` resolved to a {@link Track} or a {@link Bus}. `undefined` when nothing
+     * has been focused or the channel is gone. Unlike {@link focusedTrack} it covers buses and
+     * never falls back to another channel, so it suits an action that should touch only the
+     * channel the user picked. LUNA keeps the focus when the selection is cleared (fact 248):
+     * check `context.selectionTracks` too if the channel must still be selected.
+     *
+     * @example
+     * const muteFocused = async () => {
+     *   const channel = session.focusedChannel.value;
+     *   if (!channel) return; // nothing focused: do nothing rather than guess
+     *   await channel.mute.set(!channel.mute.value);
+     * };
+     * session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));
+     */
+    readonly focusedChannel: Prop<Track | Bus>;
     private sourcesCollection;
     private sourcesRelease;
-    private openTransaction;
     private watchRelease;
     private readyPromise;
+    /** The uid behind {@link focusedChannel}: `lastSelectedTrack` while it names a track or bus. */
+    private focusedChannelId;
     /** The uid behind {@link focusedTrack}; a uid that names no track (a bus, a deleted track) is skipped. */
     private focusedTrackId;
     /**
@@ -7582,8 +7915,29 @@ declare class Session extends Node {
      * track.name.value; // the preset's name
      */
     newTrackFromPreset(preset: Pick<PresetRow, 'uid' | 'name'>, options?: NewTrackFromPresetOptions): Promise<Track[]>;
+    /**
+     * Undo the last `count` steps, and resolve once LUNA has pushed what the undo restored, so
+     * the model reads the restored values. LUNA answers `undo` before it pushes them, and records
+     * a one-shot control write's own undo entry about 100 ms after the write resolves (fact 251):
+     * an undo straight after such a write from this client first waits for that entry, so it
+     * undoes the write and not the step before it. Each wait is capped at 2 s.
+     *
+     * @example
+     * await track.gain.real.set(-6);
+     * await session.undo();
+     * track.gain.real.value; // 0 again
+     */
     undo(count?: number): Promise<unknown>;
+    /**
+     * Redo the last `count` undone steps, resolving once LUNA has pushed what changed, as
+     * {@link undo} does.
+     *
+     * @example
+     * await session.undo();
+     * await session.redo();
+     */
     redo(count?: number): Promise<unknown>;
+    private undoOrRedo;
     /** Save (commit) the session. */
     save(options?: {
         label?: string;
@@ -7613,6 +7967,43 @@ declare class Session extends Node {
      * await clip.midi.refresh();
      */
     transaction<T>(name: string, fn: () => Promise<T>, options?: TransactionOptions): Promise<T>;
+    /**
+     * Abort the session's open transaction, to recover from one a client left open: LUNA keeps
+     * a transaction open after the page that began it reloads or disconnects (fact 249), and
+     * edits such as `set_inserts` then answer `uasrv.invalid_object`. Resolves `true` when one
+     * was open and is now aborted, `false` when none was. LUNA aborts the session's newest
+     * transaction whichever client began it, so this can end another client's batch: use it to
+     * recover, not to end your own {@link transaction} (throw from its function instead).
+     *
+     * @example
+     * try {
+     *   await slot.setPlugin('com.uaudio.uadx.1176');
+     * } catch (err) {
+     *   if (err.code === 'uasrv.invalid_object' && (await session.abortTransaction())) await slot.setPlugin('com.uaudio.uadx.1176');
+     *   else throw err;
+     * }
+     */
+    abortTransaction(): Promise<boolean>;
+    /**
+     * Load plugins on several tracks or buses as one undo step, and resolve to their slots once
+     * every one has loaded. The inserts go out inside a batch transaction, and the wait comes
+     * after the commit, since LUNA holds the slots' pushes until then (fact 74). Each entry
+     * takes its channel's first empty effect slot that an earlier entry has not taken, or the
+     * slot it names. Nothing is sent when a channel has no free slot (`unavailable`) or two
+     * entries name the same slot (`invalid_slot`). A plugin that fails to load rejects with its
+     * `plugin_error` as the code (for example `mixer.missing_plug-in`) after the commit; the
+     * others stay loaded. Inside a transaction of your own, the inserts join it and this
+     * resolves without waiting: wait after your commit with {@link Effect.waitForPlugin}.
+     *
+     * @example
+     * const slots = await session.insertPlugins(
+     *   session.tracks.items.map((track) => ({ channel: track, pluginId: 'uaudio_neve_1073' })),
+     *   { name: 'Neve on every track' },
+     * );
+     * await Promise.all(slots.map((s) => s.controls.load()));
+     * slots[0].params.map((p) => p.name.value);
+     */
+    insertPlugins(inserts: readonly PluginInsert[], options?: InsertPluginsOptions): Promise<Effect[]>;
     /** True while a {@link transaction} is open, of either kind. */
     get batching(): boolean;
     /** The kind of {@link transaction} open now, or `undefined` outside one. */
@@ -7850,18 +8241,38 @@ declare class Session extends Node {
         fileUids: string[];
     }>;
     /**
-     * LUNA's own export (`export_session`): the main bus over the timeline selection, or
-     * `range`, to the session's export folder. The reply carries the path it wrote.
+     * LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
+     * 320 kbit/s VBR), into the package's `Exported Files` folder, named
+     * `<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
+     * that path. LUNA takes no range, format, sample rate or bitrate here, so a `range` rejects
+     * with `Luna.Unsupported`: for a range, or a path of your own, use {@link bounceMain}, which
+     * writes a WAV.
      *
-     * The render is already running when this resolves, so a very short offline export can
-     * finish and be dropped before anything observes it; `render.done()` then rejects with
-     * `removed` although the file was written (fact 44).
-     *
-     * @example const { render, file } = await session.exportMain({ name: 'Rough mix' });
+     * @example
+     * const { render, file } = await session.exportMain({ name: 'Rough mix' });
+     * await render.done();
      */
     exportMain(options?: ExportOptions): Promise<{
         render: Render;
         file: string | undefined;
+    }>;
+    /**
+     * Render the main bus to a WAV file at `outputPath`, over `range` when given (LUNA honours a
+     * bounce's range exactly), restoring the user's selection afterwards. The file is 32-bit
+     * float at the engine's sample rate with the main bus's channels; LUNA takes no format,
+     * sample rate or bit depth (fact 252), so convert in the Add On for anything else. Resolves
+     * once the render has started; `render.done()` resolves when it completes, however short.
+     *
+     * @example
+     * const { render, file } = await session.bounceMain({
+     *   outputPath: '/Users/me/Music/Exports/01 - Intro.wav',
+     *   range: { startTick: marker.location.value!, stopTick: next.location.value! },
+     * });
+     * await render.done();
+     */
+    bounceMain(options: BounceMainOptions): Promise<{
+        render: Render;
+        file: string;
     }>;
     /**
      * Apply `range` as the timeline selection for the duration of a render, and hand back a
@@ -7942,8 +8353,11 @@ declare function normalizePackageUid(uid: string | undefined | null): string;
 declare class Sessions extends Node {
     /** Open sessions. */
     readonly items: Collection<Session>;
-    /** Uid of the focused session, writable. */
-    readonly focusedUid: WritableProp<string>;
+    /**
+     * Uid of the focused session, writable; `null` when no session is open (LUNA reports 32
+     * zeros then, fact 245).
+     */
+    readonly focusedUid: WritableProp<string | null>;
     /** The focused Session object, when it is among the open ones. */
     readonly focused: Prop<Session | undefined>;
     private readyPromise;
@@ -7953,6 +8367,12 @@ declare class Sessions extends Node {
      * later has its properties read as it appears (`await luna.settled()` waits for that).
      */
     ready(): Promise<void>;
+    /**
+     * LUNA does not push `focused_session` when a session is loaded over the focused one (fact
+     * 245), so `focusedUid` would keep naming the closed session and `focused` would read
+     * `undefined`. When the list changes and `focusedUid` is not in it, read it again.
+     */
+    private refreshFocus;
     private readonly headers;
     /** Read a session's own properties once, so `sessionPackageUid` is known without `ready()`. */
     private readHeader;
@@ -8098,10 +8518,11 @@ declare class AddOn extends Node {
      */
     readonly runHidden: Prop<boolean>;
     /**
-     * The manifest's `unload_on_close`: `false` unless it says `true`. With `true` LUNA unloads
-     * the page when the Add On is closed and loads it fresh when it is opened again, instead of
-     * keeping it running hidden. Meaningful for `'window'`, `'browser'` and `'editor'`.
-     * `undefined` on a LUNA older than the property.
+     * Whether closing the Add On unloads its page (`unload_on_close`): LUNA then loads it fresh
+     * when it is opened again, instead of keeping it running hidden. The manifest's value, else
+     * LUNA's default: `true` unless the Add On sets `run_hidden` (LUNA 3.1.2 and earlier:
+     * `false`). Meaningful for `'window'`, `'browser'` and `'editor'`. `undefined` on a LUNA
+     * older than the property.
      */
     readonly unloadOnClose: Prop<boolean>;
     /** The manifest's `manufacturer`, or `''` when it has none. */
@@ -10680,6 +11101,7 @@ type luna_BarBeat = BarBeat;
 type luna_Bindings = Bindings;
 declare const luna_Bindings: typeof Bindings;
 type luna_BootOptions = BootOptions;
+type luna_BounceMainOptions = BounceMainOptions;
 type luna_BounceOptions = BounceOptions;
 type luna_Breakpoint = Breakpoint;
 type luna_BreakpointNode = BreakpointNode;
@@ -10814,6 +11236,8 @@ type luna_ImportPathOptions = ImportPathOptions;
 type luna_ImportedFile = ImportedFile;
 type luna_InputAnalysisKind = InputAnalysisKind;
 type luna_InsertClipOptions = InsertClipOptions;
+type luna_InsertOptions = InsertOptions;
+type luna_InsertPluginsOptions = InsertPluginsOptions;
 type luna_InsertSlot = InsertSlot;
 type luna_InstrumentAnalysis = InstrumentAnalysis;
 declare const luna_InstrumentAnalysis: typeof InstrumentAnalysis;
@@ -10940,6 +11364,7 @@ declare const luna_Playlist: typeof Playlist;
 type luna_Plugin = Plugin;
 declare const luna_Plugin: typeof Plugin;
 type luna_PluginFormat = PluginFormat;
+type luna_PluginInsert = PluginInsert;
 type luna_PluginManifest = PluginManifest;
 type luna_PluginQueryOptions = PluginQueryOptions;
 type luna_PluginRequirement = PluginRequirement;
@@ -11021,6 +11446,7 @@ type luna_SessionType = SessionType;
 type luna_Sessions = Sessions;
 declare const luna_Sessions: typeof Sessions;
 type luna_SetPageOptions = SetPageOptions;
+type luna_SetPluginOptions = SetPluginOptions;
 type luna_SetWarpOptions = SetWarpOptions;
 type luna_SettablePage = SettablePage;
 type luna_SettleOptions = SettleOptions;
@@ -11224,7 +11650,7 @@ declare const luna_waveformPeak: typeof waveformPeak;
 declare const luna_writable: typeof writable;
 declare const luna_yieldTask: typeof yieldTask;
 declare namespace luna {
-  export { luna_ADD_ON_CATEGORIES as ADD_ON_CATEGORIES, luna_AUTOMATION_MODES as AUTOMATION_MODES, luna_ActiveAudioEngine as ActiveAudioEngine, type luna_ActiveAudioEngineInfo as ActiveAudioEngineInfo, type luna_AddLyricOptions as AddLyricOptions, luna_AddOn as AddOn, type luna_AddOnCategory as AddOnCategory, type luna_AddOnCategoryInfo as AddOnCategoryInfo, type luna_AddOnInstalledFrom as AddOnInstalledFrom, luna_AddOnInstance as AddOnInstance, type luna_AddOnTarget as AddOnTarget, type luna_AffectedTracksOptions as AffectedTracksOptions, type luna_AlgType as AlgType, type luna_AnalysisKind as AnalysisKind, luna_AnalysisNode as AnalysisNode, luna_Assistant as Assistant, type luna_AudioDeviceInfo as AudioDeviceInfo, type luna_AudioHealth as AudioHealth, type luna_AudioInput as AudioInput, luna_AudioSource as AudioSource, luna_AutoGain as AutoGain, luna_AutoGainChannel as AutoGainChannel, type luna_AutoGainStartOptions as AutoGainStartOptions, type luna_AutoGainStatus as AutoGainStatus, type luna_AutoGainTarget as AutoGainTarget, luna_Automation as Automation, type luna_AutomationMode as AutomationMode, type luna_AutomationModeName as AutomationModeName, luna_BUS_TYPES as BUS_TYPES, type luna_BarBeat as BarBeat, luna_Bindings as Bindings, type luna_BootOptions as BootOptions, type luna_BounceOptions as BounceOptions, type luna_Breakpoint as Breakpoint, luna_BreakpointNode as BreakpointNode, luna_Bus as Bus, type luna_BusType as BusType, luna_COARSE_PAIRS_PER_FINE as COARSE_PAIRS_PER_FINE, luna_COARSE_PAIR_NS as COARSE_PAIR_NS, luna_CONTROL_TYPES as CONTROL_TYPES, luna_CUE_COUNT as CUE_COUNT, luna_Cell as Cell, luna_Channel as Channel, type luna_ChannelRef as ChannelRef, luna_Chord as Chord, luna_ChordAnalysis as ChordAnalysis, type luna_ChordAnalysisResult as ChordAnalysisResult, type luna_ChordSegment as ChordSegment, type luna_ChordSpec as ChordSpec, luna_Chords as Chords, luna_Client as Client, luna_Clip as Clip, type luna_ClipAudio as ClipAudio, type luna_ClipLike as ClipLike, type luna_ClipNote as ClipNote, type luna_ClipSnapshot as ClipSnapshot, type luna_ClipType as ClipType, type luna_ClockOptions as ClockOptions, luna_Collection as Collection, type luna_CommandHandler as CommandHandler, luna_CompiledClip as CompiledClip, type luna_CompiledClipLike as CompiledClipLike, type luna_CompiledClipSnapshot as CompiledClipSnapshot, luna_CompiledClips as CompiledClips, type luna_CompiledFade as CompiledFade, type luna_ConnectOptions as ConnectOptions, luna_ConnectionLost as ConnectionLost, luna_Context as Context, type luna_ContextType as ContextType, luna_Control as Control, type luna_ControlBinding as ControlBinding, type luna_ControlType as ControlType, type luna_ControlValue as ControlValue, type luna_ControlValueRange as ControlValueRange, luna_Controls as Controls, type luna_CreateFromTemplateOptions as CreateFromTemplateOptions, type luna_CreateSessionOptions as CreateSessionOptions, type luna_CrossfadeAlign as CrossfadeAlign, luna_DEFAULT_LUNA_PORT as DEFAULT_LUNA_PORT, luna_DEFAULT_SHORTCUTS as DEFAULT_SHORTCUTS, luna_DISPLAY_TICKS_PER_BEAT as DISPLAY_TICKS_PER_BEAT, type luna_Destination as Destination, luna_Device as Device, luna_DeviceInput as DeviceInput, luna_DeviceInputs as DeviceInputs, luna_DeviceOutput as DeviceOutput, luna_DeviceOutputs as DeviceOutputs, luna_Devices as Devices, luna_Disposed as Disposed, type luna_DragOptions as DragOptions, type luna_DragStartLike as DragStartLike, luna_Drivers as Drivers, luna_EDIT_SHORTCUTS as EDIT_SHORTCUTS, luna_EDIT_TIMEOUT_MS as EDIT_TIMEOUT_MS, luna_EIGHTH_NOTE as EIGHTH_NOTE, luna_Effect as Effect, type luna_Engine as Engine, UAError as Error, type luna_ErrorCode as ErrorCode, luna_ErrorCodes as ErrorCodes, luna_ErrorNotice as ErrorNotice, type luna_ErrorNoticeLevel as ErrorNoticeLevel, luna_ErrorNotices as ErrorNotices, type Event$1 as Event, type luna_EventHandler as EventHandler, type luna_ExportOptions as ExportOptions, type luna_ExtractionOptions as ExtractionOptions, luna_FOLDER_MODES as FOLDER_MODES, type luna_FadeShape as FadeShape, type luna_FileEntry as FileEntry, luna_FloatLiteral as FloatLiteral, type luna_FolderAnomaly as FolderAnomaly, type luna_FolderAnomalyKind as FolderAnomalyKind, type luna_FolderChannel as FolderChannel, type luna_FolderMode as FolderMode, type luna_FolderRow as FolderRow, luna_FolderTree as FolderTree, luna_GROUP_ATTRIBUTES as GROUP_ATTRIBUTES, type luna_Gesture as Gesture, type luna_GestureOptions as GestureOptions, type luna_GetOptions as GetOptions, luna_Group as Group, type luna_GroupAttribute as GroupAttribute, luna_Groups as Groups, luna_Gui as Gui, type luna_GuiPage as GuiPage, luna_GuiWindow as GuiWindow, luna_HALF_NOTE as HALF_NOTE, luna_HIDDEN_SESSION_TYPES as HIDDEN_SESSION_TYPES, luna_INPUT_ANALYSIS_KINDS as INPUT_ANALYSIS_KINDS, luna_INSERT_ALIAS_PREFIX as INSERT_ALIAS_PREFIX, type luna_ImportPathOptions as ImportPathOptions, type luna_ImportedFile as ImportedFile, type luna_InputAnalysisKind as InputAnalysisKind, type luna_InsertClipOptions as InsertClipOptions, type luna_InsertSlot as InsertSlot, luna_InstrumentAnalysis as InstrumentAnalysis, type luna_InstrumentAnalysisResult as InstrumentAnalysisResult, luna_Job as Job, type luna_JobCriteria as JobCriteria, type luna_JobResult as JobResult, luna_JobRun as JobRun, type luna_JobRunOptions as JobRunOptions, type luna_JobSnapshot as JobSnapshot, luna_Jobs as Jobs, type luna_KeptReason as KeptReason, luna_KeyAnalysis as KeyAnalysis, type luna_KeyAnalysisResult as KeyAnalysisResult, type luna_KeyCandidate as KeyCandidate, type luna_KeyCombo as KeyCombo, luna_KeySignature as KeySignature, type luna_KnownControlType as KnownControlType, type luna_KnownStemFormat as KnownStemFormat, luna_LUNA_CHANNEL_PLUGIN_ID as LUNA_CHANNEL_PLUGIN_ID, luna_LUNA_DEVICE_UID as LUNA_DEVICE_UID, luna_LUNA_EXTENSION_PLUGIN_IDS as LUNA_EXTENSION_PLUGIN_IDS, type luna_LengthFollows as LengthFollows, type luna_List as List, type luna_Location as Location, type luna_LocationOptions as LocationOptions, type luna_LogFn as LogFn, type luna_LogLevel as LogLevel, luna_Lyric as Lyric, type luna_LyricProviders as LyricProviders, type luna_LyricWord as LyricWord, luna_Lyrics as Lyrics, luna_MAX_CUE_BUSES as MAX_CUE_BUSES, luna_MAX_SECRET_BYTES as MAX_SECRET_BYTES, luna_MAX_SECRET_NAME_LENGTH as MAX_SECRET_NAME_LENGTH, luna_MAX_SYSEX_BYTES as MAX_SYSEX_BYTES, luna_Marker as Marker, luna_Markers as Markers, luna_Meter as Meter, luna_MidiClip as MidiClip, luna_MidiDevice as MidiDevice, luna_MidiDevices as MidiDevices, type luna_MidiEvent as MidiEvent, type luna_MidiHost as MidiHost, luna_MidiInput as MidiInput, type luna_MidiInputListenOptions as MidiInputListenOptions, type luna_MidiInputMessage as MidiInputMessage, type luna_MidiInputTarget as MidiInputTarget, type luna_MidiInputType as MidiInputType, type luna_MidiOperation as MidiOperation, luna_MidiOutputAssignment as MidiOutputAssignment, type luna_MidiOutputDestination as MidiOutputDestination, type luna_MidiOutputTarget as MidiOutputTarget, luna_MidiOutputs as MidiOutputs, luna_MidiPort as MidiPort, type luna_MidiRoute as MidiRoute, type luna_MidiRow as MidiRow, type luna_MidiRowData as MidiRowData, luna_MockEngine as MockEngine, type luna_MockEngineOptions as MockEngineOptions, type luna_MockJobPlan as MockJobPlan, type luna_MockMidiRow as MockMidiRow, type luna_MockMidiSent as MockMidiSent, type luna_MockNodeSpec as MockNodeSpec, luna_MockPort as MockPort, type luna_ModuleFactory as ModuleFactory, type luna_MoveToFolderOptions as MoveToFolderOptions, luna_Musical as Musical, luna_NEG_INFINITY_DB as NEG_INFINITY_DB, type luna_NestedFileEntry as NestedFileEntry, type luna_NewBusOptions as NewBusOptions, type luna_NewFolderOptions as NewFolderOptions, type luna_NewGroupOptions as NewGroupOptions, type luna_NewNote as NewNote, type luna_NewSessionType as NewSessionType, type luna_NewTrackFromPresetOptions as NewTrackFromPresetOptions, type luna_NewTrackOptions as NewTrackOptions, luna_NoSessionOpen as NoSessionOpen, luna_Node as Node, luna_NotRunning as NotRunning, type luna_Note as Note, luna_ONE_TWENTY_EIGHTH_NOTE as ONE_TWENTY_EIGHTH_NOTE, luna_OVERVIEW_PAIR_NS as OVERVIEW_PAIR_NS, type luna_Operation as Operation, luna_Output as Output, type luna_OutputAssignment as OutputAssignment, type luna_Overview as Overview, type luna_OverviewInfo as OverviewInfo, type luna_OverviewKind as OverviewKind, type luna_OverviewOptions as OverviewOptions, luna_PLUGIN_ERROR_MISSING as PLUGIN_ERROR_MISSING, luna_POST_RECORD_COMMANDS as POST_RECORD_COMMANDS, luna_PROGRESS_SUPPRESSION_MAX_MS as PROGRESS_SUPPRESSION_MAX_MS, type luna_PairRange as PairRange, type luna_ParsedChord as ParsedChord, type luna_PathDrop as PathDrop, type luna_PathDropHandlers as PathDropHandlers, luna_Playlist as Playlist, luna_Plugin as Plugin, type luna_PluginFormat as PluginFormat, type luna_PluginManifest as PluginManifest, type luna_PluginQueryOptions as PluginQueryOptions, type luna_PluginRequirement as PluginRequirement, type luna_PluginRow as PluginRow, type luna_PluginSdkType as PluginSdkType, type luna_PluginWindow as PluginWindow, luna_Plugins as Plugins, type luna_Port as Port, type luna_PortStatus as PortStatus, type luna_PostRecordCommand as PostRecordCommand, luna_PreferenceContext as PreferenceContext, luna_Preferences as Preferences, type luna_PresetQueryOptions as PresetQueryOptions, type luna_PresetRecommendation as PresetRecommendation, type luna_PresetRow as PresetRow, luna_PresetSelection as PresetSelection, type luna_PresetSelectionOptions as PresetSelectionOptions, type luna_PresetTagGroup as PresetTagGroup, luna_Presets as Presets, type luna_ProgressSuppression as ProgressSuppression, type luna_ProgressTask as ProgressTask, type luna_Prop as Prop, type luna_PropKey as PropKey, luna_QUARTER_NOTE as QUARTER_NOTE, type luna_QueryOptions as QueryOptions, type luna_QwertyKeyEvent as QwertyKeyEvent, luna_QwertyMidi as QwertyMidi, luna_RECORD_LOOP_MARGIN_TICKS as RECORD_LOOP_MARGIN_TICKS, type luna_RangeOptions as RangeOptions, type luna_RecPlayMode as RecPlayMode, type luna_RecentSessionRow as RecentSessionRow, luna_RecentSessions as RecentSessions, type luna_RecordOptions as RecordOptions, luna_RecordTake as RecordTake, luna_RecordTakes as RecordTakes, type luna_Releasable as Releasable, luna_Render as Render, luna_Renders as Renders, type luna_ReorderOptions as ReorderOptions, luna_RequestTimeout as RequestTimeout, type luna_RollDuration as RollDuration, luna_SEND_COUNT as SEND_COUNT, luna_SESSION_TYPES as SESSION_TYPES, luna_SIXTEENTH_NOTE as SIXTEENTH_NOTE, luna_SIXTY_FOURTH_NOTE as SIXTY_FOURTH_NOTE, luna_STEM_FORMATS as STEM_FORMATS, luna_Scheduler as Scheduler, type luna_SecretStorage as SecretStorage, luna_Secrets as Secrets, type luna_SeekOptions as SeekOptions, type luna_SeekTarget as SeekTarget, type luna_SelectedNotes as SelectedNotes, type luna_SelectionSnapshot as SelectionSnapshot, luna_SendMidi as SendMidi, type luna_SendMidiTrackTarget as SendMidiTrackTarget, luna_Session as Session, luna_SessionPackage as SessionPackage, type luna_SessionPackageRow as SessionPackageRow, luna_SessionStorage as SessionStorage, type luna_SessionType as SessionType, luna_Sessions as Sessions, type luna_SetPageOptions as SetPageOptions, type luna_SetWarpOptions as SetWarpOptions, type luna_SettablePage as SettablePage, type luna_SettleOptions as SettleOptions, type luna_ShortcutBindings as ShortcutBindings, type luna_ShortcutCommand as ShortcutCommand, type luna_ShortcutKeyEvent as ShortcutKeyEvent, type luna_ShortcutPlatform as ShortcutPlatform, luna_Shortcuts as Shortcuts, type luna_ShortcutsBinding as ShortcutsBinding, type luna_ShortcutsOptions as ShortcutsOptions, type luna_SocketConstructor as SocketConstructor, type luna_SocketLike as SocketLike, type luna_SoloMode as SoloMode, luna_SourceAnalysis as SourceAnalysis, type luna_SourceDragItems as SourceDragItems, type luna_SourceLookup as SourceLookup, luna_SourceOrigin as SourceOrigin, luna_SourceUsage as SourceUsage, type luna_SourceUsageEntry as SourceUsageEntry, type luna_SourceUse as SourceUse, type luna_StatusListener as StatusListener, type luna_StemFormat as StemFormat, luna_StorageContext as StorageContext, type luna_StorageEditOptions as StorageEditOptions, luna_Store as Store, type luna_SubscribeOptions as SubscribeOptions, type luna_SuppressProgressOptions as SuppressProgressOptions, luna_THIRTY_SECOND_NOTE as THIRTY_SECOND_NOTE, luna_TICKS_PER_BEAT as TICKS_PER_BEAT, luna_TICKS_PER_DISPLAY_TICK as TICKS_PER_DISPLAY_TICK, luna_TRACK_PRESET_CATEGORIES as TRACK_PRESET_CATEGORIES, luna_TRACK_TYPES as TRACK_TYPES, luna_Taper as Taper, type luna_TaperMarksOptions as TaperMarksOptions, type luna_TaperName as TaperName, type luna_TemplateQueryOptions as TemplateQueryOptions, luna_TempoAnalysis as TempoAnalysis, type luna_TempoAnalysisResult as TempoAnalysisResult, type luna_TempoCandidate as TempoCandidate, luna_TempoEvent as TempoEvent, luna_TimeSignature as TimeSignature, luna_Timeline as Timeline, type luna_TraceWaveformOptions as TraceWaveformOptions, luna_Track as Track, type luna_TrackPresetCategory as TrackPresetCategory, type luna_TrackPresetPlugin as TrackPresetPlugin, luna_TrackPresetSelection as TrackPresetSelection, type luna_TrackPresetSelectionOptions as TrackPresetSelectionOptions, type luna_TrackType as TrackType, type luna_TransactionMode as TransactionMode, type luna_TransactionOptions as TransactionOptions, type luna_TranscribeOptions as TranscribeOptions, luna_TransientAnalysis as TransientAnalysis, type luna_TransientAnalysisResult as TransientAnalysisResult, luna_Transport as Transport, type luna_TransportLocation as TransportLocation, type luna_Unsubscribe as Unsubscribe, luna_Unsupported as Unsupported, type luna_UnusedMedia as UnusedMedia, type luna_UploadOptions as UploadOptions, luna_VERSION as VERSION, type luna_Verb as Verb, type luna_VisibleRowsOptions as VisibleRowsOptions, luna_WARP_TRANSIENT_ZONE_NS as WARP_TRANSIENT_ZONE_NS, luna_WAVEFORM_PAGE as WAVEFORM_PAGE, luna_WHOLE_NOTE as WHOLE_NOTE, luna_Warp as Warp, type luna_WarpMarker as WarpMarker, type luna_WarpType as WarpType, luna_Warps as Warps, luna_WasmEngine as WasmEngine, type luna_WasmHooks as WasmHooks, type luna_WasmModule as WasmModule, luna_WasmPort as WasmPort, type luna_WasmPortOptions as WasmPortOptions, type luna_WasmState as WasmState, type luna_WaveformChannel as WaveformChannel, type luna_WaveformColumns as WaveformColumns, type luna_WaveformLane as WaveformLane, type luna_WaveformPathTarget as WaveformPathTarget, type luna_WaveformRange as WaveformRange, type luna_WaveformScale as WaveformScale, luna_Waveforms as Waveforms, luna_WebSocketPort as WebSocketPort, type luna_WebSocketPortOptions as WebSocketPortOptions, type luna_WireMessage as WireMessage, luna_Workspace as Workspace, type luna_WritableProp as WritableProp, luna_addOnTarget as addOnTarget, luna_audioNsAtTick as audioNsAtTick, luna_automationModeOrdinal as automationModeOrdinal, luna_beatsToTicks as beatsToTicks, luna_bindClock as bindClock, luna_bindDrag as bindDrag, luna_bindGesture as bindGesture, luna_bindRange as bindRange, luna_bindShortcuts as bindShortcuts, luna_bootWasmEngine as bootWasmEngine, luna_canDropPaths as canDropPaths, luna_clients as clients, luna_clipAudio as clipAudio, luna_clipGainAt as clipGainAt, luna_clipTypeFrom as clipTypeFrom, luna_compiledClipAudio as compiledClipAudio, luna_connect as connect, luna_consoleLog as consoleLog, luna_dbToGain as dbToGain, luna_decodeMessage as decodeMessage, luna_decodeMidiData as decodeMidiData, luna_decodeMidiEvents as decodeMidiEvents, luna_derived as derived, luna_dotted as dotted, luna_encodeMidiData as encodeMidiData, luna_encodePayload as encodePayload, luna_encodeRequest as encodeRequest, luna_eventMatches as eventMatches, luna_expandMulti as expandMulti, luna_fileUrl as fileUrl, luna_float as float, luna_folderTree as folderTree, luna_formatBarBeat as formatBarBeat, luna_formatMinSec as formatMinSec, luna_formatRollDuration as formatRollDuration, luna_formatTimeSignature as formatTimeSignature, luna_gainToDb as gainToDb, luna_getOptionsToParams as getOptionsToParams, luna_hasNativeBridge as hasNativeBridge, luna_insertSlotForAlias as insertSlotForAlias, luna_isAddOnCategory as isAddOnCategory, luna_isEmbeddedInLuna as isEmbeddedInLuna, luna_isHiddenSessionType as isHiddenSessionType, luna_isInsertAliasPluginId as isInsertAliasPluginId, luna_isLunaEnginePort as isLunaEnginePort, luna_isLunaExtensionPluginId as isLunaExtensionPluginId, luna_isRecordFxSlot as isRecordFxSlot, luna_isTerminalJobStatus as isTerminalJobStatus, luna_joinPath as joinPath, luna_kindForScale as kindForScale, luna_listOf as listOf, luna_locationOptions as locationOptions, luna_midiByte as midiByte, luna_normalizeChordName as normalizeChordName, luna_normalizePackageUid as normalizePackageUid, luna_onPathDrop as onPathDrop, luna_pairNotes as pairNotes, luna_pairNs as pairNs, luna_pairRange as pairRange, luna_parseBusType as parseBusType, luna_parseChord as parseChord, luna_parseControlType as parseControlType, luna_parseFolderMode as parseFolderMode, luna_parseRollDuration as parseRollDuration, luna_parseSessionType as parseSessionType, luna_parseStemFormat as parseStemFormat, luna_parseTrackType as parseTrackType, luna_pluginFormat as pluginFormat, luna_pluginVersionMeets as pluginVersionMeets, luna_propertyValue as propertyValue, luna_requireTick as requireTick, luna_secondsToTicks as secondsToTicks, luna_selectedNotes as selectedNotes, luna_settle as settle, luna_shallowEquals as shallowEquals, luna_sourceDisplayName as sourceDisplayName, luna_sourceFilePath as sourceFilePath, luna_splitPath as splitPath, luna_startSourceDrag as startSourceDrag, luna_stripValueSuffix as stripValueSuffix, luna_suggestAddOnCategories as suggestAddOnCategories, luna_ticksToBeats as ticksToBeats, luna_ticksToSeconds as ticksToSeconds, luna_toEvent as toEvent, luna_traceWaveform as traceWaveform, luna_triplet as triplet, luna_wasmUpdateToEvent as wasmUpdateToEvent, luna_waveformColumns as waveformColumns, luna_waveformLanes as waveformLanes, luna_waveformPeak as waveformPeak, luna_writable as writable, luna_yieldTask as yieldTask };
+  export { luna_ADD_ON_CATEGORIES as ADD_ON_CATEGORIES, luna_AUTOMATION_MODES as AUTOMATION_MODES, luna_ActiveAudioEngine as ActiveAudioEngine, type luna_ActiveAudioEngineInfo as ActiveAudioEngineInfo, type luna_AddLyricOptions as AddLyricOptions, luna_AddOn as AddOn, type luna_AddOnCategory as AddOnCategory, type luna_AddOnCategoryInfo as AddOnCategoryInfo, type luna_AddOnInstalledFrom as AddOnInstalledFrom, luna_AddOnInstance as AddOnInstance, type luna_AddOnTarget as AddOnTarget, type luna_AffectedTracksOptions as AffectedTracksOptions, type luna_AlgType as AlgType, type luna_AnalysisKind as AnalysisKind, luna_AnalysisNode as AnalysisNode, luna_Assistant as Assistant, type luna_AudioDeviceInfo as AudioDeviceInfo, type luna_AudioHealth as AudioHealth, type luna_AudioInput as AudioInput, luna_AudioSource as AudioSource, luna_AutoGain as AutoGain, luna_AutoGainChannel as AutoGainChannel, type luna_AutoGainStartOptions as AutoGainStartOptions, type luna_AutoGainStatus as AutoGainStatus, type luna_AutoGainTarget as AutoGainTarget, luna_Automation as Automation, type luna_AutomationMode as AutomationMode, type luna_AutomationModeName as AutomationModeName, luna_BUS_TYPES as BUS_TYPES, type luna_BarBeat as BarBeat, luna_Bindings as Bindings, type luna_BootOptions as BootOptions, type luna_BounceMainOptions as BounceMainOptions, type luna_BounceOptions as BounceOptions, type luna_Breakpoint as Breakpoint, luna_BreakpointNode as BreakpointNode, luna_Bus as Bus, type luna_BusType as BusType, luna_COARSE_PAIRS_PER_FINE as COARSE_PAIRS_PER_FINE, luna_COARSE_PAIR_NS as COARSE_PAIR_NS, luna_CONTROL_TYPES as CONTROL_TYPES, luna_CUE_COUNT as CUE_COUNT, luna_Cell as Cell, luna_Channel as Channel, type luna_ChannelRef as ChannelRef, luna_Chord as Chord, luna_ChordAnalysis as ChordAnalysis, type luna_ChordAnalysisResult as ChordAnalysisResult, type luna_ChordSegment as ChordSegment, type luna_ChordSpec as ChordSpec, luna_Chords as Chords, luna_Client as Client, luna_Clip as Clip, type luna_ClipAudio as ClipAudio, type luna_ClipLike as ClipLike, type luna_ClipNote as ClipNote, type luna_ClipSnapshot as ClipSnapshot, type luna_ClipType as ClipType, type luna_ClockOptions as ClockOptions, luna_Collection as Collection, type luna_CommandHandler as CommandHandler, luna_CompiledClip as CompiledClip, type luna_CompiledClipLike as CompiledClipLike, type luna_CompiledClipSnapshot as CompiledClipSnapshot, luna_CompiledClips as CompiledClips, type luna_CompiledFade as CompiledFade, type luna_ConnectOptions as ConnectOptions, luna_ConnectionLost as ConnectionLost, luna_Context as Context, type luna_ContextType as ContextType, luna_Control as Control, type luna_ControlBinding as ControlBinding, type luna_ControlType as ControlType, type luna_ControlValue as ControlValue, type luna_ControlValueRange as ControlValueRange, luna_Controls as Controls, type luna_CreateFromTemplateOptions as CreateFromTemplateOptions, type luna_CreateSessionOptions as CreateSessionOptions, type luna_CrossfadeAlign as CrossfadeAlign, luna_DEFAULT_LUNA_PORT as DEFAULT_LUNA_PORT, luna_DEFAULT_SHORTCUTS as DEFAULT_SHORTCUTS, luna_DISPLAY_TICKS_PER_BEAT as DISPLAY_TICKS_PER_BEAT, type luna_Destination as Destination, luna_Device as Device, luna_DeviceInput as DeviceInput, luna_DeviceInputs as DeviceInputs, luna_DeviceOutput as DeviceOutput, luna_DeviceOutputs as DeviceOutputs, luna_Devices as Devices, luna_Disposed as Disposed, type luna_DragOptions as DragOptions, type luna_DragStartLike as DragStartLike, luna_Drivers as Drivers, luna_EDIT_SHORTCUTS as EDIT_SHORTCUTS, luna_EDIT_TIMEOUT_MS as EDIT_TIMEOUT_MS, luna_EIGHTH_NOTE as EIGHTH_NOTE, luna_Effect as Effect, type luna_Engine as Engine, UAError as Error, type luna_ErrorCode as ErrorCode, luna_ErrorCodes as ErrorCodes, luna_ErrorNotice as ErrorNotice, type luna_ErrorNoticeLevel as ErrorNoticeLevel, luna_ErrorNotices as ErrorNotices, type Event$1 as Event, type luna_EventHandler as EventHandler, type luna_ExportOptions as ExportOptions, type luna_ExtractionOptions as ExtractionOptions, luna_FOLDER_MODES as FOLDER_MODES, type luna_FadeShape as FadeShape, type luna_FileEntry as FileEntry, luna_FloatLiteral as FloatLiteral, type luna_FolderAnomaly as FolderAnomaly, type luna_FolderAnomalyKind as FolderAnomalyKind, type luna_FolderChannel as FolderChannel, type luna_FolderMode as FolderMode, type luna_FolderRow as FolderRow, luna_FolderTree as FolderTree, luna_GROUP_ATTRIBUTES as GROUP_ATTRIBUTES, type luna_Gesture as Gesture, type luna_GestureOptions as GestureOptions, type luna_GetOptions as GetOptions, luna_Group as Group, type luna_GroupAttribute as GroupAttribute, luna_Groups as Groups, luna_Gui as Gui, type luna_GuiPage as GuiPage, luna_GuiWindow as GuiWindow, luna_HALF_NOTE as HALF_NOTE, luna_HIDDEN_SESSION_TYPES as HIDDEN_SESSION_TYPES, luna_INPUT_ANALYSIS_KINDS as INPUT_ANALYSIS_KINDS, luna_INSERT_ALIAS_PREFIX as INSERT_ALIAS_PREFIX, type luna_ImportPathOptions as ImportPathOptions, type luna_ImportedFile as ImportedFile, type luna_InputAnalysisKind as InputAnalysisKind, type luna_InsertClipOptions as InsertClipOptions, type luna_InsertOptions as InsertOptions, type luna_InsertPluginsOptions as InsertPluginsOptions, type luna_InsertSlot as InsertSlot, luna_InstrumentAnalysis as InstrumentAnalysis, type luna_InstrumentAnalysisResult as InstrumentAnalysisResult, luna_Job as Job, type luna_JobCriteria as JobCriteria, type luna_JobResult as JobResult, luna_JobRun as JobRun, type luna_JobRunOptions as JobRunOptions, type luna_JobSnapshot as JobSnapshot, luna_Jobs as Jobs, type luna_KeptReason as KeptReason, luna_KeyAnalysis as KeyAnalysis, type luna_KeyAnalysisResult as KeyAnalysisResult, type luna_KeyCandidate as KeyCandidate, type luna_KeyCombo as KeyCombo, luna_KeySignature as KeySignature, type luna_KnownControlType as KnownControlType, type luna_KnownStemFormat as KnownStemFormat, luna_LUNA_CHANNEL_PLUGIN_ID as LUNA_CHANNEL_PLUGIN_ID, luna_LUNA_DEVICE_UID as LUNA_DEVICE_UID, luna_LUNA_EXTENSION_PLUGIN_IDS as LUNA_EXTENSION_PLUGIN_IDS, type luna_LengthFollows as LengthFollows, type luna_List as List, type luna_Location as Location, type luna_LocationOptions as LocationOptions, type luna_LogFn as LogFn, type luna_LogLevel as LogLevel, luna_Lyric as Lyric, type luna_LyricProviders as LyricProviders, type luna_LyricWord as LyricWord, luna_Lyrics as Lyrics, luna_MAX_CUE_BUSES as MAX_CUE_BUSES, luna_MAX_SECRET_BYTES as MAX_SECRET_BYTES, luna_MAX_SECRET_NAME_LENGTH as MAX_SECRET_NAME_LENGTH, luna_MAX_SYSEX_BYTES as MAX_SYSEX_BYTES, luna_Marker as Marker, luna_Markers as Markers, luna_Meter as Meter, luna_MidiClip as MidiClip, luna_MidiDevice as MidiDevice, luna_MidiDevices as MidiDevices, type luna_MidiEvent as MidiEvent, type luna_MidiHost as MidiHost, luna_MidiInput as MidiInput, type luna_MidiInputListenOptions as MidiInputListenOptions, type luna_MidiInputMessage as MidiInputMessage, type luna_MidiInputTarget as MidiInputTarget, type luna_MidiInputType as MidiInputType, type luna_MidiOperation as MidiOperation, luna_MidiOutputAssignment as MidiOutputAssignment, type luna_MidiOutputDestination as MidiOutputDestination, type luna_MidiOutputTarget as MidiOutputTarget, luna_MidiOutputs as MidiOutputs, luna_MidiPort as MidiPort, type luna_MidiRoute as MidiRoute, type luna_MidiRow as MidiRow, type luna_MidiRowData as MidiRowData, luna_MockEngine as MockEngine, type luna_MockEngineOptions as MockEngineOptions, type luna_MockJobPlan as MockJobPlan, type luna_MockMidiRow as MockMidiRow, type luna_MockMidiSent as MockMidiSent, type luna_MockNodeSpec as MockNodeSpec, luna_MockPort as MockPort, type luna_ModuleFactory as ModuleFactory, type luna_MoveToFolderOptions as MoveToFolderOptions, luna_Musical as Musical, luna_NEG_INFINITY_DB as NEG_INFINITY_DB, type luna_NestedFileEntry as NestedFileEntry, type luna_NewBusOptions as NewBusOptions, type luna_NewFolderOptions as NewFolderOptions, type luna_NewGroupOptions as NewGroupOptions, type luna_NewNote as NewNote, type luna_NewSessionType as NewSessionType, type luna_NewTrackFromPresetOptions as NewTrackFromPresetOptions, type luna_NewTrackOptions as NewTrackOptions, luna_NoSessionOpen as NoSessionOpen, luna_Node as Node, luna_NotRunning as NotRunning, type luna_Note as Note, luna_ONE_TWENTY_EIGHTH_NOTE as ONE_TWENTY_EIGHTH_NOTE, luna_OVERVIEW_PAIR_NS as OVERVIEW_PAIR_NS, type luna_Operation as Operation, luna_Output as Output, type luna_OutputAssignment as OutputAssignment, type luna_Overview as Overview, type luna_OverviewInfo as OverviewInfo, type luna_OverviewKind as OverviewKind, type luna_OverviewOptions as OverviewOptions, luna_PLUGIN_ERROR_MISSING as PLUGIN_ERROR_MISSING, luna_POST_RECORD_COMMANDS as POST_RECORD_COMMANDS, luna_PROGRESS_SUPPRESSION_MAX_MS as PROGRESS_SUPPRESSION_MAX_MS, type luna_PairRange as PairRange, type luna_ParsedChord as ParsedChord, type luna_PathDrop as PathDrop, type luna_PathDropHandlers as PathDropHandlers, luna_Playlist as Playlist, luna_Plugin as Plugin, type luna_PluginFormat as PluginFormat, type luna_PluginInsert as PluginInsert, type luna_PluginManifest as PluginManifest, type luna_PluginQueryOptions as PluginQueryOptions, type luna_PluginRequirement as PluginRequirement, type luna_PluginRow as PluginRow, type luna_PluginSdkType as PluginSdkType, type luna_PluginWindow as PluginWindow, luna_Plugins as Plugins, type luna_Port as Port, type luna_PortStatus as PortStatus, type luna_PostRecordCommand as PostRecordCommand, luna_PreferenceContext as PreferenceContext, luna_Preferences as Preferences, type luna_PresetQueryOptions as PresetQueryOptions, type luna_PresetRecommendation as PresetRecommendation, type luna_PresetRow as PresetRow, luna_PresetSelection as PresetSelection, type luna_PresetSelectionOptions as PresetSelectionOptions, type luna_PresetTagGroup as PresetTagGroup, luna_Presets as Presets, type luna_ProgressSuppression as ProgressSuppression, type luna_ProgressTask as ProgressTask, type luna_Prop as Prop, type luna_PropKey as PropKey, luna_QUARTER_NOTE as QUARTER_NOTE, type luna_QueryOptions as QueryOptions, type luna_QwertyKeyEvent as QwertyKeyEvent, luna_QwertyMidi as QwertyMidi, luna_RECORD_LOOP_MARGIN_TICKS as RECORD_LOOP_MARGIN_TICKS, type luna_RangeOptions as RangeOptions, type luna_RecPlayMode as RecPlayMode, type luna_RecentSessionRow as RecentSessionRow, luna_RecentSessions as RecentSessions, type luna_RecordOptions as RecordOptions, luna_RecordTake as RecordTake, luna_RecordTakes as RecordTakes, type luna_Releasable as Releasable, luna_Render as Render, luna_Renders as Renders, type luna_ReorderOptions as ReorderOptions, luna_RequestTimeout as RequestTimeout, type luna_RollDuration as RollDuration, luna_SEND_COUNT as SEND_COUNT, luna_SESSION_TYPES as SESSION_TYPES, luna_SIXTEENTH_NOTE as SIXTEENTH_NOTE, luna_SIXTY_FOURTH_NOTE as SIXTY_FOURTH_NOTE, luna_STEM_FORMATS as STEM_FORMATS, luna_Scheduler as Scheduler, type luna_SecretStorage as SecretStorage, luna_Secrets as Secrets, type luna_SeekOptions as SeekOptions, type luna_SeekTarget as SeekTarget, type luna_SelectedNotes as SelectedNotes, type luna_SelectionSnapshot as SelectionSnapshot, luna_SendMidi as SendMidi, type luna_SendMidiTrackTarget as SendMidiTrackTarget, luna_Session as Session, luna_SessionPackage as SessionPackage, type luna_SessionPackageRow as SessionPackageRow, luna_SessionStorage as SessionStorage, type luna_SessionType as SessionType, luna_Sessions as Sessions, type luna_SetPageOptions as SetPageOptions, type luna_SetPluginOptions as SetPluginOptions, type luna_SetWarpOptions as SetWarpOptions, type luna_SettablePage as SettablePage, type luna_SettleOptions as SettleOptions, type luna_ShortcutBindings as ShortcutBindings, type luna_ShortcutCommand as ShortcutCommand, type luna_ShortcutKeyEvent as ShortcutKeyEvent, type luna_ShortcutPlatform as ShortcutPlatform, luna_Shortcuts as Shortcuts, type luna_ShortcutsBinding as ShortcutsBinding, type luna_ShortcutsOptions as ShortcutsOptions, type luna_SocketConstructor as SocketConstructor, type luna_SocketLike as SocketLike, type luna_SoloMode as SoloMode, luna_SourceAnalysis as SourceAnalysis, type luna_SourceDragItems as SourceDragItems, type luna_SourceLookup as SourceLookup, luna_SourceOrigin as SourceOrigin, luna_SourceUsage as SourceUsage, type luna_SourceUsageEntry as SourceUsageEntry, type luna_SourceUse as SourceUse, type luna_StatusListener as StatusListener, type luna_StemFormat as StemFormat, luna_StorageContext as StorageContext, type luna_StorageEditOptions as StorageEditOptions, luna_Store as Store, type luna_SubscribeOptions as SubscribeOptions, type luna_SuppressProgressOptions as SuppressProgressOptions, luna_THIRTY_SECOND_NOTE as THIRTY_SECOND_NOTE, luna_TICKS_PER_BEAT as TICKS_PER_BEAT, luna_TICKS_PER_DISPLAY_TICK as TICKS_PER_DISPLAY_TICK, luna_TRACK_PRESET_CATEGORIES as TRACK_PRESET_CATEGORIES, luna_TRACK_TYPES as TRACK_TYPES, luna_Taper as Taper, type luna_TaperMarksOptions as TaperMarksOptions, type luna_TaperName as TaperName, type luna_TemplateQueryOptions as TemplateQueryOptions, luna_TempoAnalysis as TempoAnalysis, type luna_TempoAnalysisResult as TempoAnalysisResult, type luna_TempoCandidate as TempoCandidate, luna_TempoEvent as TempoEvent, luna_TimeSignature as TimeSignature, luna_Timeline as Timeline, type luna_TraceWaveformOptions as TraceWaveformOptions, luna_Track as Track, type luna_TrackPresetCategory as TrackPresetCategory, type luna_TrackPresetPlugin as TrackPresetPlugin, luna_TrackPresetSelection as TrackPresetSelection, type luna_TrackPresetSelectionOptions as TrackPresetSelectionOptions, type luna_TrackType as TrackType, type luna_TransactionMode as TransactionMode, type luna_TransactionOptions as TransactionOptions, type luna_TranscribeOptions as TranscribeOptions, luna_TransientAnalysis as TransientAnalysis, type luna_TransientAnalysisResult as TransientAnalysisResult, luna_Transport as Transport, type luna_TransportLocation as TransportLocation, type luna_Unsubscribe as Unsubscribe, luna_Unsupported as Unsupported, type luna_UnusedMedia as UnusedMedia, type luna_UploadOptions as UploadOptions, luna_VERSION as VERSION, type luna_Verb as Verb, type luna_VisibleRowsOptions as VisibleRowsOptions, luna_WARP_TRANSIENT_ZONE_NS as WARP_TRANSIENT_ZONE_NS, luna_WAVEFORM_PAGE as WAVEFORM_PAGE, luna_WHOLE_NOTE as WHOLE_NOTE, luna_Warp as Warp, type luna_WarpMarker as WarpMarker, type luna_WarpType as WarpType, luna_Warps as Warps, luna_WasmEngine as WasmEngine, type luna_WasmHooks as WasmHooks, type luna_WasmModule as WasmModule, luna_WasmPort as WasmPort, type luna_WasmPortOptions as WasmPortOptions, type luna_WasmState as WasmState, type luna_WaveformChannel as WaveformChannel, type luna_WaveformColumns as WaveformColumns, type luna_WaveformLane as WaveformLane, type luna_WaveformPathTarget as WaveformPathTarget, type luna_WaveformRange as WaveformRange, type luna_WaveformScale as WaveformScale, luna_Waveforms as Waveforms, luna_WebSocketPort as WebSocketPort, type luna_WebSocketPortOptions as WebSocketPortOptions, type luna_WireMessage as WireMessage, luna_Workspace as Workspace, type luna_WritableProp as WritableProp, luna_addOnTarget as addOnTarget, luna_audioNsAtTick as audioNsAtTick, luna_automationModeOrdinal as automationModeOrdinal, luna_beatsToTicks as beatsToTicks, luna_bindClock as bindClock, luna_bindDrag as bindDrag, luna_bindGesture as bindGesture, luna_bindRange as bindRange, luna_bindShortcuts as bindShortcuts, luna_bootWasmEngine as bootWasmEngine, luna_canDropPaths as canDropPaths, luna_clients as clients, luna_clipAudio as clipAudio, luna_clipGainAt as clipGainAt, luna_clipTypeFrom as clipTypeFrom, luna_compiledClipAudio as compiledClipAudio, luna_connect as connect, luna_consoleLog as consoleLog, luna_dbToGain as dbToGain, luna_decodeMessage as decodeMessage, luna_decodeMidiData as decodeMidiData, luna_decodeMidiEvents as decodeMidiEvents, luna_derived as derived, luna_dotted as dotted, luna_encodeMidiData as encodeMidiData, luna_encodePayload as encodePayload, luna_encodeRequest as encodeRequest, luna_eventMatches as eventMatches, luna_expandMulti as expandMulti, luna_fileUrl as fileUrl, luna_float as float, luna_folderTree as folderTree, luna_formatBarBeat as formatBarBeat, luna_formatMinSec as formatMinSec, luna_formatRollDuration as formatRollDuration, luna_formatTimeSignature as formatTimeSignature, luna_gainToDb as gainToDb, luna_getOptionsToParams as getOptionsToParams, luna_hasNativeBridge as hasNativeBridge, luna_insertSlotForAlias as insertSlotForAlias, luna_isAddOnCategory as isAddOnCategory, luna_isEmbeddedInLuna as isEmbeddedInLuna, luna_isHiddenSessionType as isHiddenSessionType, luna_isInsertAliasPluginId as isInsertAliasPluginId, luna_isLunaEnginePort as isLunaEnginePort, luna_isLunaExtensionPluginId as isLunaExtensionPluginId, luna_isRecordFxSlot as isRecordFxSlot, luna_isTerminalJobStatus as isTerminalJobStatus, luna_joinPath as joinPath, luna_kindForScale as kindForScale, luna_listOf as listOf, luna_locationOptions as locationOptions, luna_midiByte as midiByte, luna_normalizeChordName as normalizeChordName, luna_normalizePackageUid as normalizePackageUid, luna_onPathDrop as onPathDrop, luna_pairNotes as pairNotes, luna_pairNs as pairNs, luna_pairRange as pairRange, luna_parseBusType as parseBusType, luna_parseChord as parseChord, luna_parseControlType as parseControlType, luna_parseFolderMode as parseFolderMode, luna_parseRollDuration as parseRollDuration, luna_parseSessionType as parseSessionType, luna_parseStemFormat as parseStemFormat, luna_parseTrackType as parseTrackType, luna_pluginFormat as pluginFormat, luna_pluginVersionMeets as pluginVersionMeets, luna_propertyValue as propertyValue, luna_requireTick as requireTick, luna_secondsToTicks as secondsToTicks, luna_selectedNotes as selectedNotes, luna_settle as settle, luna_shallowEquals as shallowEquals, luna_sourceDisplayName as sourceDisplayName, luna_sourceFilePath as sourceFilePath, luna_splitPath as splitPath, luna_startSourceDrag as startSourceDrag, luna_stripValueSuffix as stripValueSuffix, luna_suggestAddOnCategories as suggestAddOnCategories, luna_ticksToBeats as ticksToBeats, luna_ticksToSeconds as ticksToSeconds, luna_toEvent as toEvent, luna_traceWaveform as traceWaveform, luna_triplet as triplet, luna_wasmUpdateToEvent as wasmUpdateToEvent, luna_waveformColumns as waveformColumns, luna_waveformLanes as waveformLanes, luna_waveformPeak as waveformPeak, luna_writable as writable, luna_yieldTask as yieldTask };
 }
 
 export { luna as Luna };

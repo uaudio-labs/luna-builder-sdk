@@ -438,7 +438,7 @@ function readManifest(dir) {
       if (e[k] === void 0 ? canBeWindow : typeof e[k] !== "number") problems.push(`${where}: "${k}" must be a number${canBeWindow ? "" : " when present"}`);
     }
     if ((e.html ? 1 : 0) + (e.url ? 1 : 0) !== 1) problems.push(`${where}: exactly one of "html" or "url" is required`);
-    if (e.html && !existsSync(join(dir, e.html))) problems.push(`${where}: html file not found: ${e.html}`);
+    if (e.html && !existsSync(join(dir, e.html.split(/[?#]/)[0]))) problems.push(`${where}: html file not found: ${e.html}`);
     if (e.target !== void 0 && !["window", "app", "page", "browser", "editor"].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
     if (e.targets !== void 0) {
       if (!Array.isArray(e.targets) || !e.targets.length) problems.push(`${where}: "targets" must be a non-empty array`);
@@ -573,28 +573,29 @@ async function doctor(_args) {
 }
 
 // cli/eject-wasm.ts
-import { existsSync as existsSync8, mkdirSync as mkdirSync5, readFileSync as readFileSync6, realpathSync as realpathSync3, rmSync as rmSync3, statSync as statSync5, writeFileSync as writeFileSync5 } from "fs";
-import { basename as basename2, dirname as dirname3, join as join8, relative as relative2, resolve as resolve6, sep as sep4 } from "path";
+import { existsSync as existsSync9, mkdirSync as mkdirSync5, readFileSync as readFileSync7, realpathSync as realpathSync3, rmSync as rmSync4, statSync as statSync5, writeFileSync as writeFileSync6 } from "fs";
+import { basename as basename2, dirname as dirname3, join as join9, relative as relative2, resolve as resolve6, sep as sep4 } from "path";
 
 // cli/engine.ts
-import { existsSync as existsSync7 } from "fs";
-import { join as join7, resolve as resolve5 } from "path";
+import { existsSync as existsSync8 } from "fs";
+import { join as join8, resolve as resolve5 } from "path";
 
 // cli/engine-remote.ts
 import { createHash } from "crypto";
-import { createWriteStream, existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync5, renameSync, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "fs";
+import { createWriteStream, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync6, renameSync, rmSync as rmSync3, writeFileSync as writeFileSync5 } from "fs";
 import { homedir } from "os";
-import { dirname as dirname2, isAbsolute as isAbsolute2, join as join6, normalize as normalize2, resolve as resolve4 } from "path";
+import { dirname as dirname2, isAbsolute as isAbsolute3, join as join7, normalize as normalize2, resolve as resolve4 } from "path";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
 
 // cli/engine-build.ts
-import { existsSync as existsSync5, readdirSync as readdirSync4, readFileSync as readFileSync4, statSync as statSync4 } from "fs";
-import { join as join5 } from "path";
+import { existsSync as existsSync6, readdirSync as readdirSync4, readFileSync as readFileSync5, statSync as statSync4 } from "fs";
+import { join as join6 } from "path";
 
 // cli/pack.ts
-import { existsSync as existsSync4, readdirSync as readdirSync3, readFileSync as readFileSync3, realpathSync as realpathSync2, rmSync, statSync as statSync3, writeFileSync as writeFileSync3 } from "fs";
-import { basename, join as join4, posix, resolve as resolve3, sep as sep3 } from "path";
+import { existsSync as existsSync5, readdirSync as readdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync2, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync4 } from "fs";
+import { basename, isAbsolute as isAbsolute2, join as join5, posix, resolve as resolve3, sep as sep3 } from "path";
+import { pathToFileURL } from "url";
 
 // cli/new.ts
 import { cpSync, existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync2, readdirSync as readdirSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "fs";
@@ -748,6 +749,259 @@ Edit main.js for the UI and logic.js for the parts tests exercise. See docs/QUIC
   return 0;
 }
 
+// cli/probe.ts
+import { spawn } from "child_process";
+import { existsSync as existsSync4, mkdtempSync, readFileSync as readFileSync3, rmSync, writeFileSync as writeFileSync3 } from "fs";
+import { tmpdir } from "os";
+import { join as join4 } from "path";
+var DEFAULT_WAIT = `(async () => {
+  if (typeof Luna === 'undefined') return true;
+  if (typeof Luna.clients !== 'function') return 'no-clients-hook';
+  const client = Luna.clients().find((c) => c.connected);
+  if (!client) return false;
+  try {
+    const session = await client.session();
+    await session.ready();
+  } catch {
+    /* no session open: the page is as bound as it will get */
+  }
+  await client.settled();
+  return true;
+})()`;
+var LOADED_GATE = "location.href !== 'about:blank' && document.readyState === 'complete'";
+var DEFAULT_EXPR = "document.body.innerText";
+var PAINTED = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
+var FILE_HELPERS = `(() => {
+  const wav = (seconds = 0.25, rate = 48000) => {
+    const n = Math.round(seconds * rate);
+    const view = new DataView(new ArrayBuffer(44 + n * 2));
+    const tag = (at, s) => { for (let i = 0; i < 4; i++) view.setUint8(at + i, s.charCodeAt(i)); };
+    tag(0, 'RIFF'); view.setUint32(4, 36 + n * 2, true); tag(8, 'WAVE'); tag(12, 'fmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true); tag(36, 'data'); view.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) view.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 8000), true);
+    return view.buffer;
+  };
+  const toFile = (f) => {
+    if (f instanceof File) return f;
+    const spec = typeof f === 'string' ? { name: f } : f;
+    const isWav = /.wav$/i.test(spec.name);
+    const body = spec.text !== undefined ? spec.text : spec.size !== undefined ? new Uint8Array(spec.size) : isWav ? wav() : '';
+    return new File([body], spec.name, { type: spec.type ?? (isWav ? 'audio/wav' : '') });
+  };
+  const transfer = (files) => {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(toFile(f));
+    return dt;
+  };
+  const element = (target) => (typeof target === 'string' ? document.querySelector(target) : target ?? document.body);
+  globalThis.LunaProbe = Object.assign(globalThis.LunaProbe ?? {}, {
+    wav,
+    async dropFiles(files, target) {
+      const el = element(target);
+      if (!el) throw new Error('LunaProbe.dropFiles: no element ' + target);
+      const dataTransfer = transfer(files);
+      const fire = (type) => el.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }));
+      fire('dragenter');
+      fire('dragover');
+      return !fire('drop');
+    },
+    async chooseFiles(selector, files) {
+      const input = document.querySelector(selector);
+      if (!input) throw new Error('LunaProbe.chooseFiles: no element ' + selector);
+      input.files = transfer(files).files;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return input.files.length > 0;
+    },
+  });
+})();`;
+var FAKE_LUNA_BRIDGE = `(() => {
+  let accepts = false;
+  globalThis.lunaAPI = { setAcceptsFileDrops: (b) => { accepts = !!b; } };
+  const probe = (globalThis.LunaProbe ??= {});
+  Object.defineProperty(probe, 'acceptsPathDrops', { get: () => accepts, configurable: true });
+  Object.assign(probe, {
+    dropPaths(paths, x = 0, y = 0) {
+      if (!accepts) return false;
+      const call = (method, arg) => {
+        const host = globalThis.lunaHost;
+        if (host && typeof host[method] === 'function') host[method](arg);
+      };
+      const info = { paths, x: Math.round(x), y: Math.round(y) };
+      call('fileDragEnter', info);
+      call('fileDragOver', info);
+      call('filesDropped', info);
+      return true;
+    },
+  });
+})();`;
+function mockUrl(url) {
+  const u = new URL(url);
+  u.searchParams.set("engine", "mock");
+  return u.toString();
+}
+async function probe2(args) {
+  const url = args.positional[0];
+  if (!url) {
+    console.error("usage: ua-builder probe <url> [--expr <js>] [--wait <js>] [--settle <ms>] [--timeout <ms>] [--mock [setup.js]] [--luna-bridge] [--screenshot <file.png>] [--chrome <path>]");
+    return 2;
+  }
+  const mock = args.flags["mock"];
+  const mockSetup = typeof mock === "string" ? mock : void 0;
+  if (mockSetup !== void 0 && !existsSync4(mockSetup)) {
+    console.error(`probe: no mock setup file ${mockSetup} (it should assign globalThis.LunaMockSetup = (engine) => { ... })`);
+    return 2;
+  }
+  const screenshot = flagString(args, "screenshot");
+  if (args.flags["screenshot"] === true) {
+    console.error("probe: --screenshot needs a file name, for example --screenshot page.png");
+    return 2;
+  }
+  const target = mock ? mockUrl(url) : url;
+  const expr = flagString(args, "expr") ?? DEFAULT_EXPR;
+  const wait = flagString(args, "wait") ?? DEFAULT_WAIT;
+  const timeoutMs = flagNumber(args, "timeout", 2e4);
+  const chrome = flagString(args, "chrome") ?? findChrome();
+  if (!chrome) {
+    console.error("no Chrome found: pass --chrome <path> or set UA_CHROME");
+    return 1;
+  }
+  const profile = mkdtempSync(join4(tmpdir(), "ua-probe-"));
+  const browser = spawn(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--autoplay-policy=no-user-gesture-required", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: "ignore" });
+  try {
+    const cdpPort = await devtoolsPort(profile, timeoutMs);
+    const tab = await (await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: "PUT" })).json();
+    const page = await openPage(tab.webSocketDebuggerUrl);
+    try {
+      await page.send("Page.enable");
+      await page.send("Page.addScriptToEvaluateOnNewDocument", { source: FILE_HELPERS });
+      if (args.flags["luna-bridge"]) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: FAKE_LUNA_BRIDGE });
+      if (mockSetup !== void 0) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: readFileSync3(mockSetup, "utf8") });
+      await page.send("Page.navigate", { url: target });
+      const started = Date.now();
+      const timedOut = async (condition) => {
+        console.error(`probe: timed out after ${timeoutMs} ms waiting for: ${condition}`);
+        console.error(`page shows: ${JSON.stringify(await page.evalJson("document.body.innerText"))}`);
+        for (const e of page.errors) console.error("page error:", String(e).slice(0, 300));
+        return 1;
+      };
+      while (!await page.evalJson(LOADED_GATE)) {
+        if (Date.now() - started >= timeoutMs) return await timedOut(`the page to load (${LOADED_GATE})`);
+        await sleep(100);
+      }
+      for (; ; ) {
+        const verdict = await page.evalJson(wait);
+        if (verdict === "no-clients-hook") {
+          console.error("probe: this page's vendored SDK predates Luna.clients(), so the probe cannot wait for its connection \u2014 refresh the bundle (ua-builder pack) or pass --wait <js>; reading after the settle period only");
+          break;
+        }
+        if (verdict) break;
+        if (Date.now() - started >= timeoutMs) return await timedOut(wait === DEFAULT_WAIT ? "a connected Luna client with its session ready (the default wait; --wait <js> overrides)" : wait);
+        await sleep(100);
+      }
+      const settleMs = flagNumber(args, "settle", 250);
+      if (settleMs > 0) {
+        const settleDeadline = Date.now() + Math.min(3e3, Math.max(0, timeoutMs - (Date.now() - started)));
+        let last;
+        for (; ; ) {
+          const dom = await page.evalJson("document.body.innerHTML");
+          if (dom === last || Date.now() >= settleDeadline) break;
+          last = dom;
+          await sleep(settleMs);
+        }
+      }
+      if (screenshot !== void 0) {
+        await page.evaluate(PAINTED);
+        const shot = await page.send("Page.captureScreenshot", { format: "png" });
+        if (!shot.result?.data) {
+          console.error("probe: Chrome returned no screenshot");
+          return 1;
+        }
+        writeFileSync3(screenshot, Buffer.from(shot.result.data, "base64"));
+        console.error(`probe: wrote ${screenshot}`);
+      }
+      const result = await page.evaluate(expr);
+      if (result.exceptionDetails) {
+        console.error(`probe: expression threw: ${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`);
+        return 1;
+      }
+      console.log(JSON.stringify(result.result?.value, null, 2));
+      for (const e of page.errors) console.error("page error:", String(e).slice(0, 300));
+      return 0;
+    } finally {
+      page.close();
+    }
+  } finally {
+    const exited = new Promise((r) => browser.once("exit", r));
+    browser.kill();
+    await Promise.race([exited, sleep(3e3)]);
+    try {
+      rmSync(profile, { recursive: true, force: true });
+    } catch {
+    }
+  }
+}
+function findChrome() {
+  const candidates = [
+    process.env["UA_CHROME"],
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+  ].filter((c) => typeof c === "string" && c.length > 0);
+  return candidates.find((c) => existsSync4(c));
+}
+async function devtoolsPort(profile, timeoutMs) {
+  const file = join4(profile, "DevToolsActivePort");
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (existsSync4(file)) {
+      const port = Number(readFileSync3(file, "utf8").split("\n")[0]);
+      if (Number.isFinite(port) && port > 0) return port;
+    }
+    await sleep(100);
+  }
+  throw new Error("probe: Chrome did not open its DevTools port");
+}
+async function openPage(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((res, rej) => {
+    ws.onopen = res;
+    ws.onerror = rej;
+  });
+  let id = 0;
+  const pending3 = /* @__PURE__ */ new Map();
+  const errors = [];
+  ws.onmessage = (e) => {
+    const m = JSON.parse(String(e.data));
+    if (m.id !== void 0 && pending3.has(m.id)) {
+      pending3.get(m.id)(m);
+      pending3.delete(m.id);
+    } else if (m.method === "Runtime.exceptionThrown") errors.push(m.params?.exceptionDetails?.exception?.description ?? "exception");
+  };
+  const send2 = (method, params = {}) => new Promise((res) => {
+    const i = ++id;
+    pending3.set(i, res);
+    ws.send(JSON.stringify({ id: i, method, params }));
+  });
+  await send2("Runtime.enable");
+  const evaluate = async (expr) => (await send2("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result ?? {};
+  return {
+    send: send2,
+    evaluate,
+    evalJson: async (expr) => (await evaluate(expr)).result?.value,
+    errors,
+    close: () => ws.close()
+  };
+}
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
 // cli/zip.ts
 import { deflateRawSync } from "zlib";
 var CRC_TABLE = (() => {
@@ -836,7 +1090,7 @@ function isExcluded(name) {
   return name === "node_modules" || name === ".git" || name === "tests" || name === "package-lock.json" || name.startsWith("vitest.config.") || name.endsWith(".zip") || name.endsWith(".lunaaddon");
 }
 function isEjectOutput(folder) {
-  return existsSync4(join4(folder, "serve.py")) && existsSync4(join4(folder, "__engine", "luna-engine.js"));
+  return existsSync5(join5(folder, "serve.py")) && existsSync5(join5(folder, "__engine", "luna-engine.js"));
 }
 var BUILD_CONFIG = /^(tsconfig(\..+)?\.json|(vite|rollup|webpack|esbuild|rspack)\.config\.[cm]?[jt]s)$/;
 function hasBuildStep(dir) {
@@ -865,7 +1119,7 @@ function collect(dir, top, keepMaps) {
     const at = entries.length;
     entries.push({ name: `${prefix}/`, mtime: stat.mtime, mode: 16877 });
     for (const name of readdirSync3(folder).sort()) {
-      if (isRoot && (isExcluded(name) || isEjectOutput(join4(folder, name)))) continue;
+      if (isRoot && (isExcluded(name) || isEjectOutput(join5(folder, name)))) continue;
       if (isJunk(name)) {
         skipped++;
         continue;
@@ -874,7 +1128,7 @@ function collect(dir, top, keepMaps) {
         buildOnly.push(`${prefix}/${name}`.slice(top.length + 1));
         continue;
       }
-      const path = join4(folder, name);
+      const path = join5(folder, name);
       let entryStat;
       try {
         entryStat = statSync3(path);
@@ -883,7 +1137,7 @@ function collect(dir, top, keepMaps) {
       }
       if (entryStat.isDirectory()) walk2(path, `${prefix}/${name}`, false);
       else if (entryStat.isFile()) {
-        entries.push({ name: `${prefix}/${name}`, data: readFileSync3(path), mtime: entryStat.mtime, mode: 32768 | entryStat.mode & 511 });
+        entries.push({ name: `${prefix}/${name}`, data: readFileSync4(path), mtime: entryStat.mtime, mode: 32768 | entryStat.mode & 511 });
       }
     }
     if (!isRoot && entries.length === at + 1) entries.pop();
@@ -896,9 +1150,9 @@ function checkPageReferences(dir, pages, packed) {
   const warnings = [];
   for (const page of new Set(pages)) {
     const html = page.split(/[?#]/)[0];
-    const path = join4(dir, html);
-    if (!existsSync4(path)) continue;
-    const text = readFileSync3(path, "utf8").replace(/<!--[\s\S]*?-->/g, "");
+    const path = join5(dir, html);
+    if (!existsSync5(path)) continue;
+    const text = readFileSync4(path, "utf8").replace(/<!--[\s\S]*?-->/g, "");
     for (const [tag] of text.matchAll(/<(script|link)\b[^>]*>/gi)) {
       if (/^<script/i.test(tag) && /\stype\s*=\s*["']?module\b/i.test(tag)) {
         warnings.push(`${html}: ${tag} is a module script, which LUNA on Windows will not run (it loads Add Ons from file://). Bundle to a classic script instead.`);
@@ -909,16 +1163,67 @@ function checkPageReferences(dir, pages, packed) {
       const rel = posix.normalize(posix.join(posix.dirname(html.split(sep3).join("/")), decodeURI(url.split(/[?#]/)[0])));
       if (packed.has(rel)) continue;
       errors.push(
-        existsSync4(join4(dir, rel)) ? `${html} loads ${url}, which the pack leaves out (a source, source map or build file). Load the built file instead.` : `${html} loads ${url}, which does not exist.${rel.startsWith("dist/") ? " Run the build first (npm run build)." : ""}`
+        existsSync5(join5(dir, rel)) ? `${html} loads ${url}, which the pack leaves out (a source, source map or build file). Load the built file instead.` : `${html} loads ${url}, which does not exist.${rel.startsWith("dist/") ? " Run the build first (npm run build)." : ""}`
       );
     }
   }
   return { errors, warnings };
 }
+async function ensureScreenshots(dir, addOns) {
+  const path = join5(dir, "manifest.json");
+  const raw = JSON.parse(readFileSync4(path, "utf8"));
+  const rawEntries = Array.isArray(raw.add_ons) ? raw.add_ons : [raw];
+  const made = [];
+  const errors = [];
+  const warnings = [];
+  let named = false;
+  for (const [i, e] of addOns.entries()) {
+    const where = `entry ${i} (${e.id})`;
+    if (e["screenshot"] !== void 0 && (typeof e["screenshot"] !== "string" || !e["screenshot"])) {
+      errors.push(`${where}: "screenshot" must be a path to an image`);
+      continue;
+    }
+    const rel = e["screenshot"] ?? (Array.isArray(raw.add_ons) ? `screenshot-${e.id}.png` : "screenshot.png");
+    if (isAbsolute2(rel) || !resolve3(dir, rel).startsWith(resolve3(dir) + sep3)) {
+      errors.push(`${where}: "screenshot" must be a path inside the Add On folder, not ${JSON.stringify(rel)}`);
+      continue;
+    }
+    if (!existsSync5(join5(dir, rel))) {
+      const page = e.html ? pathToFileURL(join5(dir, e.html.split(/[?#]/)[0])).href : e.url;
+      const log = console.log;
+      console.log = () => {
+      };
+      let code;
+      try {
+        code = await probe2(parseArgs([page, "--mock", "--screenshot", join5(dir, rel), "--expr", "null"]));
+      } catch {
+        code = 1;
+      } finally {
+        console.log = log;
+      }
+      if (code !== 0 || !existsSync5(join5(dir, rel))) {
+        warnings.push(`${where}: no screenshot, and one could not be made (it needs Chrome, and the page to load on the mock engine). Packed without one; add a picture of the Add On to the folder and name it in manifest.json, for example "screenshot": "screenshot.png"`);
+        continue;
+      }
+      made.push(rel);
+    }
+    if (e["screenshot"] === void 0) {
+      rawEntries[i]["screenshot"] = rel;
+      named = true;
+    }
+  }
+  if (named && !errors.length) {
+    const text = readFileSync4(path, "utf8");
+    const indent = /\n([ \t]+)"/.exec(text)?.[1] ?? 2;
+    writeFileSync4(path, `${JSON.stringify(raw, null, indent)}
+`);
+  }
+  return { made, changed: made.length > 0 || named, errors, warnings };
+}
 async function pack(args) {
   const dir = resolve3(args.positional[0] ?? process.cwd());
   const { entries: addOns } = readManifest(dir);
-  if (existsSync4(join4(dir, "vendor", "luna.global.js")) && !args.flags["no-vendor"]) {
+  if (existsSync5(join5(dir, "vendor", "luna.global.js")) && !args.flags["no-vendor"]) {
     vendorBundle(dir);
     console.log("Refreshed vendor/luna.global.js");
   }
@@ -935,9 +1240,17 @@ async function pack(args) {
   - ${errors.join("\n  - ")}`);
     return 1;
   }
-  rmSync(out, { recursive: true, force: true });
-  writeFileSync3(out, createZip(entries));
+  const shots = await ensureScreenshots(dir, addOns);
+  if (shots.errors.length) {
+    console.error(`Not packed; manifest.json is wrong:
+  - ${shots.errors.join("\n  - ")}`);
+    return 1;
+  }
+  for (const w of shots.warnings) console.warn(`warning: ${w}`);
+  rmSync2(out, { recursive: true, force: true });
+  writeFileSync4(out, createZip(shots.changed ? collect(dir, top, !!args.flags["source-maps"]).entries : entries));
   console.log(`Packed ${addOns.length} Add On(s) -> ${out}`);
+  if (shots.made.length) console.log(`Made ${shots.made.join(", ")} with the page on the mock engine, named in manifest.json as "screenshot". Replace it with your own picture any time, or delete it to make a fresh one`);
   if (skipped) console.log(`Left out ${skipped} dotfile(s) and OS metadata file(s)`);
   if (buildOnly.length) {
     const shown = buildOnly.slice(0, 6).join(", ") + (buildOnly.length > 6 ? `, and ${buildOnly.length - 6} more` : "");
@@ -951,23 +1264,23 @@ async function pack(args) {
 var ENGINE_FILES = ["luna-engine.js", "luna-engine.wasm", "build.json"];
 var ENGINE_FOLDERS = ["plugins"];
 function engineFiles(dir) {
-  const missing = ["luna-engine.js", "luna-engine.wasm"].filter((f) => !existsSync5(join5(dir, f)));
+  const missing = ["luna-engine.js", "luna-engine.wasm"].filter((f) => !existsSync6(join6(dir, f)));
   if (missing.length) throw new Error(`${dir} is not a wasm engine build (no ${missing.join(" or ")})`);
   const files = [];
   const add = (file, path) => {
     const stat = statSync4(file);
     if (stat.isDirectory()) {
-      for (const child of readdirSync4(file).sort()) if (!isJunk(child)) add(join5(file, child), `${path}/${child}`);
+      for (const child of readdirSync4(file).sort()) if (!isJunk(child)) add(join6(file, child), `${path}/${child}`);
     } else if (stat.isFile()) {
       files.push({ path, file, mtime: stat.mtime, mode: stat.mode & 511 });
     }
   };
-  for (const f of [...ENGINE_FILES, ...ENGINE_FOLDERS]) if (existsSync5(join5(dir, f))) add(join5(dir, f), f);
+  for (const f of [...ENGINE_FILES, ...ENGINE_FOLDERS]) if (existsSync6(join6(dir, f))) add(join6(dir, f), f);
   return files;
 }
 function readEngineId(dir) {
   try {
-    const id = JSON.parse(readFileSync4(join5(dir, "build.json"), "utf8")).engine_id;
+    const id = JSON.parse(readFileSync5(join6(dir, "build.json"), "utf8")).engine_id;
     return typeof id === "string" ? id : void 0;
   } catch {
     return void 0;
@@ -997,9 +1310,9 @@ function normalizeLunaVersion(version) {
 function engineCacheDir() {
   const env = process.env[ENGINE_CACHE_ENV];
   if (env) return resolve4(env);
-  if (process.platform === "darwin") return join6(homedir(), "Library", "Caches", "ua-builder", "engines");
-  if (process.platform === "win32") return join6(process.env["LOCALAPPDATA"] ?? join6(homedir(), "AppData", "Local"), "ua-builder", "engines");
-  return join6(process.env["XDG_CACHE_HOME"] ?? join6(homedir(), ".cache"), "ua-builder", "engines");
+  if (process.platform === "darwin") return join7(homedir(), "Library", "Caches", "ua-builder", "engines");
+  if (process.platform === "win32") return join7(process.env["LOCALAPPDATA"] ?? join7(homedir(), "AppData", "Local"), "ua-builder", "engines");
+  return join7(process.env["XDG_CACHE_HOME"] ?? join7(homedir(), ".cache"), "ua-builder", "engines");
 }
 async function resolveRemoteEngine(options) {
   const log = options.log ?? (() => void 0);
@@ -1008,8 +1321,8 @@ async function resolveRemoteEngine(options) {
   const base = options.base.replace(/\/+$/, "");
   const cacheRoot = options.cacheDir ?? engineCacheDir();
   const remembered = readKnown(cacheRoot).remotes[base]?.[lunaVersion];
-  if (remembered !== void 0 && ENGINE_ID.test(remembered) && existsSync6(join6(cacheRoot, remembered, "files.json"))) {
-    return { dir: join6(cacheRoot, remembered), engineId: remembered, lunaVersion };
+  if (remembered !== void 0 && ENGINE_ID.test(remembered) && existsSync7(join7(cacheRoot, remembered, "files.json"))) {
+    return { dir: join7(cacheRoot, remembered), engineId: remembered, lunaVersion };
   }
   const index = await fetchJson(`${base}/index.json`, idleMs);
   checkSchema(index, `the engine remote's ${base}/index.json`);
@@ -1020,8 +1333,8 @@ async function resolveRemoteEngine(options) {
     throw new Error(`the engine remote ${base} has no engine for LUNA ${lunaVersion}${versions.length ? ` (it has ${versions.join(", ")})` : " (its index is empty)"}`);
   }
   if (!ENGINE_ID.test(engineId)) throw new Error(`the engine remote's index names an invalid engine_id "${engineId}" for LUNA ${lunaVersion}`);
-  const dir = join6(cacheRoot, engineId);
-  if (!existsSync6(join6(dir, "files.json"))) await downloadEngine(base, engineId, lunaVersion, dir, log, idleMs);
+  const dir = join7(cacheRoot, engineId);
+  if (!existsSync7(join7(dir, "files.json"))) await downloadEngine(base, engineId, lunaVersion, dir, log, idleMs);
   remember(cacheRoot, base, lunaVersion, engineId);
   return { dir, engineId, lunaVersion };
 }
@@ -1046,25 +1359,25 @@ async function downloadEngine(base, engineId, lunaVersion, dir, log, idleMs) {
       if (got.sha256 !== expected.sha256) throw new Error(`${path}: hash mismatch (expected ${expected.sha256}, got ${got.sha256})`);
     }
     for (const required of ["luna-engine.js", "luna-engine.wasm"]) {
-      if (!existsSync6(join6(partial, required))) throw new Error(`files.json does not list ${required}`);
+      if (!existsSync7(join7(partial, required))) throw new Error(`files.json does not list ${required}`);
     }
     const builtId = readEngineId(partial);
     if (builtId !== engineId) throw new Error(`its build.json says engine ${builtId ?? "(none)"}, not ${engineId}`);
-    writeFileSync4(join6(partial, "files.json"), JSON.stringify(listing, null, 2));
+    writeFileSync5(join7(partial, "files.json"), JSON.stringify(listing, null, 2));
     try {
       renameSync(partial, dir);
     } catch (err) {
-      if (!existsSync6(join6(dir, "files.json"))) throw err;
-      rmSync2(partial, { recursive: true, force: true });
+      if (!existsSync7(join7(dir, "files.json"))) throw err;
+      rmSync3(partial, { recursive: true, force: true });
     }
   } catch (err) {
-    rmSync2(partial, { recursive: true, force: true });
+    rmSync3(partial, { recursive: true, force: true });
     throw new Error(`could not download wasm engine ${engineId} for LUNA ${lunaVersion}: ${errorMessage(err)}`);
   }
 }
 function readKnown(cacheRoot) {
   try {
-    const doc = JSON.parse(readFileSync5(join6(cacheRoot, KNOWN_FILE), "utf8"));
+    const doc = JSON.parse(readFileSync6(join7(cacheRoot, KNOWN_FILE), "utf8"));
     if (doc.schema === SCHEMA && doc.remotes && typeof doc.remotes === "object") return doc;
   } catch {
   }
@@ -1075,9 +1388,9 @@ function remember(cacheRoot, base, lunaVersion, engineId) {
   if (known.remotes[base]?.[lunaVersion] === engineId) return;
   known.remotes[base] = { ...known.remotes[base], [lunaVersion]: engineId };
   mkdirSync4(cacheRoot, { recursive: true });
-  const tmp = join6(cacheRoot, `${KNOWN_FILE}.${process.pid}`);
-  writeFileSync4(tmp, JSON.stringify(known, null, 2));
-  renameSync(tmp, join6(cacheRoot, KNOWN_FILE));
+  const tmp = join7(cacheRoot, `${KNOWN_FILE}.${process.pid}`);
+  writeFileSync5(tmp, JSON.stringify(known, null, 2));
+  renameSync(tmp, join7(cacheRoot, KNOWN_FILE));
 }
 function publishEngine(engineDir, remoteDir, lunaVersion) {
   const version = normalizeLunaVersion(lunaVersion);
@@ -1085,28 +1398,28 @@ function publishEngine(engineDir, remoteDir, lunaVersion) {
   const files = engineFiles(dir);
   const engineId = readEngineId(dir);
   if (engineId === void 0 || !ENGINE_ID.test(engineId)) throw new Error(`${engineDir} has no usable engine_id in its build.json, so it cannot be published`);
-  const indexPath = join6(remoteDir, "index.json");
-  const index = existsSync6(indexPath) ? JSON.parse(readFileSync5(indexPath, "utf8")) : { schema: SCHEMA, luna: {} };
+  const indexPath = join7(remoteDir, "index.json");
+  const index = existsSync7(indexPath) ? JSON.parse(readFileSync6(indexPath, "utf8")) : { schema: SCHEMA, luna: {} };
   checkSchema(index, indexPath);
   const current = index.luna[version];
   if (current === engineId) return { engineId, lunaVersion: version, added: false };
   if (current !== void 0) throw new Error(`LUNA ${version} already maps to engine ${current}; a published mapping does not change`);
-  const engineOut = join6(remoteDir, "engines", engineId);
-  if (!existsSync6(join6(engineOut, "files.json"))) {
+  const engineOut = join7(remoteDir, "engines", engineId);
+  if (!existsSync7(join7(engineOut, "files.json"))) {
     const listing = { schema: SCHEMA, engine_id: engineId, files: {} };
     for (const f of files) {
-      const data = readFileSync5(f.file);
+      const data = readFileSync6(f.file);
       const target = safeEnginePath(engineOut, f.path);
       mkdirSync4(dirname2(target), { recursive: true });
-      writeFileSync4(target, data);
+      writeFileSync5(target, data);
       listing.files[f.path] = { sha256: createHash("sha256").update(data).digest("hex"), size: data.length };
     }
-    writeFileSync4(join6(engineOut, "files.json"), JSON.stringify(listing, null, 2));
+    writeFileSync5(join7(engineOut, "files.json"), JSON.stringify(listing, null, 2));
   }
   index.luna[version] = engineId;
   index.luna = Object.fromEntries(Object.entries(index.luna).sort(([a], [b]) => compareVersions(a, b)));
   mkdirSync4(remoteDir, { recursive: true });
-  writeFileSync4(indexPath, JSON.stringify(index, null, 2));
+  writeFileSync5(indexPath, JSON.stringify(index, null, 2));
   return { engineId, lunaVersion: version, added: true };
 }
 async function publishEngineCommand(args) {
@@ -1127,7 +1440,7 @@ async function publishEngineCommand(args) {
   }
 }
 function safeEnginePath(root, path) {
-  const plain = path && !isAbsolute2(path) && !path.includes("\\") && !path.split("/").some((p) => p === ".." || p === "");
+  const plain = path && !isAbsolute3(path) && !path.includes("\\") && !path.split("/").some((p) => p === ".." || p === "");
   const full = plain ? safeJoin(root, path) : void 0;
   if (!full || full === normalize2(root)) throw new Error(`refusing engine file path "${path}"`);
   return full;
@@ -1214,7 +1527,7 @@ function findLocalEngine() {
   const root = packageRoot();
   const candidates = [
     process.env[ENGINE_ENV],
-    join7(root, "engine"),
+    join8(root, "engine"),
     // builder lives at <tree>/packages/sdk/luna/builder/sdk; the engine at <tree>/packages/hbsystem/wasm_engine/dist
     resolve5(root, "../../../../hbsystem/wasm_engine/dist/Release"),
     resolve5(root, "../../../../hbsystem/wasm_engine/dist/Debug")
@@ -1227,8 +1540,8 @@ function findLocalEngine() {
 }
 function engineIn(path) {
   const dir = resolve5(path);
-  if (existsSync7(join7(dir, "luna-engine.js"))) return dir;
-  if (existsSync7(join7(dir, "Release", "luna-engine.js"))) return join7(dir, "Release");
+  if (existsSync8(join8(dir, "luna-engine.js"))) return dir;
+  if (existsSync8(join8(dir, "Release", "luna-engine.js"))) return join8(dir, "Release");
   return void 0;
 }
 
@@ -1257,8 +1570,8 @@ function engineEntries(dir, top) {
   }
   const name = (path) => `${top}/${ENGINE_FOLDER}${path ? `/${path}` : ""}`;
   return [
-    ...[...folders].sort().map((path) => ({ name: `${name(path)}/`, mtime: statSync5(join8(dir, ...path.split("/"))).mtime, mode: 16877 })),
-    ...files.map((f) => ({ name: name(f.path), data: readFileSync6(f.file), mtime: f.mtime, mode: 32768 | f.mode }))
+    ...[...folders].sort().map((path) => ({ name: `${name(path)}/`, mtime: statSync5(join9(dir, ...path.split("/"))).mtime, mode: 16877 })),
+    ...files.map((f) => ({ name: name(f.path), data: readFileSync7(f.file), mtime: f.mtime, mode: 32768 | f.mode }))
   ];
 }
 function isInside(path, dir) {
@@ -1278,7 +1591,7 @@ async function ejectWasm(args) {
     console.error(`Not ejected: the output ${out} would replace the Add On folder ${dir}, or a folder holding it. Pass --out <folder>.`);
     return 1;
   }
-  if (existsSync8(out) && !isEjectOutput(out)) {
+  if (existsSync9(out) && !isEjectOutput(out)) {
     console.error(`Not ejected: ${out} already exists and is not an earlier eject-wasm output. Remove it or pass --out <folder>.`);
     return 1;
   }
@@ -1321,7 +1634,7 @@ async function ejectWasm(args) {
   for (const e of entries) {
     const rel = e.name.slice(top.length + 1);
     if (pages.includes(rel) && e.data) e.data = Buffer.from(withEngineMeta(e.data.toString("utf8")), "utf8");
-    if (rel === "vendor/luna.global.js" && sdkBundle) e.data = readFileSync6(sdkBundle);
+    if (rel === "vendor/luna.global.js" && sdkBundle) e.data = readFileSync7(sdkBundle);
   }
   const first = addOns.find((a) => a.html);
   const name = first.name;
@@ -1334,22 +1647,22 @@ async function ejectWasm(args) {
     file("serve.py", servePy(pages[0]), 493),
     file("README.txt", readme(name, pages[0]))
   ];
-  rmSync3(out, { recursive: true, force: true });
+  rmSync4(out, { recursive: true, force: true });
   for (const e of all) {
-    const path = join8(dirname3(out), ...e.name.split("/"));
+    const path = join9(dirname3(out), ...e.name.split("/"));
     if (!e.data) mkdirSync5(path, { recursive: true });
     else {
       mkdirSync5(dirname3(path), { recursive: true });
-      writeFileSync5(path, e.data, { mode: e.mode & 511 });
+      writeFileSync6(path, e.data, { mode: e.mode & 511 });
     }
   }
   const zip = `${out}.zip`;
-  writeFileSync5(zip, createZip(all));
+  writeFileSync6(zip, createZip(all));
   if (engineId === void 0) console.warn(`warning: ${engineDir} has no engine_id in its build.json, so the ejected folder cannot say which engine build it carries.`);
   console.log(`Ejected ${name}${version ? ` ${version}` : ""} with wasm engine ${engineId ?? "?"}${resolved.lunaVersion ? ` (LUNA ${resolved.lunaVersion})` : ""}`);
   console.log(`  ${out}`);
   console.log(`  ${zip}`);
-  console.log(`Run it: python3 "${join8(realpathSync3(out), "serve.py")}"`);
+  console.log(`Run it: python3 "${join9(realpathSync3(out), "serve.py")}"`);
   return 0;
 }
 function servePy(page) {
@@ -1484,8 +1797,8 @@ are not visible there.
 }
 
 // cli/feedback.ts
-import { spawn } from "child_process";
-import { readFileSync as readFileSync7 } from "fs";
+import { spawn as spawn2 } from "child_process";
+import { readFileSync as readFileSync8 } from "fs";
 import { arch, release, type } from "os";
 
 // cli/feedback-github.ts
@@ -1553,7 +1866,7 @@ function environmentLines(lunaVersion) {
   if (lunaVersion) lines.push(`LUNA: ${lunaVersion}`);
   return lines.join("\n");
 }
-function issueFromArgs(args, readStdin = () => readFileSync7(0, "utf8")) {
+function issueFromArgs(args, readStdin = () => readFileSync8(0, "utf8")) {
   const raw = (args.positional[0] ?? "").toLowerCase();
   const kind = isIssueKind(raw) ? raw : ALIASES[raw];
   if (!kind) throw new Error(raw ? `unknown feedback kind: ${raw}
@@ -1564,7 +1877,7 @@ ${FEEDBACK_USAGE}` : FEEDBACK_USAGE);
 
 ${FEEDBACK_USAGE}`);
   const file = flagString(args, "body-file");
-  const body = file === "-" ? readStdin() : file ? readFileSync7(file, "utf8") : flagString(args, "body") ?? "";
+  const body = file === "-" ? readStdin() : file ? readFileSync8(file, "utf8") : flagString(args, "body") ?? "";
   if (!body.trim()) throw new Error(`say what happened with --body or --body-file
 
 ${FEEDBACK_USAGE}`);
@@ -1573,7 +1886,7 @@ ${FEEDBACK_USAGE}`);
 function openInBrowser(url) {
   const [cmd, argv] = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]] : ["xdg-open", [url]];
   try {
-    const child = spawn(cmd, argv, { stdio: "ignore", detached: true });
+    const child = spawn2(cmd, argv, { stdio: "ignore", detached: true });
     child.on("error", () => void 0);
     child.unref();
     return true;
@@ -1604,8 +1917,8 @@ async function feedback(args, backend = feedbackBackend(), open = openInBrowser)
 }
 
 // cli/install.ts
-import { cpSync as cpSync2, existsSync as existsSync9, lstatSync, readdirSync as readdirSync5, readlinkSync, realpathSync as realpathSync4, rmSync as rmSync4, symlinkSync } from "fs";
-import { basename as basename3, join as join9, resolve as resolve7 } from "path";
+import { cpSync as cpSync2, existsSync as existsSync10, lstatSync, readdirSync as readdirSync5, readlinkSync, realpathSync as realpathSync4, rmSync as rmSync5, symlinkSync } from "fs";
+import { basename as basename3, join as join10, resolve as resolve7 } from "path";
 async function install(args) {
   const dir = resolve7(args.positional[0] ?? process.cwd());
   const { manifest, entries } = readManifest(dir);
@@ -1613,7 +1926,7 @@ async function install(args) {
   if (/[\\/]/.test(name) || name === "." || name === "..") throw new Error(`invalid link name "${name}"`);
   const folder = addOnsFolder();
   prepareAddOnsFolder(folder);
-  const target = join9(folder, name);
+  const target = join10(folder, name);
   const installed = installedAddOns(folder);
   const own = installed.filter((a) => a.entry === target || sameFolder(a.entry, dir)).map((a) => a.entry);
   const clashes = addOnClashes(entries, installed, own);
@@ -1621,7 +1934,7 @@ async function install(args) {
   - ${clashes.join("\n  - ")}
 Change "id" or "name" in manifest.json, or remove the other Add On.`);
   let update = false;
-  if (existsSync9(target) || isDanglingLink(target)) {
+  if (existsSync10(target) || isDanglingLink(target)) {
     const st = lstatSync(target);
     if (st.isSymbolicLink()) {
       const current = readlinkSync(target);
@@ -1629,7 +1942,7 @@ Change "id" or "name" in manifest.json, or remove the other Add On.`);
         console.log(`Already installed: ${target} -> ${dir}`);
         return report(entries);
       }
-      rmSync4(target);
+      rmSync5(target);
     } else if (process.platform === "win32" && args.flags["force"] && st.isDirectory()) {
       update = true;
     } else {
@@ -1637,7 +1950,7 @@ Change "id" or "name" in manifest.json, or remove the other Add On.`);
     }
   }
   if (process.platform === "win32") {
-    const copied = (src) => !src.includes(`${join9("node_modules")}`);
+    const copied = (src) => !src.includes(`${join10("node_modules")}`);
     if (update) prune(dir, target, copied);
     cpSync2(dir, target, { recursive: true, force: true, filter: copied });
     console.log(`${update ? "Updated" : "Copied"} ${dir} -> ${target}`);
@@ -1649,11 +1962,11 @@ Change "id" or "name" in manifest.json, or remove the other Add On.`);
 }
 function prune(dir, target, copied) {
   for (const entry of readdirSync5(target, { withFileTypes: true })) {
-    const src = join9(dir, entry.name);
-    const dest = join9(target, entry.name);
-    const there = copied(src) && (existsSync9(src) || isDanglingLink(src));
+    const src = join10(dir, entry.name);
+    const dest = join10(target, entry.name);
+    const there = copied(src) && (existsSync10(src) || isDanglingLink(src));
     if (there && entry.isDirectory() && lstatSync(src).isDirectory()) prune(src, dest, copied);
-    else if (!there || entry.isDirectory() !== lstatSync(src).isDirectory()) rmSync4(dest, { recursive: true, force: true });
+    else if (!there || entry.isDirectory() !== lstatSync(src).isDirectory()) rmSync5(dest, { recursive: true, force: true });
   }
 }
 function sameFolder(a, b) {
@@ -1674,259 +1987,6 @@ function report(entries) {
   console.log(`LUNA will list:`);
   for (const e of entries) console.log(`  ${e.name}  (${e.id})  under ${menuFor(entryTargets(e)[0])}`);
   return 0;
-}
-
-// cli/probe.ts
-import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync10, mkdtempSync, readFileSync as readFileSync8, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "fs";
-import { tmpdir } from "os";
-import { join as join10 } from "path";
-var DEFAULT_WAIT = `(async () => {
-  if (typeof Luna === 'undefined') return true;
-  if (typeof Luna.clients !== 'function') return 'no-clients-hook';
-  const client = Luna.clients().find((c) => c.connected);
-  if (!client) return false;
-  try {
-    const session = await client.session();
-    await session.ready();
-  } catch {
-    /* no session open: the page is as bound as it will get */
-  }
-  await client.settled();
-  return true;
-})()`;
-var LOADED_GATE = "location.href !== 'about:blank' && document.readyState === 'complete'";
-var DEFAULT_EXPR = "document.body.innerText";
-var PAINTED = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
-var FILE_HELPERS = `(() => {
-  const wav = (seconds = 0.25, rate = 48000) => {
-    const n = Math.round(seconds * rate);
-    const view = new DataView(new ArrayBuffer(44 + n * 2));
-    const tag = (at, s) => { for (let i = 0; i < 4; i++) view.setUint8(at + i, s.charCodeAt(i)); };
-    tag(0, 'RIFF'); view.setUint32(4, 36 + n * 2, true); tag(8, 'WAVE'); tag(12, 'fmt ');
-    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-    view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true); tag(36, 'data'); view.setUint32(40, n * 2, true);
-    for (let i = 0; i < n; i++) view.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 8000), true);
-    return view.buffer;
-  };
-  const toFile = (f) => {
-    if (f instanceof File) return f;
-    const spec = typeof f === 'string' ? { name: f } : f;
-    const isWav = /.wav$/i.test(spec.name);
-    const body = spec.text !== undefined ? spec.text : spec.size !== undefined ? new Uint8Array(spec.size) : isWav ? wav() : '';
-    return new File([body], spec.name, { type: spec.type ?? (isWav ? 'audio/wav' : '') });
-  };
-  const transfer = (files) => {
-    const dt = new DataTransfer();
-    for (const f of files) dt.items.add(toFile(f));
-    return dt;
-  };
-  const element = (target) => (typeof target === 'string' ? document.querySelector(target) : target ?? document.body);
-  globalThis.LunaProbe = Object.assign(globalThis.LunaProbe ?? {}, {
-    wav,
-    async dropFiles(files, target) {
-      const el = element(target);
-      if (!el) throw new Error('LunaProbe.dropFiles: no element ' + target);
-      const dataTransfer = transfer(files);
-      const fire = (type) => el.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }));
-      fire('dragenter');
-      fire('dragover');
-      return !fire('drop');
-    },
-    async chooseFiles(selector, files) {
-      const input = document.querySelector(selector);
-      if (!input) throw new Error('LunaProbe.chooseFiles: no element ' + selector);
-      input.files = transfer(files).files;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      return input.files.length > 0;
-    },
-  });
-})();`;
-var FAKE_LUNA_BRIDGE = `(() => {
-  let accepts = false;
-  globalThis.lunaAPI = { setAcceptsFileDrops: (b) => { accepts = !!b; } };
-  const probe = (globalThis.LunaProbe ??= {});
-  Object.defineProperty(probe, 'acceptsPathDrops', { get: () => accepts, configurable: true });
-  Object.assign(probe, {
-    dropPaths(paths, x = 0, y = 0) {
-      if (!accepts) return false;
-      const call = (method, arg) => {
-        const host = globalThis.lunaHost;
-        if (host && typeof host[method] === 'function') host[method](arg);
-      };
-      const info = { paths, x: Math.round(x), y: Math.round(y) };
-      call('fileDragEnter', info);
-      call('fileDragOver', info);
-      call('filesDropped', info);
-      return true;
-    },
-  });
-})();`;
-function mockUrl(url) {
-  const u = new URL(url);
-  u.searchParams.set("engine", "mock");
-  return u.toString();
-}
-async function probe2(args) {
-  const url = args.positional[0];
-  if (!url) {
-    console.error("usage: ua-builder probe <url> [--expr <js>] [--wait <js>] [--settle <ms>] [--timeout <ms>] [--mock [setup.js]] [--luna-bridge] [--screenshot <file.png>] [--chrome <path>]");
-    return 2;
-  }
-  const mock = args.flags["mock"];
-  const mockSetup = typeof mock === "string" ? mock : void 0;
-  if (mockSetup !== void 0 && !existsSync10(mockSetup)) {
-    console.error(`probe: no mock setup file ${mockSetup} (it should assign globalThis.LunaMockSetup = (engine) => { ... })`);
-    return 2;
-  }
-  const screenshot = flagString(args, "screenshot");
-  if (args.flags["screenshot"] === true) {
-    console.error("probe: --screenshot needs a file name, for example --screenshot page.png");
-    return 2;
-  }
-  const target = mock ? mockUrl(url) : url;
-  const expr = flagString(args, "expr") ?? DEFAULT_EXPR;
-  const wait = flagString(args, "wait") ?? DEFAULT_WAIT;
-  const timeoutMs = flagNumber(args, "timeout", 2e4);
-  const chrome = flagString(args, "chrome") ?? findChrome();
-  if (!chrome) {
-    console.error("no Chrome found: pass --chrome <path> or set UA_CHROME");
-    return 1;
-  }
-  const profile = mkdtempSync(join10(tmpdir(), "ua-probe-"));
-  const browser = spawn2(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--autoplay-policy=no-user-gesture-required", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: "ignore" });
-  try {
-    const cdpPort = await devtoolsPort(profile, timeoutMs);
-    const tab = await (await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: "PUT" })).json();
-    const page = await openPage(tab.webSocketDebuggerUrl);
-    try {
-      await page.send("Page.enable");
-      await page.send("Page.addScriptToEvaluateOnNewDocument", { source: FILE_HELPERS });
-      if (args.flags["luna-bridge"]) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: FAKE_LUNA_BRIDGE });
-      if (mockSetup !== void 0) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: readFileSync8(mockSetup, "utf8") });
-      await page.send("Page.navigate", { url: target });
-      const started = Date.now();
-      const timedOut = async (condition) => {
-        console.error(`probe: timed out after ${timeoutMs} ms waiting for: ${condition}`);
-        console.error(`page shows: ${JSON.stringify(await page.evalJson("document.body.innerText"))}`);
-        for (const e of page.errors) console.error("page error:", String(e).slice(0, 300));
-        return 1;
-      };
-      while (!await page.evalJson(LOADED_GATE)) {
-        if (Date.now() - started >= timeoutMs) return await timedOut(`the page to load (${LOADED_GATE})`);
-        await sleep(100);
-      }
-      for (; ; ) {
-        const verdict = await page.evalJson(wait);
-        if (verdict === "no-clients-hook") {
-          console.error("probe: this page's vendored SDK predates Luna.clients(), so the probe cannot wait for its connection \u2014 refresh the bundle (ua-builder pack) or pass --wait <js>; reading after the settle period only");
-          break;
-        }
-        if (verdict) break;
-        if (Date.now() - started >= timeoutMs) return await timedOut(wait === DEFAULT_WAIT ? "a connected Luna client with its session ready (the default wait; --wait <js> overrides)" : wait);
-        await sleep(100);
-      }
-      const settleMs = flagNumber(args, "settle", 250);
-      if (settleMs > 0) {
-        const settleDeadline = Date.now() + Math.min(3e3, Math.max(0, timeoutMs - (Date.now() - started)));
-        let last;
-        for (; ; ) {
-          const dom = await page.evalJson("document.body.innerHTML");
-          if (dom === last || Date.now() >= settleDeadline) break;
-          last = dom;
-          await sleep(settleMs);
-        }
-      }
-      if (screenshot !== void 0) {
-        await page.evaluate(PAINTED);
-        const shot = await page.send("Page.captureScreenshot", { format: "png" });
-        if (!shot.result?.data) {
-          console.error("probe: Chrome returned no screenshot");
-          return 1;
-        }
-        writeFileSync6(screenshot, Buffer.from(shot.result.data, "base64"));
-        console.error(`probe: wrote ${screenshot}`);
-      }
-      const result = await page.evaluate(expr);
-      if (result.exceptionDetails) {
-        console.error(`probe: expression threw: ${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`);
-        return 1;
-      }
-      console.log(JSON.stringify(result.result?.value, null, 2));
-      for (const e of page.errors) console.error("page error:", String(e).slice(0, 300));
-      return 0;
-    } finally {
-      page.close();
-    }
-  } finally {
-    const exited = new Promise((r) => browser.once("exit", r));
-    browser.kill();
-    await Promise.race([exited, sleep(3e3)]);
-    try {
-      rmSync5(profile, { recursive: true, force: true });
-    } catch {
-    }
-  }
-}
-function findChrome() {
-  const candidates = [
-    process.env["UA_CHROME"],
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-  ].filter((c) => typeof c === "string" && c.length > 0);
-  return candidates.find((c) => existsSync10(c));
-}
-async function devtoolsPort(profile, timeoutMs) {
-  const file = join10(profile, "DevToolsActivePort");
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    if (existsSync10(file)) {
-      const port = Number(readFileSync8(file, "utf8").split("\n")[0]);
-      if (Number.isFinite(port) && port > 0) return port;
-    }
-    await sleep(100);
-  }
-  throw new Error("probe: Chrome did not open its DevTools port");
-}
-async function openPage(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((res, rej) => {
-    ws.onopen = res;
-    ws.onerror = rej;
-  });
-  let id = 0;
-  const pending2 = /* @__PURE__ */ new Map();
-  const errors = [];
-  ws.onmessage = (e) => {
-    const m = JSON.parse(String(e.data));
-    if (m.id !== void 0 && pending2.has(m.id)) {
-      pending2.get(m.id)(m);
-      pending2.delete(m.id);
-    } else if (m.method === "Runtime.exceptionThrown") errors.push(m.params?.exceptionDetails?.exception?.description ?? "exception");
-  };
-  const send2 = (method, params = {}) => new Promise((res) => {
-    const i = ++id;
-    pending2.set(i, res);
-    ws.send(JSON.stringify({ id: i, method, params }));
-  });
-  await send2("Runtime.enable");
-  const evaluate = async (expr) => (await send2("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result ?? {};
-  return {
-    send: send2,
-    evaluate,
-    evalJson: async (expr) => (await evaluate(expr)).result?.value,
-    errors,
-    close: () => ws.close()
-  };
-}
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 // cli/selftest.ts
@@ -2129,13 +2189,13 @@ async function doBoot(options) {
     resolveRunning = res;
     rejectRunning = rej;
   });
-  const pending2 = [];
+  const pending3 = [];
   target.WasmDeviced = {
     onReply: (id, error, json) => engine?.hooks().onReply(id, error, json),
     onUpdate: (path, json) => engine?.hooks().onUpdate(path, json),
     onState: (state, detail) => {
       if (engine) engine.hooks().onState(state, detail);
-      else pending2.push({ state, detail });
+      else pending3.push({ state, detail });
       if (state === "running") resolveRunning();
       if (state === "error" || state === "stopped") rejectRunning(new UAError("engine_boot", `wasm engine ${state}${detail ? ": " + detail : ""}`));
     }
@@ -2163,7 +2223,7 @@ async function doBoot(options) {
     });
     engine = new WasmEngine(module, engineUrl);
     engine.audioInputOnRecord = options.audioInputOnRecord !== false;
-    for (const p of pending2) engine.setState(p.state, p.detail);
+    for (const p of pending3) engine.setState(p.state, p.detail);
     await running;
     if (engine.state !== "running") engine.setState("running");
     const activated = globalThis.navigator?.userActivation?.hasBeenActive;
@@ -3082,10 +3142,13 @@ function parsePan(text) {
   return text === "C" ? 0 : Number(text) || 0;
 }
 var CONTROL_VIEWS = /* @__PURE__ */ new Set(["value", "real_value", "normalized_value", "string_value"]);
+var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists"]);
 var MockEngine = class _MockEngine {
   nodes = /* @__PURE__ */ new Map();
   ports = /* @__PURE__ */ new Set();
   faults = /* @__PURE__ */ new Map();
+  /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
+  sessionUidsUsed = /* @__PURE__ */ new Set();
   pendingDeliveries = 0;
   settleWaiters = [];
   /** Every request any port made, oldest first. Useful for asserting what a model did. */
@@ -3099,21 +3162,35 @@ var MockEngine = class _MockEngine {
   /** Every route `set_page` handed to a page, in order (fact 243). The mock only records them. */
   pageRoutes = [];
   compiledClipFades;
+  holdBatchPushes;
+  undoEntryDelayMs;
+  /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
+  undoStacks = /* @__PURE__ */ new Map();
+  /** Control values when a touch began, by control path. */
+  touchStarts = /* @__PURE__ */ new Map();
+  undoSerial = 0;
+  /** Open transactions per session uid, oldest first: `true` for continuous (fact 249). */
+  openTransactions = /* @__PURE__ */ new Map();
+  /** Pushes held per session uid while a batch transaction is open on it (fact 74). */
+  heldPushes = /* @__PURE__ */ new Map();
   /** Per playlist path: published compiled-clip node names by start tick, and the next name. */
   compiled = /* @__PURE__ */ new Map();
   constructor(options = {}) {
     this.compiledClipFades = options.compiledClipFades ?? true;
+    this.holdBatchPushes = options.holdBatchPushes ?? false;
+    this.undoEntryDelayMs = options.undoEntryDelayMs ?? 0;
     this.nodes.set("/", { properties: /* @__PURE__ */ new Map(), readOnly: /* @__PURE__ */ new Set(), commands: /* @__PURE__ */ new Map(), children: [] });
     this.addNode("/status", { properties: { timeout_ms: 0, version: "mock", name: "LUNA" } });
     this.addNode("/sessions", {
-      properties: { focused_session: "" },
+      properties: { focused_session: "00000000000000000000000000000000" },
+      // fact 245
       commands: {
         // Fact 152: the package takes the client's session_package_uid (else a new one) and is
         // listed in the workspace; session_type 'standalone' with standalone_id puts it in that
         // standalone sessions subfolder.
         new_session: (data, engine) => {
           const body = data ?? {};
-          const uid = body.session_uid || `s${engine.children("/sessions").length + 1}`;
+          const uid = body.session_uid || engine.newSessionUid();
           const pkg = body.session_package_uid || `pkg_${uid}`;
           const name = body.name ?? "Untitled";
           const type2 = body.session_type !== void 0 && SESSION_TYPES.includes(body.session_type) ? body.session_type : "default";
@@ -3128,7 +3205,7 @@ var MockEngine = class _MockEngine {
         },
         open_session: (data, engine) => {
           const body = data ?? {};
-          const uid = `s${engine.children("/sessions").length + 1}`;
+          const uid = engine.newSessionUid();
           const row = body.session_package_uid ? `/workspace/sessions/${body.session_package_uid}` : void 0;
           const fileName2 = row && engine.has(row) ? engine.value(row, "file_name") : void 0;
           const name = typeof fileName2 === "string" ? fileName2.replace(/\.luna(template)?$/, "") : body.session_package_uid ?? "Opened";
@@ -3162,7 +3239,7 @@ var MockEngine = class _MockEngine {
           if (engine.value(template, "session_type") !== "session_template") {
             throw new UAError("device.database_error", "new_session_from_template: not a template", { cmd: "post", path: "/sessions/new_session_from_template" });
           }
-          const uid = body.session_uid || `s${engine.children("/sessions").length + 1}`;
+          const uid = body.session_uid || engine.newSessionUid();
           const tracks = engine.templateTracks.get(pkg);
           engine.addSession(uid, { name: body.name ?? String(engine.value(template, "file_name") ?? "Untitled").replace(/\.lunatemplate$/, ""), focused: false, ...tracks ? { tracks } : {} });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
@@ -3292,24 +3369,24 @@ var MockEngine = class _MockEngine {
               return { uid };
             }
             case "transfer": {
-              const pending2 = engine.imports.get(body.uid ?? "");
-              if (!pending2) throw new UAError("uasrv.invalid_object", "import_file: no import in progress for that uid", { cmd: "post", path: "/workspace/import_file" });
+              const pending3 = engine.imports.get(body.uid ?? "");
+              if (!pending3) throw new UAError("uasrv.invalid_object", "import_file: no import in progress for that uid", { cmd: "post", path: "/workspace/import_file" });
               const encoded = body.file_data ?? "";
               const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
-              pending2.bytes += Math.max(0, encoded.length / 4 * 3 - padding);
-              pending2.content += encoded;
+              pending3.bytes += Math.max(0, encoded.length / 4 * 3 - padding);
+              pending3.content += encoded;
               return null;
             }
             case "end": {
               const uid = body.uid ?? "";
-              const pending2 = engine.imports.get(uid);
-              if (!pending2) throw new UAError("uasrv.invalid_object", "import_file: no import in progress for that uid", { cmd: "post", path: "/workspace/import_file" });
+              const pending3 = engine.imports.get(uid);
+              if (!pending3) throw new UAError("uasrv.invalid_object", "import_file: no import in progress for that uid", { cmd: "post", path: "/workspace/import_file" });
               engine.imports.delete(uid);
-              const same = engine.uploaded.get(`${pending2.pkg}:${pending2.content}`);
-              if (same && engine.has(`/workspace/sessions/${pending2.pkg}/audio/${same}`)) return { uid: same };
-              engine.uploaded.set(`${pending2.pkg}:${pending2.content}`, uid);
-              engine.addNode(`/workspace/sessions/${pending2.pkg}/audio/${uid}`, {
-                properties: { uid, name: body.name ?? pending2.name, stem_format: "stereo", length: 0, sample_rate: 48e3, created: 0, size: pending2.bytes }
+              const same = engine.uploaded.get(`${pending3.pkg}:${pending3.content}`);
+              if (same && engine.has(`/workspace/sessions/${pending3.pkg}/audio/${same}`)) return { uid: same };
+              engine.uploaded.set(`${pending3.pkg}:${pending3.content}`, uid);
+              engine.addNode(`/workspace/sessions/${pending3.pkg}/audio/${uid}`, {
+                properties: { uid, name: body.name ?? pending3.name, stem_format: "stereo", length: 0, sample_rate: 48e3, created: 0, size: pending3.bytes }
               });
               return { uid };
             }
@@ -3655,7 +3732,7 @@ var MockEngine = class _MockEngine {
     this.addNode("/gui/windows/main", { properties: { page: "timeline" } });
     this.addNode("/gui/transport", { properties: { arm_mode: false } });
     this.addNode("/gui/add_ons", { properties: { blessed_folders: [] }, readOnly: ["blessed_folders"] });
-    this.addNode("/gui/add_ons/com.example.demo", { properties: { id: "com.example.demo", name: "Demo", targets: ["window"], icon: "", floating: true, show_with_session: false, fixed_size: false, run_hidden: false, unload_on_close: false, manufacturer: "Example Co", description: "A demo Add On.", categories: ["Utility"], network: [], network_allowed: [], version: "1.0.0", installed_from: "folder", min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
+    this.addNode("/gui/add_ons/com.example.demo", { properties: { id: "com.example.demo", name: "Demo", targets: ["window"], icon: "", floating: true, show_with_session: false, fixed_size: false, run_hidden: false, unload_on_close: true, manufacturer: "Example Co", description: "A demo Add On.", categories: ["Utility"], network: [], network_allowed: [], version: "1.0.0", installed_from: "folder", min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
     this.addNode("/gui/add_ons/com.example.demo/instances");
     this.addNode("/gui/file_chooser");
     this.addNode("/gui/plugin_windows", { properties: { open: [] }, readOnly: ["open"] });
@@ -4834,6 +4911,28 @@ var MockEngine = class _MockEngine {
     this.push({ path: clean, operation: "removed" }, void 0);
     this.clipChanged(clean);
   }
+  /**
+   * Load session `uid` over the focused one, as LUNA does (fact 245): the old session goes with
+   * one `removed` per node (deepest first; LUNA's order is not measured), the new one is added,
+   * and `focused_session` changes with no push.
+   *
+   * @example
+   * engine.addSession('big', { tracks: ['Vox', 'Bass'] });
+   * engine.loadOver('small', { tracks: ['Keys'] });
+   * await engine.settled();
+   * await luna.settled();
+   * luna.sessions.focused.value?.uid; // 'small'
+   */
+  loadOver(uid, options = {}) {
+    const old = this.nodes.get("/sessions")?.properties.get("focused_session");
+    if (typeof old === "string" && old && this.nodes.has(`/sessions/${old}`)) {
+      const root = `/sessions/${old}`;
+      const paths = [...this.nodes.keys()].filter((k) => k === root || k.startsWith(root + "/"));
+      for (const p of paths.sort((a, b) => b.split("/").length - a.split("/").length)) this.removeNode(p);
+    }
+    this.addSession(uid, { ...options, focused: false });
+    this.nodes.get("/sessions").properties.set("focused_session", uid);
+  }
   /** @internal Drop a property; LUNA pushes nothing for it (fact 110). */
   deleteValue(nodePath, property) {
     this.nodes.get(normalize3(nodePath))?.properties.delete(property);
@@ -5021,6 +5120,35 @@ var MockEngine = class _MockEngine {
     results.added.push({ clip_uid: clipUid, fade_uid: uid, properties });
   }
   /** The tick `seconds` after `tick` through the tempo map. */
+  /** @internal `trim_clip` on one clip (fact 77). */
+  trimClip(sessionPath, clipPath, body) {
+    const refuse = (why) => {
+      throw new UAError("uasrv.invalid_value", `trim_clip: ${why}`, { cmd: "post", path: `${sessionPath}/contexts/main/commands/trim_clip` });
+    };
+    const start = Number(this.value(clipPath, "start"));
+    const stop = Number(this.value(clipPath, "stop"));
+    const newStart = body.start ?? start;
+    const newStop = body.stop ?? stop;
+    if (newStart >= newStop) refuse("start must be before stop");
+    const type2 = this.value(clipPath, "clip_type");
+    const sourceStart = this.value(clipPath, "source_start");
+    const sourceStop = this.value(clipPath, "source_stop");
+    if ((type2 === "audio" || type2 === "video" || type2 === 0 || type2 === 1) && typeof sourceStart === "number" && typeof sourceStop === "number" && body.enable_tce !== true) {
+      const at = (tick) => this.secondsAt(sessionPath, tick);
+      const nsPerSecond = (sourceStop - sourceStart) / (at(stop) - at(start) || 1);
+      const toSource = (tick) => Math.round(sourceStart + (at(tick) - at(start)) * nsPerSecond);
+      const nextStart = toSource(newStart);
+      const nextStop = toSource(newStop);
+      const pkg = this.value(sessionPath, "session_package_uid");
+      const length = this.value(`/workspace/sessions/${String(pkg)}/audio/${String(this.value(clipPath, "source_uid"))}`, "length");
+      if (nextStart < 0) refuse("the new start is before the start of the source file");
+      if (typeof length === "number" && length > 0 && nextStop > length) refuse("the new stop is past the end of the source file");
+      this.setValue(clipPath, "source_start", nextStart);
+      this.setValue(clipPath, "source_stop", nextStop);
+    }
+    this.setValue(clipPath, "start", newStart);
+    this.setValue(clipPath, "stop", newStop);
+  }
   tickAfter(sessionPath, tick, seconds) {
     const target = this.secondsAt(sessionPath, tick) + seconds;
     let lo = tick, hi = tick + 96e9;
@@ -5652,7 +5780,18 @@ var MockEngine = class _MockEngine {
    * (each with `outputs/main/controls/{gain,pan,mute}`, `controls/solo`, a meter and one
    * playlist), and the session-level commands the SDK uses.
    */
+  /**
+   * A uid for a new session: `s<n>` after the sessions open now, skipping any uid a session has
+   * had before. LUNA's are fresh uuids, so a client never sees a closed session's uid come back
+   * (a reused one would leave its cached Session, with the old name and package, in place).
+   */
+  newSessionUid() {
+    let n = this.children("/sessions").length + 1;
+    while (this.sessionUidsUsed.has(`s${n}`) || this.nodes.has(`/sessions/s${n}`)) n++;
+    return `s${n}`;
+  }
   addSession(uid, options = {}) {
+    this.sessionUidsUsed.add(uid);
     const base = `/sessions/${uid}`;
     const pkg = options.packageUid ?? `pkg_${uid}`;
     const sessionCommands = {
@@ -5731,20 +5870,26 @@ var MockEngine = class _MockEngine {
       delete_playlists: (data, engine) => engine.deletePlaylists(uid, data),
       // Fact 172: as Edit_NewTracksFromInputs.
       new_tracks_from_inputs: (data, engine) => engine.newTracksFromInputs(uid, data),
-      begin_transaction: (_d, engine) => {
+      begin_transaction: (data, engine) => {
         engine.transactions.push("begin");
+        engine.openTransaction(uid, Boolean(data?.is_continuous));
         return null;
       },
       commit_transaction: (_d, engine) => {
         engine.transactions.push("commit");
+        engine.closeTransaction(uid);
         return null;
       },
+      // Fact 249: abort ends the session's newest transaction, whichever client opened it, and
+      // answers invalid_object when none is open.
       abort_transaction: (_d, engine) => {
         engine.transactions.push("abort");
+        if (!engine.closeTransaction(uid)) throw new UAError("uasrv.invalid_object", "abort_transaction: no transaction open", { cmd: "post", path: `${base}/abort_transaction` });
         return null;
       },
-      undo: () => ({ did_undo: true }),
-      redo: () => ({ did_redo: true }),
+      // Fact 251: undo_uid moves first, then the restored values are pushed.
+      undo: (_d, engine) => engine.undoRedo(uid, "undo"),
+      redo: (_d, engine) => engine.undoRedo(uid, "redo"),
       save_session: () => null,
       // While playing, 'now' restarts from the play start; next_bar and loop_end defer, and
       // stopped it does nothing (fact 90). The mock applies 'now' only.
@@ -5773,7 +5918,10 @@ var MockEngine = class _MockEngine {
             total_samples: 0
           }
         });
-        return { render_uid: uid2, file: `/exports/${name} - MAIN.wav` };
+        const session = `/sessions/${body.session_uid ?? ""}`;
+        const pkgPath = String(engine.value(session, "session_package_path") ?? "/tmp/session.luna");
+        const folder = pkgPath.slice(0, pkgPath.lastIndexOf("/"));
+        return { render_uid: uid2, file: `${folder}/Exported Files/${String(engine.value(session, "name") ?? "Untitled")} - Main Output.wav` };
       },
       insert_clip: (data, engine) => {
         const body = data ?? {};
@@ -6211,6 +6359,7 @@ var MockEngine = class _MockEngine {
         session_package_path: this.has(`/workspace/sessions/${pkg}`) ? `${String(this.value(`/workspace/sessions/${pkg}`, "directory_path"))}/${String(this.value(`/workspace/sessions/${pkg}`, "file_name"))}` : `/tmp/${options.name ?? uid}/${options.name ?? uid}.luna`,
         can_undo: false,
         can_redo: false,
+        undo_uid: null,
         change_count: 0,
         // LUNA's tokens for UA::ESoloMode (fact 157).
         solo_mode: "latching",
@@ -6244,14 +6393,14 @@ var MockEngine = class _MockEngine {
         click_during_count_in: true,
         merge_midi: false
       },
-      readOnly: ["uid", "loaded", "session_package_uid", "can_undo", "can_redo", "change_count", "location"],
+      readOnly: ["uid", "loaded", "session_package_uid", "can_undo", "can_redo", "undo_uid", "change_count", "location"],
       commands: { ...sessionCommands, ...groupCommands(uid) }
     });
     this.addNode(`${base}/tracks`);
     this.addNode(`${base}/playlists`);
     this.addNode(`${base}/buses`);
     this.addNode(`${base}/contexts/main`, {
-      properties: { context_type: "main", focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", settings: "{}" }
+      properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", settings: "{}" }
     });
     this.addNode(`${base}/contexts/main/commands`, {
       commands: {
@@ -6288,12 +6437,14 @@ var MockEngine = class _MockEngine {
           return null;
         },
         /** A command of the edit context, not of the session. */
+        // Fact 77: the source offsets move with the edges, mapped through time as an unwarped
+        // clip's are; a trim that needs audio before the file's start or past its end, or
+        // leaves start >= stop, is refused whole with invalid_value.
         trim_clip: (data, engine) => {
           const body = data ?? {};
           const path = engine.findClip(base, body.clip_uid ?? "");
           if (!path) return null;
-          if (body.start !== void 0) engine.setValue(path, "start", body.start);
-          if (body.stop !== void 0) engine.setValue(path, "stop", body.stop);
+          engine.trimClip(base, path, body);
           return null;
         },
         /** Widens the range to the clips on the selected playlists, keeping them (fact 150). */
@@ -6579,6 +6730,10 @@ var MockEngine = class _MockEngine {
         input_monitor_source: "node",
         input_desc: null,
         input_node_uid: null,
+        input_connection_error: "",
+        // fact 247: empty when the input is fine
+        midi_input_connection_error: "",
+        midi_input_source: null,
         playlist_uid: playlist,
         has_preamp: false,
         record_mute: false,
@@ -7232,6 +7387,8 @@ var MockEngine = class _MockEngine {
           const count = Number(engine.value(nodePath, "touch_count") ?? 0) + (touching ? 1 : -1);
           if (count < 0) throw new UAError("uasrv.invalid_value", "set_touch: control is not touched", { cmd: "post", path: `${nodePath}/set_touch` });
           engine.setValue(nodePath, "touch_count", count);
+          if (touching && count === 1) engine.touchBegan(nodePath);
+          if (!touching && count === 0) engine.touchReleased(nodePath);
           return null;
         },
         // The control's default is the value it was created with; LUNA answers the default
@@ -7378,8 +7535,7 @@ var MockEngine = class _MockEngine {
   }
   /**
    * A plugin parameter's `real_value` wants a float literal (fact 142): a bare whole number is
-   * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`; the mock cannot
-   * address a control's `value` property, which it reads as the `/value` suffix.) The mock sees
+   * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`.) The mock sees
    * payload objects, so a `FloatLiteral` stands for the literal and a plain integer for the bare
    * token. Throws for a write to refuse.
    */
@@ -7397,7 +7553,7 @@ var MockEngine = class _MockEngine {
       throw new UAError("uasrv.invalid_property", `set ${path}: uasrv.invalid_property`, { cmd: "set", path });
     }
     let { node: nodePath, name } = splitPath(path);
-    if (name === "value") ({ node: nodePath, name } = splitPath(nodePath));
+    if (name === "value" && !this.nodes.get(nodePath)?.properties.has("value")) ({ node: nodePath, name } = splitPath(nodePath));
     const pref = /^\/preferences\/([^/]+)$/.exec(nodePath);
     if (pref && this.nodes.has(nodePath)) {
       const file = this.preferenceFiles.get(pref[1]) ?? {};
@@ -7425,8 +7581,16 @@ var MockEngine = class _MockEngine {
       return null;
     }
     if (isTrack && name === "name" && params["name_modified"] === "true") this.setValue(nodePath, "name_modified", true);
+    if (data === null && NULL_STRING_SELECTION.has(name) && /^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath)) data = "null";
     node.properties.set(name, data);
     this.push({ path: `${nodePath}/${name}/value`, data }, from);
+    const ctxOf = /^(\/sessions\/[^/]+)\/contexts\/[^/]+$/.exec(nodePath);
+    if (name === "selection_grouping" && ctxOf) {
+      for (const c of this.children(`${ctxOf[1]}/contexts`)) {
+        const other = `${ctxOf[1]}/contexts/${c}`;
+        if (other !== nodePath && this.nodes.get(other)?.properties.has(name) && this.value(other, name) !== data) this.setValue(other, name, data);
+      }
+    }
     if (name === "gain" && typeof data === "number" && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath) && this.has(`${nodePath}/controls/gain`)) {
       const ctl = `${nodePath}/controls/gain`;
       for (const [prop, v] of Object.entries({ value: data, real_value: data, normalized_value: Taper.named(Taper.DEFAULT_NAME).toNormalized(data), string_value: data.toFixed(1) })) if (this.value(ctl, prop) !== v) this.setValue(ctl, prop, v);
@@ -7617,19 +7781,120 @@ var MockEngine = class _MockEngine {
     const result = handler(data, this, nodePath);
     return result === void 0 ? null : result;
   }
+  static CONTROL_VIEWS = ["value", "real_value", "normalized_value", "string_value"];
+  controlViews(path) {
+    return Object.fromEntries(_MockEngine.CONTROL_VIEWS.map((v) => [v, this.value(path, v)]));
+  }
+  /** @internal A control's first touch: remember its values for the undo entry. */
+  touchBegan(controlPath) {
+    this.touchStarts.set(controlPath, this.controlViews(controlPath));
+  }
+  /**
+   * @internal A control's last touch released: a write that changed it becomes one undo entry,
+   * recorded `undoEntryDelayMs` later as LUNA does (fact 251). Inside a transaction it is part
+   * of the transaction's entry instead.
+   */
+  touchReleased(controlPath) {
+    const before = this.touchStarts.get(controlPath);
+    this.touchStarts.delete(controlPath);
+    const after = this.controlViews(controlPath);
+    const sessionUid = /^\/sessions\/([^/]+)\//.exec(controlPath)?.[1];
+    if (!before || sessionUid === void 0 || this.transactionsOpen(sessionUid) > 0) return;
+    if (_MockEngine.CONTROL_VIEWS.every((v) => before[v] === after[v])) return;
+    const entry = { uid: `undo${++this.undoSerial}`, restore: [{ path: controlPath, before, after }] };
+    const record = () => this.recordUndo(sessionUid, entry);
+    if (this.undoEntryDelayMs > 0) {
+      this.pendingDeliveries++;
+      setTimeout(() => {
+        record();
+        this.pendingDeliveries--;
+        this.maybeSettled();
+      }, this.undoEntryDelayMs);
+    } else record();
+  }
+  recordUndo(sessionUid, entry) {
+    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+    stacks.undo.push(entry);
+    stacks.redo = [];
+    this.undoStacks.set(sessionUid, stacks);
+    this.publishUndo(sessionUid);
+  }
+  publishUndo(sessionUid) {
+    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+    const path = `/sessions/${sessionUid}`;
+    this.setValue(path, "undo_uid", stacks.undo.at(-1)?.uid ?? null);
+    this.setValue(path, "can_undo", stacks.undo.length > 0);
+    this.setValue(path, "can_redo", stacks.redo.length > 0);
+  }
+  /**
+   * @internal `undo`/`redo`: moves `undo_uid`, then pushes the restored values, and answers
+   * `{ uid }`, or `null` with nothing to undo or redo (fact 251). A redone entry gets a new uid.
+   */
+  undoRedo(sessionUid, which) {
+    const stacks = this.undoStacks.get(sessionUid);
+    const from = which === "undo" ? stacks?.undo : stacks?.redo;
+    const entry = from?.pop();
+    if (stacks && entry) {
+      if (which === "redo") entry.uid = `undo${++this.undoSerial}`;
+      (which === "undo" ? stacks.redo : stacks.undo).push(entry);
+      this.publishUndo(sessionUid);
+      for (const r of entry.restore) {
+        const values = which === "undo" ? r.before : r.after;
+        for (const [prop, v] of Object.entries(values)) if (this.has(r.path)) this.setValue(r.path, prop, v);
+      }
+    }
+    return entry ? { uid: entry.uid } : null;
+  }
+  /** The undo entries of a session, oldest first, as uids. */
+  undoEntries(sessionUid) {
+    return (this.undoStacks.get(sessionUid)?.undo ?? []).map((e) => e.uid);
+  }
+  /** @internal Open a transaction on a session (`begin_transaction`). */
+  openTransaction(sessionUid, continuous) {
+    const open = this.openTransactions.get(sessionUid) ?? [];
+    open.push(continuous);
+    this.openTransactions.set(sessionUid, open);
+  }
+  /** @internal Close a session's newest transaction; false when none is open. Releases held pushes. */
+  closeTransaction(sessionUid) {
+    const open = this.openTransactions.get(sessionUid);
+    if (!open?.length) return false;
+    open.pop();
+    if (!open.includes(false)) {
+      const held = this.heldPushes.get(sessionUid) ?? [];
+      this.heldPushes.delete(sessionUid);
+      for (const h of held) this.push(h.message, h.except);
+    }
+    return true;
+  }
+  /** The number of transactions open on a session: one a client left open stays (fact 249). */
+  transactionsOpen(sessionUid) {
+    return this.openTransactions.get(sessionUid)?.length ?? 0;
+  }
   push(message, except) {
+    if (this.holdBatchPushes) {
+      const uid = /^\/sessions\/([^/]+)\//.exec(toEvent(message).path)?.[1];
+      if (uid !== void 0 && this.openTransactions.get(uid)?.includes(false)) {
+        const held = this.heldPushes.get(uid) ?? [];
+        held.push({ message, except });
+        this.heldPushes.set(uid, held);
+        return;
+      }
+    }
     const event = toEvent(message);
     const targets = [...this.ports].filter((port) => port !== except && port.wantsEvent(event.path));
     this.pendingDeliveries++;
     setTimeout(() => {
       for (const port of targets) port.deliver(event);
       this.pendingDeliveries--;
-      if (this.pendingDeliveries === 0) {
-        const waiters = this.settleWaiters;
-        this.settleWaiters = [];
-        for (const w of waiters) w();
-      }
+      this.maybeSettled();
     }, 0);
+  }
+  maybeSettled() {
+    if (this.pendingDeliveries !== 0) return;
+    const waiters = this.settleWaiters;
+    this.settleWaiters = [];
+    for (const w of waiters) w();
   }
   /** @internal */
   detach(port) {
@@ -8343,6 +8608,9 @@ var WebSocketPort = class {
     if (!socket || socket.readyState !== OPEN || !this.connected) {
       return Promise.reject(new ConnectionLost(verb, path));
     }
+    if (/\s/.test(path)) {
+      return Promise.reject(new UAError("invalid_path", `${verb} ${JSON.stringify(path)}: a path with whitespace cannot be sent to LUNA`, { cmd: verb, path }));
+    }
     if (ignoreResponse) {
       socket.send(encodeRequest(verb, path, params, data));
       return Promise.resolve(void 0);
@@ -8377,14 +8645,14 @@ var WebSocketPort = class {
     for (const entry of expandMulti(message)) {
       const id = correlationId(entry, this.idKey);
       if (id !== void 0) {
-        const pending2 = this.pending.get(id);
-        if (!pending2) continue;
+        const pending3 = this.pending.get(id);
+        if (!pending3) continue;
         this.pending.delete(id);
-        clearTimeout(pending2.timer);
+        clearTimeout(pending3.timer);
         if (entry.error !== void 0) {
-          pending2.reject(new UAError(entry.error, `${pending2.verb} ${pending2.path}: ${entry.error}`, { cmd: pending2.verb, path: pending2.path }));
+          pending3.reject(new UAError(entry.error, `${pending3.verb} ${pending3.path}: ${entry.error}`, { cmd: pending3.verb, path: pending3.path }));
         } else {
-          pending2.resolve(entry.data);
+          pending3.resolve(entry.data);
         }
         continue;
       }
@@ -8646,11 +8914,20 @@ var Store = class {
   loaded = /* @__PURE__ */ new Map();
   /** Nodes that have had at least one property written, by a read or a push. */
   propertied = /* @__PURE__ */ new Set();
+  /** Nodes whose properties a read reply carried, so all of them are known. */
+  read_ = /* @__PURE__ */ new Set();
   /** Reads sent and not yet answered, for {@link readsSettled}. */
   inflight = /* @__PURE__ */ new Set();
   eventListeners = /* @__PURE__ */ new Set();
   /** The last value the engine confirmed for each property cell, for rolling back a refused write. */
   confirmed = /* @__PURE__ */ new Map();
+  /**
+   * Every node path the maps above hold something for, by parent, and the property-cell keys of
+   * each, so {@link forget} walks only the subtree it drops. LUNA sends one `removed` per node
+   * when a session closes (fact 245): scanning every key for each was minutes of CPU.
+   */
+  kids = /* @__PURE__ */ new Map();
+  cellKeys = /* @__PURE__ */ new Map();
   statusUnsub;
   wasDisconnected = false;
   closed = false;
@@ -8661,6 +8938,10 @@ var Store = class {
     if (!cell) {
       cell = new Cell(this.scheduler);
       this.cells.set(key, cell);
+      this.track(nodePath);
+      let keys = this.cellKeys.get(nodePath);
+      if (!keys) this.cellKeys.set(nodePath, keys = /* @__PURE__ */ new Set());
+      keys.add(key);
     }
     return cell;
   }
@@ -8670,6 +8951,7 @@ var Store = class {
     if (!cell) {
       cell = new Cell(this.scheduler);
       this.childCells.set(nodePath, cell);
+      this.track(nodePath);
     }
     return cell;
   }
@@ -8712,11 +8994,19 @@ var Store = class {
   hasProperties(nodePath) {
     return this.propertied.has(nodePath);
   }
+  /**
+   * True once a read reply (of the node or of a folder above it) carried `nodePath`'s
+   * properties: all of them are known, unlike after a push of one.
+   */
+  wasRead(nodePath) {
+    return this.read_.has(nodePath);
+  }
   async read(path, options) {
     const opts = { flatvalue: true, commands: false, ...options };
     const version = nextVersion();
     const data = await this.port.get(path, opts);
     this.loaded.set(path, options);
+    this.track(path);
     const depth = opts.children === false ? 0 : opts.recursive ? Infinity : opts.levels ?? 1;
     this.apply(path, data, version, depth);
     return data;
@@ -8802,22 +9092,41 @@ var Store = class {
     for (const l of this.eventListeners) l(arg);
     this.applyEvent(arg);
   }
-  /** Drop a subtree from the mirror (after a `removed`, or when a view is disposed). */
+  /**
+   * Drop a subtree from the mirror (after a `removed`, or when a view is disposed). Costs the
+   * size of the subtree, not of the mirror.
+   */
   forget(nodePath) {
-    for (const key of [...this.cells.keys()]) {
-      if (key.startsWith(nodePath + "/")) this.cells.delete(key);
+    const stack = [nodePath];
+    while (stack.length > 0) {
+      const path = stack.pop();
+      const below = this.kids.get(path);
+      if (below) stack.push(...below);
+      this.kids.delete(path);
+      const keys = this.cellKeys.get(path);
+      if (keys) {
+        for (const key of keys) {
+          this.cells.delete(key);
+          this.confirmed.delete(key);
+        }
+        this.cellKeys.delete(path);
+      }
+      this.childCells.delete(path);
+      this.loaded.delete(path);
+      this.propertied.delete(path);
+      this.read_.delete(path);
     }
-    for (const key of [...this.confirmed.keys()]) {
-      if (key.startsWith(nodePath + "/")) this.confirmed.delete(key);
-    }
-    for (const key of [...this.childCells.keys()]) {
-      if (key === nodePath || key.startsWith(nodePath + "/")) this.childCells.delete(key);
-    }
-    for (const key of [...this.loaded.keys()]) {
-      if (key === nodePath || key.startsWith(nodePath + "/")) this.loaded.delete(key);
-    }
-    for (const key of [...this.propertied]) {
-      if (key === nodePath || key.startsWith(nodePath + "/")) this.propertied.delete(key);
+    if (nodePath !== "/") this.kids.get(splitPath(nodePath).node)?.delete(nodePath);
+  }
+  /** Record `path` and its ancestors in {@link kids}. */
+  track(path) {
+    while (path !== "/" && path !== "") {
+      const parent = splitPath(path).node;
+      let set = this.kids.get(parent);
+      if (!set) this.kids.set(parent, set = /* @__PURE__ */ new Set());
+      if (set.has(path)) return;
+      set.add(path);
+      path = parent;
     }
   }
   /** Re-`get` every loaded path. Called automatically after a reconnect. */
@@ -8861,6 +9170,7 @@ var Store = class {
   write(node, name, value, version) {
     const cell = this.cell(node, name);
     this.propertied.add(node);
+    this.track(node);
     cell.update(value, version);
     if (cell.version === version) this.confirmed.set(`${node}/${name}`, value);
   }
@@ -8877,6 +9187,7 @@ var Store = class {
     if (isNodeReply(data)) {
       if (data.properties) {
         for (const [name2, raw] of Object.entries(data.properties)) this.write(path, name2, propertyValue(raw), version);
+        this.read_.add(path);
       }
       if (!Array.isArray(data.children)) {
         if (depth >= 1 || !this.knowsNode(path)) this.children(path).update([], version);
@@ -9115,6 +9426,7 @@ var Collection = class {
         const path = `${this.path}/${name}`;
         if (this.members.has(name) || this.fetched.has(path)) continue;
         this.fetched.add(path);
+        if (this.client.store.wasRead(path)) continue;
         const hold = !this.client.store.hasProperties(path);
         const read2 = this.client.store.load(path, this.loadOptions).then(
           () => void 0,
@@ -10351,6 +10663,58 @@ function sameValue(stored, wanted) {
   return stored !== void 0 && Math.abs(stored - wanted) <= 1e-5 * Math.max(1, Math.abs(wanted));
 }
 
+// src/model/undo.ts
+var UNDO_WAIT_MS = 2e3;
+var UNDO_QUIET_MS = 50;
+var STREAMING = /\/(location|location_history|device_sample|record_mute)$|\/meters\//;
+var pending = /* @__PURE__ */ new WeakMap();
+function expectUndoEntry(client, sessionUid, before) {
+  if (before === void 0) return;
+  const cell = client.store.cell(`/sessions/${sessionUid}`, "undo_uid");
+  const entry = new Promise((resolve11) => {
+    if (cell.value !== before) return resolve11();
+    const done = () => {
+      clearTimeout(timer);
+      off();
+      resolve11();
+    };
+    const timer = setTimeout(done, UNDO_WAIT_MS);
+    timer.unref?.();
+    const off = client.store.onEvent((e) => {
+      if (e.path === `/sessions/${sessionUid}/undo_uid` && e.data !== before) queueMicrotask(done);
+    });
+  });
+  const bySession = pending.get(client) ?? /* @__PURE__ */ new Map();
+  pending.set(client, bySession);
+  const all = Promise.all([bySession.get(sessionUid), entry]).then(() => void 0);
+  bySession.set(sessionUid, all);
+  void all.then(() => {
+    if (bySession.get(sessionUid) === all) bySession.delete(sessionUid);
+  });
+}
+function undoEntriesRecorded(client, sessionUid) {
+  return pending.get(client)?.get(sessionUid) ?? Promise.resolve();
+}
+function followUndo(store, sessionPath) {
+  let moved = false;
+  let last = Date.now();
+  const off = store.onEvent((e) => {
+    if (!e.path.startsWith(`${sessionPath}/`) || STREAMING.test(e.path)) return;
+    last = Date.now();
+    if (e.path === `${sessionPath}/undo_uid`) moved = true;
+  });
+  const settled = () => new Promise((resolve11) => {
+    const deadline = Date.now() + UNDO_WAIT_MS;
+    const check = () => {
+      const now = Date.now();
+      if (now >= deadline || moved && now - last >= UNDO_QUIET_MS) resolve11();
+      else setTimeout(check, 10);
+    };
+    check();
+  });
+  return { settled, stop: off };
+}
+
 // src/model/control.ts
 var Control = class extends Node {
   /** @internal */
@@ -10508,12 +10872,23 @@ var Control = class extends Node {
   async resetToDefault() {
     const reset = () => this.post("set_control_default_value", {}).then(() => void 0);
     if (this.gestureDepth > 0 || !this.touchable) return reset();
+    const mark = this.undoMark();
     await this.touch(true);
     try {
       await reset();
     } finally {
       await this.touch(false);
     }
+    expectUndoEntry(this.client, this.sessionUid, mark);
+  }
+  /**
+   * The session's `undo_uid` before a one-shot write, so an `undo` straight after can wait for
+   * the entry LUNA records about 100 ms after the touch is released (fact 251). `undefined`
+   * inside a transaction, whose commit makes the entry.
+   */
+  undoMark() {
+    if (this.client.openTransactions.has(this.sessionUid)) return void 0;
+    return this.client.store.cell(`/sessions/${this.sessionUid}`, "undo_uid").value;
   }
   /** True while inside a {@link begin}/{@link end} pair. */
   get inGesture() {
@@ -10536,12 +10911,14 @@ var Control = class extends Node {
           await set(v);
           return;
         }
+        const mark = view.value === v ? void 0 : this.undoMark();
         await this.touch(true);
         try {
           await set(v);
         } finally {
           await this.touch(false);
         }
+        expectUndoEntry(this.client, this.sessionUid, mark);
       }
     };
   }
@@ -10553,10 +10930,32 @@ function sessionUidFromPath(path) {
 
 // src/model/controls.ts
 var Controls = class extends Collection {
-  named = /* @__PURE__ */ new Map();
-  /** @internal */
-  constructor(client, path) {
+  /**
+   * @internal `onLoad` runs once, the first time the folder is loaded or watched: an effect
+   * slot starts following its plugin then (see `Effect.controls`).
+   */
+  constructor(client, path, onLoad) {
     super(client, path, (childPath) => new Control(client, childPath), { levels: 2, commands: false, flatvalue: true });
+    this.onLoad = onLoad;
+  }
+  onLoad;
+  named = /* @__PURE__ */ new Map();
+  load() {
+    this.firstLoad();
+    return super.load();
+  }
+  reload() {
+    this.firstLoad();
+    return super.reload();
+  }
+  watch(options = {}) {
+    this.firstLoad();
+    return super.watch(options);
+  }
+  firstLoad() {
+    const hook = this.onLoad;
+    this.onLoad = void 0;
+    hook?.();
   }
   /**
    * The control called `name`. Always returns an object; its props are `undefined` until the
@@ -10603,7 +11002,7 @@ var Effect = class extends Node {
     this.pluginLicenseError = this.prop("plugin_license_error");
     this.bypassControl = this.prop("bypass_control");
     this.bypassControlActiveLow = this.prop("bypass_control_active_low");
-    this.controls = new Controls(client, `${path}/controls`);
+    this.controls = new Controls(client, `${path}/controls`, () => this.followPlugin());
     this.instanceId = this.prop("external_sdk_instance_id");
     this.loaded = derived([this.pluginId, this.instanceId, this.pluginError], () => !this.isEmpty && this.instanceId.value !== null && this.instanceId.value !== void 0 && !this.pluginError.value);
     this.editorOpen = derived([client.gui.pluginWindows], () => client.gui.isPluginOpen(this.channelUid, this.id, this.sessionUid));
@@ -10659,9 +11058,23 @@ var Effect = class extends Node {
   editorOpen;
   /**
    * Every child of the slot's `controls` folder, including parameters a cleared plugin left
-   * behind (fact 86). Prefer {@link params}.
+   * behind (fact 86). Prefer {@link params}. Once loaded, the folder is read again whenever
+   * the slot's plugin changes (a load, a clear, an undo or redo of either), because LUNA does
+   * not push every parameter change those make (fact 250).
    */
   controls;
+  /**
+   * Read the controls again whenever the plugin or its instance changes. An undo of a load
+   * leaves the parameters marked initialized for this client, and a redo can rebuild them,
+   * without LUNA pushing either (fact 250).
+   */
+  followPlugin() {
+    const instance = derived([this.pluginId, this.instanceId], () => `${this.pluginId.value ?? ""}|${this.instanceId.value ?? ""}`, { distinct: true });
+    const off = instance.onChange(() => {
+      this.controls.reload().catch(() => void 0);
+    });
+    this.onDispose(off);
+  }
   get isEmpty() {
     const id = this.pluginId.value;
     return id === null || id === void 0 || id === "";
@@ -10694,6 +11107,11 @@ var Effect = class extends Node {
    * `plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
    * to resolve on the reply alone.
    *
+   * Inside a batch {@link Session.transaction} it resolves on the reply: LUNA holds the slot's
+   * pushes until the commit (fact 74), so waiting there could only time out. Wait after the
+   * commit with {@link waitForPlugin}, or use {@link Session.insertPlugins}, which does. `wait:
+   * true` inside a batch rejects with `unavailable` before anything is sent.
+   *
    * A preset can ride in the same call: `presetUid` (from {@link Presets.find}) makes LUNA
    * load that preset onto the effect — state and identity, which is what the preset browser
    * keys on — while `presetName` alone only labels the effect (fact 99).
@@ -10703,14 +11121,23 @@ var Effect = class extends Node {
    * slot.loaded.value; // true
    * const preset = await luna.presets.find('uaudio_qi', '4-Band EQ');
    * await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
+   *
+   * @example
+   * // Several slots as one undo step: insert inside the batch, wait after the commit.
+   * await session.transaction('Add EQs', async () => {
+   *   for (const s of slots) await s.setPlugin('uaudio_qi');
+   * });
+   * await Promise.all(slots.map((s) => s.waitForPlugin(10_000, 'uaudio_qi')));
    */
   async setPlugin(pluginId, options = {}) {
+    const batch = this.client.openTransactions.get(this.sessionUid) === "batch";
+    if (batch && options.wait === true) throw new UAError("unavailable", `setPlugin(): cannot wait for ${pluginId} inside a batch transaction, which holds the slot's pushes until the commit; call slot.waitForPlugin() after it`, { path: this.path });
     const insert = { insert_type: this.id, plugin_id: pluginId };
     if (options.pluginName !== void 0) insert["plugin_name"] = options.pluginName;
     if (options.presetName !== void 0) insert["preset_name"] = options.presetName;
     if (options.presetUid !== void 0) insert["preset_uid"] = options.presetUid;
     const reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
-    if (options.wait === false) return reply;
+    if (options.wait === false || batch) return reply;
     await this.waitForPlugin(options.timeoutMs, pluginId);
     const error = this.pluginError.value;
     if (error) throw new UAError(error, `${pluginId} did not load into ${this.id}: ${error}`, { path: this.path });
@@ -11029,9 +11456,29 @@ var Output = class extends Node {
       this.objectsRequested = false;
     });
   }
-  /** Whether the output routes anywhere. */
+  /**
+   * Whether the output routes anywhere. Read from the `assignments` rows, which arrive with the
+   * output, so it is right once the output is loaded ({@link loadDestinations}, or a channel's
+   * `loadStrip()`), before the assignment objects behind {@link destinations} have been read.
+   */
   get assigned() {
-    return this.list().length > 0;
+    const rows = this.assignments.value;
+    return Array.isArray(rows) && rows.length > 0 || this.list().length > 0;
+  }
+  /**
+   * Load this output's properties and its assignment objects, so {@link assigned},
+   * {@link destinations} and {@link busUid} are all current when it resolves.
+   *
+   * @example
+   * await track.main.loadDestinations();
+   * track.main.assigned;               // routed anywhere?
+   * track.main.destination.value?.name; // 'Main Output'
+   */
+  async loadDestinations() {
+    await Promise.all([
+      this.load({ flatvalue: true, commands: false, children: false }),
+      this.client.store.load(`${this.path}/assignment_objects`, { levels: 2, commands: false, flatvalue: true })
+    ]);
   }
   /**
    * True on a stereo channel, where pan is two controls, `pan_left` and `pan_right`
@@ -11263,12 +11710,27 @@ var Channel = class extends Node {
   get loadedEffects() {
     return this.effectSlots.filter((e) => !e.isEmpty);
   }
-  /** Load a plugin into the first empty effect slot (or a named slot). */
-  async insert(pluginId, slot) {
+  /**
+   * Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
+   * once the plugin has loaded (see {@link Effect.setPlugin} for `wait`, `timeoutMs` and the
+   * preset options). `undefined` when there is no empty slot or no slot of that name.
+   *
+   * Inside a batch {@link Session.transaction} it resolves on LUNA's reply without waiting,
+   * and the slot still reads empty until the commit (fact 74): a second `insert()` on the same
+   * channel in that batch would pick the same slot. Name the slots, or use
+   * {@link Session.insertPlugins}, which places and waits for several at once.
+   *
+   * @example
+   * const slot = await track.insert('com.uaudio.uadx.1176');
+   * await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
+   */
+  async insert(pluginId, slotOrOptions) {
+    const options = typeof slotOrOptions === "string" ? { slot: slotOrOptions } : slotOrOptions ?? {};
     await this.effects.load();
-    const target = slot ? this.effects.byId(slot) : this.effectSlots.find((e) => e.isEmpty);
+    const target = options.slot ? this.effects.byId(options.slot) : this.effectSlots.find((e) => e.isEmpty);
     if (!target) return void 0;
-    await target.setPlugin(pluginId);
+    const { slot: _slot, ...plugin } = options;
+    await target.setPlugin(pluginId, plugin);
     return target;
   }
   /**
@@ -11299,9 +11761,12 @@ var Channel = class extends Node {
   get meter() {
     return this.main.meter;
   }
-  /** Load this strip's properties plus the main output's controls in two round trips. */
+  /**
+   * Load this strip's properties, the main output's controls, and its destinations, so
+   * `main.assigned` and `main.destination` are right when it resolves.
+   */
   async loadStrip() {
-    await Promise.all([this.load({ flatvalue: true, commands: false }), this.main.controls.load()]);
+    await Promise.all([this.load({ flatvalue: true, commands: false }), this.main.controls.load(), this.main.loadDestinations()]);
   }
   release() {
     this.controls.dispose();
@@ -11514,10 +11979,10 @@ var Context = class extends Node {
     super(client, path);
     this.sessionUid = sessionUid;
     this.contextType = this.prop("context_type");
-    this.selectionStart = this.writableProp("selection_start");
-    this.selectionStop = this.writableProp("selection_stop");
-    this.selectionTracks = this.writableProp("selection_tracks");
-    this.selectionPlaylists = this.writableProp("selection_playlists");
+    this.selectionStart = this.nullableProp("selection_start");
+    this.selectionStop = this.nullableProp("selection_stop");
+    this.selectionTracks = this.nullableProp("selection_tracks");
+    this.selectionPlaylists = this.nullableProp("selection_playlists");
     this.selectionNotes = this.writableProp("selection_notes");
     this.lastSelectedTrack = this.writableProp("last_selected_track");
     this.collapsedFolders = this.writableProp("collapsed_folders");
@@ -11528,6 +11993,7 @@ var Context = class extends Node {
     this.gridEnable = this.writableProp("grid_enable");
     this.grid = this.writableProp("grid");
     this.linkEditAndPlay = this.writableProp("link_edit_and_play");
+    this.selectionGrouping = this.writableProp("selection_grouping");
     this.focus = this.prop("focus");
     this.settings = this.prop("settings");
     const settings = this.settings;
@@ -11535,7 +12001,10 @@ var Context = class extends Node {
   }
   sessionUid;
   contextType;
-  /** Selection range in ticks; `null` when nothing is selected. */
+  /**
+   * Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection
+   * property as the string `"null"` (fact 246); these four props read it as `null`.
+   */
   selectionStart;
   selectionStop;
   selectionTracks;
@@ -11556,6 +12025,7 @@ var Context = class extends Node {
    * The tick at the left edge of this window's timeline view, with {@link pixelsPerTick} the
    * horizontal scroll (fact 159). Stored with the session, not undoable; `undefined` until
    * something has set it. A page that draws its own timeline can share its scroll through it.
+   * LUNA's own timeline neither reads nor writes it: to scroll that, use {@link reveal}.
    *
    * @example
    * const x = (tick: number) => (tick - (ctx.timelineViewStartTick.value ?? 0)) * ctx.pixelsPerTick.value!;
@@ -11566,6 +12036,15 @@ var Context = class extends Node {
   /** Grid size such as `1_4`, `1_8`, `bar`. */
   grid;
   linkEditAndPlay;
+  /**
+   * LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected
+   * track moves the same control on the other selected tracks. LUNA keeps one setting for every
+   * window, so writing it on one context changes it on all (fact 247).
+   *
+   * @example
+   * const others = ctx.selectionGrouping.value ? selected.filter((t) => t !== dragged) : [];
+   */
+  selectionGrouping;
   focus;
   /** The window's saved settings, a JSON string LUNA writes on a delayed save. */
   settings;
@@ -11579,6 +12058,12 @@ var Context = class extends Node {
    * const gain = session.context.waveformZoom.value * 10 ** ((clip.gain.value ?? 0) / 20);
    */
   waveformZoom;
+  /** A writable prop that reads LUNA's string `"null"` as `null` (fact 246). */
+  nullableProp(name) {
+    const raw = this.writableProp(name);
+    const view = derived([raw], () => raw.value === "null" ? null : raw.value);
+    return writable(view, (v) => raw.set(v));
+  }
   /**
    * Set range, tracks, playlists and/or focus in one go; omitted parts are left alone. `focus`
    * is what LUNA's selection commands act on: `timeline` for clips (fact 117).
@@ -11595,6 +12080,36 @@ var Context = class extends Node {
     if (options.playlistUids !== void 0) writes.push(this.client.store.set(this.path, "selection_playlists", options.playlistUids));
     await Promise.all(writes);
     if (writes.length) await this.wire.get(this.path, { children: false, commands: false, flatvalue: true, propfilter: ["focus", "selection_start", "selection_stop", "selection_tracks", "selection_playlists"] });
+  }
+  /**
+   * Scroll this window's timeline in LUNA so `tick` is in view, the way LUNA follows a jog
+   * wheel (fact 253): when the tick is off screen, or within about 40 pixels of the edge it is
+   * moving towards, the view scrolls to put it in the middle; otherwise nothing moves. The zoom
+   * and the selection are left alone. LUNA scrolls only as far as the timeline reaches: past the
+   * last clip, marker or other content it stops at the end.
+   *
+   * `direction` says which edge counts as "near": `'forward'` (the default) for a tick the
+   * user is moving towards on the right, `'back'` for one on the left. It resolves once LUNA
+   * has taken the command; the scroll follows on LUNA's next UI pass. Nothing scrolls while the
+   * window shows another page or LUNA is playing with auto-scroll on. With no LUNA UI (a
+   * headless or wasm engine) it rejects with `Luna.Unsupported`.
+   *
+   * @example
+   * // Jump to a marker and bring it into view.
+   * await session.transport.setPlayStart(marker.location.value!);
+   * await session.context.reveal(marker.location.value!);
+   */
+  async reveal(tick, options = {}) {
+    if (typeof tick !== "number" || !Number.isFinite(tick) || tick < 0) {
+      throw new UAError("out_of_range", `reveal(): tick must be a number of ticks, 0 or more, not ${String(tick)}`, { path: this.path });
+    }
+    const direction = options.direction ?? "forward";
+    if (direction !== "forward" && direction !== "back") {
+      throw new UAError("out_of_range", `reveal(): direction must be 'forward' or 'back', not ${String(direction)}`, { path: this.path });
+    }
+    if (!await this.client.gui.available()) throw new Unsupported("reveal(): scrolling LUNA's timeline needs LUNA's UI, and this engine has no /gui");
+    const contextType = this.path.slice(this.path.lastIndexOf("/") + 1);
+    await this.client.gui.execute("scroll_timeline_to", { location: Math.round(tick), next: direction === "forward", context_type: contextType });
   }
   /** The selected notes, decoded. Empty when nothing is selected. */
   get notes() {
@@ -14117,11 +14632,12 @@ function requireFadeShape(shape, what) {
 }
 var Clip = class extends Node {
   /** @internal */
-  constructor(client, path, sessionUid, transactionMode, siblings) {
+  constructor(client, path, sessionUid, transactionMode, siblings, musical) {
     super(client, path);
     this.sessionUid = sessionUid;
     this.transactionMode = transactionMode;
     this.siblings = siblings;
+    this.musical = musical;
     this.uid = this.prop("uid");
     this.name = this.writableProp("name");
     this.start = this.prop("start");
@@ -14143,6 +14659,7 @@ var Clip = class extends Node {
   sessionUid;
   transactionMode;
   siblings;
+  musical;
   midiClip;
   deleting = false;
   contextView;
@@ -14154,9 +14671,14 @@ var Clip = class extends Node {
   start;
   /** Timeline end, ticks. */
   stop;
-  /** Offset into the source file, nanoseconds. */
+  /**
+   * Where the clip's audio starts in its source file, nanoseconds: the source position heard at
+   * {@link start}. A trim, or a Clear or split that cuts the clip's start, moves it with the
+   * edge (fact 77). Between `start` and `stop` the mapping is linear in time only for a clip
+   * without warp markers; use {@link sourceRangeAt} for any other position.
+   */
   sourceStart;
-  /** End offset into the source file, nanoseconds. */
+  /** Where the clip's audio ends in its source file, nanoseconds: the source position at {@link stop}. */
   sourceStop;
   /** Uid of the source audio file under the session's workspace `audio` folder. */
   sourceUid;
@@ -14300,14 +14822,24 @@ var Clip = class extends Node {
     return reply;
   }
   /**
-   * Set new timeline bounds (ticks). With `split`, cut the clip instead of trimming it; with
+   * Set new timeline bounds (ticks), shorter or longer at either edge, as one undo step. The
+   * source offsets move with the edges. With `split`, cut the clip instead of trimming it; with
    * `stretch`, time-compress or expand the content to fit rather than revealing or hiding
    * source audio.
    *
+   * LUNA refuses the whole trim with `uasrv.invalid_value`, changing nothing, when an audio
+   * clip would need audio before the start or past the end of its source file, or when start is
+   * not before stop (fact 77). Check first with {@link sourceRangeAt} and the source's length.
    * `trim_clip` is a command of the **edit context**, not of the session.
    *
    * @example
    * await clip.trim(clip.start.value!, clip.stop.value! - Luna.QUARTER_NOTE);
+   *
+   * @example
+   * // Grow the start by a beat only if the file has audio there.
+   * const start = clip.start.value! - Luna.QUARTER_NOTE;
+   * const { sourceStartNs } = await clip.sourceRangeAt(start, clip.stop.value!);
+   * if (sourceStartNs >= 0) await clip.trim(start, clip.stop.value!);
    */
   async trim(startTick, stopTick, options = {}) {
     this.assertLive();
@@ -14318,13 +14850,60 @@ var Clip = class extends Node {
     try {
       reply = await this.wire.post(`/sessions/${this.sessionUid}/contexts/main/commands/trim_clip`, payload);
     } catch (err) {
-      if (err.code !== "uasrv.invalid_object") throw err;
+      const code = err.code;
+      if (code === "uasrv.invalid_value") {
+        const why = startTick >= stopTick ? "start must be before stop" : "the new bounds need audio outside the source file (check with clip.sourceRangeAt())";
+        throw new UAError(code, `trim(): LUNA refused the trim: ${why}`, { path: this.path });
+      }
+      if (code !== "uasrv.invalid_object") throw err;
       reply = await this.sessionPost("trim_clip", { clip_uid: this.id, context_type: "main", start: startTick, stop: stopTick, ...options.split !== void 0 ? { split: options.split } : {} });
     }
     if (options.split !== true) {
       await settle(() => this.start.value === startTick && this.stop.value === stopTick, "trim clip", { ...this.settleOptions(), refresh: () => this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }) });
     }
     return reply;
+  }
+  /**
+   * The source-file range, in nanoseconds, that this clip would play between two timeline
+   * positions, as LUNA maps them for a trim (fact 77). The positions may lie outside the clip:
+   * the mapping carries on past its edges, so a trim tool can see how far the clip can grow
+   * before it runs out of audio (`sourceStartNs < 0`, or `sourceStopNs` past the source's
+   * `length`). It follows the clip's warp markers, through time, between `start` and `stop`
+   * and the markers; for a clip whose length follows ticks across a tempo change, LUNA maps in
+   * ticks and the answer is close rather than exact. Audio and video clips only; others reject
+   * with `unavailable`. Loads the warp markers and the tempo map on first use.
+   *
+   * @example
+   * const source = session.sources!.byId(clip.sourceUid.value!)!;
+   * const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(clip.start.value! - Luna.WHOLE_NOTE, clip.stop.value!);
+   * const canGrow = sourceStartNs >= 0 && sourceStopNs <= source.length.value!;
+   */
+  async sourceRangeAt(startTick, stopTick) {
+    this.assertLive();
+    requireTick(startTick, "startTick");
+    requireTick(stopTick, "stopTick");
+    const type2 = this.clipType.value;
+    if (type2 !== "audio" && type2 !== "video") throw new UAError("unavailable", `sourceRangeAt(): a ${type2 ?? "not yet loaded"} clip has no source time`, { path: this.path });
+    const musical = this.musical?.();
+    if (!musical) throw new UAError("unavailable", "sourceRangeAt(): this clip was not reached through a session", { path: this.path });
+    await Promise.all([musical.ready(), this.warps.load()]);
+    const [start, stop, sourceStart, sourceStop] = [this.start.value, this.stop.value, this.sourceStart.value, this.sourceStop.value];
+    if (start === void 0 || stop === void 0 || sourceStart === void 0 || sourceStop === void 0) throw new UAError("unavailable", "sourceRangeAt(): the clip is not loaded", { path: this.path });
+    const t = musical.timeline;
+    const points = /* @__PURE__ */ new Map([[start, sourceStart], [stop, sourceStop]]);
+    for (const w of this.warps.markers) if (!points.has(start + w.start)) points.set(start + w.start, w.sourceStart);
+    const line = [...points].map(([tick, ns]) => ({ s: t.seconds(tick), ns })).sort((a, b) => a.s - b.s);
+    const at = (tick) => {
+      const s = t.seconds(tick);
+      let i = line.findIndex((p) => p.s >= s);
+      if (i === -1) i = line.length - 1;
+      else if (i === 0) i = 1;
+      const a = line[i - 1];
+      const b = line[i];
+      if (b.s === a.s) return a.ns;
+      return Math.round(a.ns + (s - a.s) * (b.ns - a.ns) / (b.s - a.s));
+    };
+    return { sourceStartNs: at(startTick), sourceStopNs: at(stopTick) };
   }
   /**
    * Move the clip so it starts at `toTick`, keeping its length, on its own playlist. One undo
@@ -14995,7 +15574,7 @@ var Playlist = class extends Node {
   transactionMode;
   contextView;
   /** @internal */
-  constructor(client, path, sessionUid, transactionMode) {
+  constructor(client, path, sessionUid, transactionMode, musical) {
     super(client, path);
     this.uid = this.prop("uid");
     this.name = this.prop("name");
@@ -15003,7 +15582,7 @@ var Playlist = class extends Node {
     this.version = this.prop("version");
     this.stemFormat = this.prop("stem_format");
     this.frozen = this.prop("frozen");
-    this.clips = new Collection(client, `${path}/clips`, (p) => new Clip(client, p, sessionUid, transactionMode, () => this.clips), { levels: 2, commands: false, flatvalue: true });
+    this.clips = new Collection(client, `${path}/clips`, (p) => new Clip(client, p, sessionUid, transactionMode, () => this.clips, musical), { levels: 2, commands: false, flatvalue: true });
     this.compiledClips = new CompiledClips(client, `${path}/compiled_clips`, () => this.property("enable_compiled_clips").set(true));
     this.sessionUid = sessionUid;
     this.transactionMode = transactionMode;
@@ -15773,6 +16352,9 @@ var Render = class extends Node {
   totalSamples;
   /** 0..1, ready for a `<progress>` element. */
   progress;
+  /** How the render ended, once {@link follow} saw it: kept after LUNA drops the node (fact 44). */
+  ended;
+  stopFollowing;
   /** @internal */
   constructor(client, path) {
     super(client, path);
@@ -15792,12 +16374,50 @@ var Render = class extends Node {
     return s === "completed" || s === "aborted" || s === "failed";
   }
   /**
+   * @internal Follow `/renders` from now until this render ends, and keep how it ended, so
+   * {@link done} still knows after LUNA drops a short render's node (fact 44). `session.bounce()`,
+   * `bounceMain()` and `exportMain()` call it before the render can finish.
+   */
+  async follow() {
+    if (this.stopFollowing || this.ended) return;
+    const watch = this.client.store.watch("/renders", { recursive: true, load: false });
+    const terminal = /* @__PURE__ */ new Set(["completed", "aborted", "failed"]);
+    let error = null;
+    const off = this.client.store.onEvent((e) => {
+      if (e.path === `${this.path}/error_message` && typeof e.data === "string") error = e.data;
+      if (e.path === `${this.path}/state` && typeof e.data === "string" && terminal.has(e.data)) {
+        this.ended ??= { state: e.data, error: error ?? this.errorMessage.value ?? null };
+        queueMicrotask(() => this.stopFollowing?.());
+      }
+      if (e.operation === "removed" && (e.path === this.path || e.path === "/renders")) queueMicrotask(() => this.stopFollowing?.());
+    });
+    const timer = setTimeout(() => this.stopFollowing?.(), 60 * 6e4);
+    timer.unref?.();
+    this.stopFollowing = () => {
+      clearTimeout(timer);
+      off();
+      watch.release();
+      this.stopFollowing = void 0;
+    };
+    await watch.ready;
+  }
+  /**
    * Resolve when the render completes; reject when it is aborted, fails, or the engine
-   * removes the node before it was seen to finish. A short offline render can finish and
-   * vanish before anything observes it (fact 44), which surfaces as a `removed` rejection
-   * even though the output was written.
+   * removes the node before it was seen to finish. A render from `session.bounce()`,
+   * `bounceMain()` or `exportMain()` is followed from its start, so even a short one that LUNA
+   * drops at once (fact 44) resolves; one found another way (`luna.renders`) is followed only
+   * from this call, and can still reject with `removed` though its output was written.
+   *
+   * @example
+   * const { render } = await session.bounceMain({ outputPath, range });
+   * await render.done();
    */
   done(timeoutMs = 10 * 6e4) {
+    const ended = this.ended;
+    if (ended) {
+      if (ended.state === "completed") return Promise.resolve();
+      return Promise.reject(new UAError(ended.state, `render ${this.name.value ?? this.id} ${ended.state}${ended.error ? `: ${ended.error}` : ""}`, { path: this.path }));
+    }
     const watch = this.client.store.watch("/renders", { recursive: true, load: false });
     return new Promise((resolve11, reject) => {
       let finish = () => void 0;
@@ -15825,6 +16445,8 @@ var Render = class extends Node {
         if (settle2()) return;
         if (!(renders.value ?? []).includes(this.id)) {
           finish();
+          if (this.ended?.state === "completed") return resolve11();
+          if (this.ended) return reject(new UAError(this.ended.state, `render ${this.name.value ?? this.id} ${this.ended.state}${this.ended.error ? `: ${this.ended.error}` : ""}`, { path: this.path }));
           reject(new UAError("removed", `render ${this.id} was removed before it was seen to finish`, { path: this.path }));
         }
       });
@@ -16052,6 +16674,25 @@ var Track = class extends Channel {
   /** Description of the assigned input. */
   inputDesc;
   inputNodeUid;
+  /**
+   * Why the track's audio input cannot be used, as LUNA's error code, or `null` when it is fine
+   * (`input_connection_error`; LUNA reports `''` then, fact 247). A "ready to record?" check
+   * reads it with {@link midiInputError}.
+   *
+   * @example
+   * const problems = session.tracks.items.filter((t) => t.recordEnabled.value && (t.inputError.value || t.midiInputError.value));
+   */
+  inputError;
+  /** The same for the track's MIDI input (`midi_input_connection_error`, fact 247). */
+  midiInputError;
+  /**
+   * The MIDI input source the track records from (`midi_input_source`), or `null` when none is
+   * chosen, as on a new instrument track (fact 247).
+   *
+   * @example
+   * label.textContent = t.midiInputSource.value ?? 'No MIDI input';
+   */
+  midiInputSource;
   /** Uid of the active playlist; the playlist object lives under `session.playlists`. */
   playlistUid;
   hasPreamp;
@@ -16112,6 +16753,9 @@ var Track = class extends Channel {
     this.inputMonitoring = this.prop("input_monitor_state");
     this.inputDesc = this.prop("input_desc");
     this.inputNodeUid = this.writableProp("input_node_uid");
+    this.inputError = errorProp(this.prop("input_connection_error"));
+    this.midiInputError = errorProp(this.prop("midi_input_connection_error"));
+    this.midiInputSource = this.prop("midi_input_source");
     this.playlistUid = this.prop("playlist_uid");
     this.hasPreamp = this.prop("has_preamp");
     this.recordMute = this.prop("record_mute");
@@ -16204,6 +16848,12 @@ var Track = class extends Channel {
 };
 function newChannelUid() {
   return globalThis.crypto.randomUUID().replaceAll("-", "");
+}
+function errorProp(source) {
+  return derived([source], () => {
+    const v = source.value;
+    return v === void 0 ? void 0 : v ? v : null;
+  });
 }
 
 // src/model/transport.ts
@@ -16453,6 +17103,12 @@ var Session = class extends Node {
   sessionPackagePath;
   canUndo;
   canRedo;
+  /**
+   * The uid of the newest undo entry, `null` when there is none: it moves when an edit is
+   * recorded and on every undo or redo. A touched control write's entry is recorded about
+   * 100 ms after the write resolves (fact 251).
+   */
+  undoUid;
   changeCount;
   /**
    * The session's solo mode, writable (fact 157). LUNA refuses any value but the two
@@ -16492,6 +17148,7 @@ var Session = class extends Node {
    * selected track, else the first visible track. `undefined` only when the session has no
    * visible track. Notifies when the answer moves to a different track, not on every
    * selection write. The last fallback follows tracks being added and removed, not a reorder.
+   * For an action that must touch only the channel the user picked, use {@link focusedChannel}.
    *
    * @example
    * const draw = () => (label.textContent = session.focusedTrack.value?.name.value ?? 'No track');
@@ -16499,9 +17156,25 @@ var Session = class extends Node {
    * draw();
    */
   focusedTrack;
+  /**
+   * LUNA's focused channel, the one its Focus channel strip shows: the main context's
+   * `lastSelectedTrack` resolved to a {@link Track} or a {@link Bus}. `undefined` when nothing
+   * has been focused or the channel is gone. Unlike {@link focusedTrack} it covers buses and
+   * never falls back to another channel, so it suits an action that should touch only the
+   * channel the user picked. LUNA keeps the focus when the selection is cleared (fact 248):
+   * check `context.selectionTracks` too if the channel must still be selected.
+   *
+   * @example
+   * const muteFocused = async () => {
+   *   const channel = session.focusedChannel.value;
+   *   if (!channel) return; // nothing focused: do nothing rather than guess
+   *   await channel.mute.set(!channel.mute.value);
+   * };
+   * session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));
+   */
+  focusedChannel;
   sourcesCollection;
   sourcesRelease;
-  openTransaction;
   watchRelease;
   readyPromise;
   /** @internal */
@@ -16515,6 +17188,7 @@ var Session = class extends Node {
     this.sessionPackagePath = this.prop("session_package_path");
     this.canUndo = this.prop("can_undo");
     this.canRedo = this.prop("can_redo");
+    this.undoUid = this.prop("undo_uid");
     this.changeCount = this.prop("change_count");
     this.soloMode = this.writableProp("solo_mode");
     this.tempoEstablished = this.prop("tempo_established");
@@ -16523,7 +17197,7 @@ var Session = class extends Node {
     this.transport = new Transport(client, this.path, () => this.musical);
     this.tracks = new Collection(client, `${this.path}/tracks`, (p) => new Track(client, p, uid), { levels: 2, commands: false, flatvalue: true });
     this.buses = new Collection(client, `${this.path}/buses`, (p) => new Bus(client, p, uid), { levels: 2, commands: false, flatvalue: true });
-    this.playlists = new Collection(client, `${this.path}/playlists`, (p) => new Playlist(client, p, uid, () => this.transactionMode), { levels: 2, commands: false, flatvalue: true });
+    this.playlists = new Collection(client, `${this.path}/playlists`, (p) => new Playlist(client, p, uid, () => this.transactionMode, () => this.musical), { levels: 2, commands: false, flatvalue: true });
     this.musical = new Musical(client, this.path, uid, (name, fn) => this.transaction(name, fn));
     this.markers = new Markers(client, this.path, uid, () => this.musical.timeline);
     this.lyrics = new Lyrics(client, this.path);
@@ -16537,6 +17211,17 @@ var Session = class extends Node {
       const id = focusedId.value;
       return id === void 0 ? void 0 : this.tracks.byId(id);
     });
+    const channelId = derived([this.context.lastSelectedTrack, this.tracks, this.buses], () => this.focusedChannelId(), { distinct: true });
+    this.focusedChannel = derived([channelId], () => {
+      const id = channelId.value;
+      return id === void 0 ? void 0 : this.tracks.byId(id) ?? this.buses.byId(id);
+    });
+  }
+  /** The uid behind {@link focusedChannel}: `lastSelectedTrack` while it names a track or bus. */
+  focusedChannelId() {
+    const id = this.context.lastSelectedTrack.value;
+    if (typeof id !== "string") return void 0;
+    return this.tracks.byId(id) !== void 0 || this.buses.byId(id) !== void 0 ? id : void 0;
   }
   /** The uid behind {@link focusedTrack}; a uid that names no track (a bus, a deleted track) is skipped. */
   focusedTrackId() {
@@ -16740,7 +17425,7 @@ var Session = class extends Node {
   }
   /** The tracks `new_track` made: listed and loaded, or handles inside a batch. */
   async resolveTracks(uids) {
-    if (this.openTransaction === "batch") return uids.map((uid) => this.tracks.member(uid));
+    if (this.transactionMode === "batch") return uids.map((uid) => this.tracks.member(uid));
     await settle(() => uids.every((uid) => this.tracks.byId(uid) !== void 0 || this.buses.byId(uid) !== void 0), "new tracks", {
       path: `${this.path}/tracks`,
       refresh: () => Promise.all([this.tracks.reload(), this.buses.reload()]).then(() => void 0),
@@ -16864,7 +17549,7 @@ var Session = class extends Node {
     const rows = this.channelsInOrder.map((c) => ({ id: c.id, folderUid: topLevel.includes(c.id) ? folderUid : c.folderUid.value ?? null }));
     const expected = plannedOrder(rows, topLevel, anchor).join();
     await this.post("tracks/move_to_folder", payload);
-    if (this.openTransaction === "batch") return;
+    if (this.transactionMode === "batch") return;
     const channels = () => topLevel.map((id) => this.tracks.byId(id) ?? this.buses.byId(id));
     const placed = () => channels().every((c) => c === void 0 || (c.folderUid.value ?? null) === folderUid);
     await settle(() => placed() && (!known || this.channelsInOrder.map((c) => c.id).join() === expected), "move to folder", {
@@ -16903,7 +17588,7 @@ var Session = class extends Node {
     const payload = { session_uid: this.uid, after_uids: ids };
     if (anchor !== null) payload["before_uid"] = anchor;
     await this.post("tracks/change_order", payload);
-    if (this.openTransaction === "batch") return;
+    if (this.transactionMode === "batch") return;
     await settle(() => current().map((r) => r.id).join() === expected, "reorder", {
       path: `${this.path}/tracks`,
       refresh: () => Promise.all([this.tracks.reload(), this.buses.reload()]).then(() => void 0),
@@ -16939,11 +17624,46 @@ var Session = class extends Node {
     if (uids.length === 0) return [];
     return this.resolveTracks(uids);
   }
+  /**
+   * Undo the last `count` steps, and resolve once LUNA has pushed what the undo restored, so
+   * the model reads the restored values. LUNA answers `undo` before it pushes them, and records
+   * a one-shot control write's own undo entry about 100 ms after the write resolves (fact 251):
+   * an undo straight after such a write from this client first waits for that entry, so it
+   * undoes the write and not the step before it. Each wait is capped at 2 s.
+   *
+   * @example
+   * await track.gain.real.set(-6);
+   * await session.undo();
+   * track.gain.real.value; // 0 again
+   */
   undo(count = 1) {
-    return this.post("undo", { session_uid: this.uid, count });
+    return this.undoOrRedo("undo", count);
   }
+  /**
+   * Redo the last `count` undone steps, resolving once LUNA has pushed what changed, as
+   * {@link undo} does.
+   *
+   * @example
+   * await session.undo();
+   * await session.redo();
+   */
   redo(count = 1) {
-    return this.post("redo", { session_uid: this.uid, count });
+    return this.undoOrRedo("redo", count);
+  }
+  async undoOrRedo(command, count) {
+    await undoEntriesRecorded(this.client, this.uid);
+    const follow = this.undoUid.value !== void 0 && !this.transactionMode;
+    const pushes = follow ? followUndo(this.client.store, this.path) : void 0;
+    try {
+      const reply = await this.post(command, { session_uid: this.uid, count });
+      if (pushes && reply !== null && reply !== void 0) {
+        await pushes.settled();
+        await this.client.settled();
+      }
+      return reply;
+    } finally {
+      pushes?.stop();
+    }
   }
   /** Save (commit) the session. */
   save(options = {}) {
@@ -16976,30 +17696,115 @@ var Session = class extends Node {
    * await clip.midi.refresh();
    */
   async transaction(name, fn, options = {}) {
-    if (this.openTransaction) return fn();
+    if (this.transactionMode) return fn();
     const continuous = options.continuous ?? false;
     const payload = { session_uid: this.uid, name, is_continuous: continuous };
     if (continuous) payload["sends_undo_notifications"] = true;
     await this.post("begin_transaction", payload);
-    this.openTransaction = continuous ? "continuous" : "batch";
+    const open = this.client.openTransactions;
+    open.set(this.uid, continuous ? "continuous" : "batch");
+    const page = globalThis;
+    const onPageHide = () => {
+      if (open.get(this.uid) === void 0) return;
+      open.delete(this.uid);
+      this.post("abort_transaction", { session_uid: this.uid }).catch(() => void 0);
+    };
+    page.addEventListener?.("pagehide", onPageHide);
     try {
       const result = await fn();
-      this.openTransaction = void 0;
+      open.delete(this.uid);
       await this.post("commit_transaction", { session_uid: this.uid });
       return result;
     } catch (err) {
-      this.openTransaction = void 0;
+      open.delete(this.uid);
       await this.post("abort_transaction", { session_uid: this.uid }).catch(() => void 0);
+      throw err;
+    } finally {
+      page.removeEventListener?.("pagehide", onPageHide);
+    }
+  }
+  /**
+   * Abort the session's open transaction, to recover from one a client left open: LUNA keeps
+   * a transaction open after the page that began it reloads or disconnects (fact 249), and
+   * edits such as `set_inserts` then answer `uasrv.invalid_object`. Resolves `true` when one
+   * was open and is now aborted, `false` when none was. LUNA aborts the session's newest
+   * transaction whichever client began it, so this can end another client's batch: use it to
+   * recover, not to end your own {@link transaction} (throw from its function instead).
+   *
+   * @example
+   * try {
+   *   await slot.setPlugin('com.uaudio.uadx.1176');
+   * } catch (err) {
+   *   if (err.code === 'uasrv.invalid_object' && (await session.abortTransaction())) await slot.setPlugin('com.uaudio.uadx.1176');
+   *   else throw err;
+   * }
+   */
+  async abortTransaction() {
+    this.client.openTransactions.delete(this.uid);
+    try {
+      await this.post("abort_transaction", { session_uid: this.uid });
+      return true;
+    } catch (err) {
+      if (err instanceof UAError && err.code === "uasrv.invalid_object") return false;
       throw err;
     }
   }
+  /**
+   * Load plugins on several tracks or buses as one undo step, and resolve to their slots once
+   * every one has loaded. The inserts go out inside a batch transaction, and the wait comes
+   * after the commit, since LUNA holds the slots' pushes until then (fact 74). Each entry
+   * takes its channel's first empty effect slot that an earlier entry has not taken, or the
+   * slot it names. Nothing is sent when a channel has no free slot (`unavailable`) or two
+   * entries name the same slot (`invalid_slot`). A plugin that fails to load rejects with its
+   * `plugin_error` as the code (for example `mixer.missing_plug-in`) after the commit; the
+   * others stay loaded. Inside a transaction of your own, the inserts join it and this
+   * resolves without waiting: wait after your commit with {@link Effect.waitForPlugin}.
+   *
+   * @example
+   * const slots = await session.insertPlugins(
+   *   session.tracks.items.map((track) => ({ channel: track, pluginId: 'uaudio_neve_1073' })),
+   *   { name: 'Neve on every track' },
+   * );
+   * await Promise.all(slots.map((s) => s.controls.load()));
+   * slots[0].params.map((p) => p.name.value);
+   */
+  async insertPlugins(inserts, options = {}) {
+    const taken = /* @__PURE__ */ new Set();
+    const plan = [];
+    for (const insert of inserts) {
+      await insert.channel.effects.load();
+      const { channel } = insert;
+      const slot = insert.slot ? channel.effects.byId(insert.slot) : channel.effectSlots.find((e) => e.isEmpty && !taken.has(e));
+      const where = channel.name.value ?? channel.id;
+      if (!slot) throw new UAError("unavailable", `insertPlugins(): ${where} has ${insert.slot ? `no slot ${insert.slot}` : "no empty effect slot"}`, { path: channel.path });
+      if (taken.has(slot)) throw new UAError("invalid_slot", `insertPlugins(): two entries load into ${where} ${slot.id}`, { path: slot.path });
+      taken.add(slot);
+      plan.push({ slot, insert });
+    }
+    const joined = this.transactionMode !== void 0;
+    await this.transaction(options.name ?? "Insert plug-ins", async () => {
+      for (const { slot, insert } of plan) {
+        const { channel: _channel, pluginId, slot: _slot, ...preset } = insert;
+        await slot.setPlugin(pluginId, { ...preset, wait: false });
+      }
+    });
+    const slots = plan.map((p) => p.slot);
+    if (joined) return slots;
+    await Promise.all(plan.map(({ slot, insert }) => slot.waitForPlugin(options.timeoutMs, insert.pluginId)));
+    const failed = plan.find(({ slot }) => slot.pluginError.value);
+    if (failed) {
+      const error = failed.slot.pluginError.value;
+      throw new UAError(error, `insertPlugins(): ${failed.insert.pluginId} did not load into ${failed.slot.id}: ${error}`, { path: failed.slot.path });
+    }
+    return slots;
+  }
   /** True while a {@link transaction} is open, of either kind. */
   get batching() {
-    return this.openTransaction !== void 0;
+    return this.transactionMode !== void 0;
   }
   /** The kind of {@link transaction} open now, or `undefined` outside one. */
   get transactionMode() {
-    return this.openTransaction;
+    return this.client.openTransactions.get(this.uid);
   }
   /**
    * Insert a clip onto a track's active playlist, or onto a given playlist, in one undo step,
@@ -17050,7 +17855,7 @@ var Session = class extends Node {
     }
     if (!playlistUid) throw new UAError("invalid_response", `insert_clip made ${uid}, but its playlist is not known`, { path: `${this.path}/insert_clip` });
     const clips = this.playlists.member(playlistUid).clips;
-    if (this.openTransaction === "batch") return clips.member(uid);
+    if (this.transactionMode === "batch") return clips.member(uid);
     await clips.load();
     await settle(() => clips.byId(uid) !== void 0, "insert clip", {
       path: `${this.path}/playlists/${playlistUid}/clips`,
@@ -17397,6 +18202,7 @@ var Session = class extends Node {
     try {
       await this.wire.post("/renders/new", body);
       const render = new Render(this.client, `/renders/${uid}`);
+      await render.follow();
       await this.wire.post("/renders/start", { uid });
       await render.reload({ children: false, flatvalue: true, commands: false });
       return { render, fileUids };
@@ -17405,29 +18211,59 @@ var Session = class extends Node {
     }
   }
   /**
-   * LUNA's own export (`export_session`): the main bus over the timeline selection, or
-   * `range`, to the session's export folder. The reply carries the path it wrote.
+   * LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
+   * 320 kbit/s VBR), into the package's `Exported Files` folder, named
+   * `<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
+   * that path. LUNA takes no range, format, sample rate or bitrate here, so a `range` rejects
+   * with `Luna.Unsupported`: for a range, or a path of your own, use {@link bounceMain}, which
+   * writes a WAV.
    *
-   * The render is already running when this resolves, so a very short offline export can
-   * finish and be dropped before anything observes it; `render.done()` then rejects with
-   * `removed` although the file was written (fact 44).
-   *
-   * @example const { render, file } = await session.exportMain({ name: 'Rough mix' });
+   * @example
+   * const { render, file } = await session.exportMain({ name: 'Rough mix' });
+   * await render.done();
    */
   async exportMain(options = {}) {
-    const restore = await this.selectRange(options.range);
-    try {
-      const body = { session_uid: this.uid, realtime: options.realTime === true };
-      if (options.name !== void 0) body["bounce_name"] = options.name;
-      const reply = await this.post("export_session", body);
-      const uid = reply?.render_uid;
-      if (typeof uid !== "string" || !uid) throw new UAError("no_effect", "exportMain(): LUNA answered without a render_uid", { path: this.path });
-      const render = new Render(this.client, `/renders/${uid}`);
-      await render.reload({ children: false, flatvalue: true, commands: false }).catch(() => void 0);
-      return { render, file: typeof reply.file === "string" ? reply.file : void 0 };
-    } finally {
-      await restore();
+    if (options.range) throw new Unsupported("exportMain(): LUNA's export renders the whole session and ignores a range (fact 252); use session.bounceMain({ range, outputPath })");
+    const body = { session_uid: this.uid, realtime: options.realTime === true };
+    if (options.name !== void 0) body["bounce_name"] = options.name;
+    const reply = await this.post("export_session", body);
+    const uid = reply?.render_uid;
+    if (typeof uid !== "string" || !uid) throw new UAError("no_effect", "exportMain(): LUNA answered without a render_uid", { path: this.path });
+    const render = new Render(this.client, `/renders/${uid}`);
+    await render.follow();
+    await render.reload({ children: false, flatvalue: true, commands: false }).catch(() => void 0);
+    return { render, file: typeof reply.file === "string" ? reply.file : void 0 };
+  }
+  /**
+   * Render the main bus to a WAV file at `outputPath`, over `range` when given (LUNA honours a
+   * bounce's range exactly), restoring the user's selection afterwards. The file is 32-bit
+   * float at the engine's sample rate with the main bus's channels; LUNA takes no format,
+   * sample rate or bit depth (fact 252), so convert in the Add On for anything else. Resolves
+   * once the render has started; `render.done()` resolves when it completes, however short.
+   *
+   * @example
+   * const { render, file } = await session.bounceMain({
+   *   outputPath: '/Users/me/Music/Exports/01 - Intro.wav',
+   *   range: { startTick: marker.location.value!, stopTick: next.location.value! },
+   * });
+   * await render.done();
+   */
+  async bounceMain(options) {
+    const path = options.outputPath;
+    if (typeof path !== "string" || !(path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path))) {
+      throw new UAError("out_of_range", `bounceMain(): outputPath must be an absolute path, not ${JSON.stringify(path)}`, { path: this.path });
     }
+    await this.buses.load();
+    const main2 = this.master;
+    if (!main2) throw new UAError("unavailable", "bounceMain(): the session has no main bus", { path: this.path });
+    const { render } = await this.bounce({
+      channelUids: [main2.id],
+      outputPaths: [path],
+      name: options.name ?? "Main",
+      ...options.realTime !== void 0 ? { realTime: options.realTime } : {},
+      ...options.range ? { range: options.range } : {}
+    });
+    return { render, file: path };
   }
   /**
    * Apply `range` as the timeline selection for the duration of a render, and hand back a
@@ -17618,6 +18454,7 @@ function replyUids(reply) {
 function normalizePackageUid(uid) {
   return typeof uid === "string" ? uid.replaceAll("-", "").toLowerCase() : "";
 }
+var NO_SESSION_UID = "00000000000000000000000000000000";
 function newSessionUid() {
   const uuid = globalThis.crypto?.randomUUID?.() ?? "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
     const r = Math.random() * 16 | 0;
@@ -17628,7 +18465,10 @@ function newSessionUid() {
 var Sessions = class extends Node {
   /** Open sessions. */
   items;
-  /** Uid of the focused session, writable. */
+  /**
+   * Uid of the focused session, writable; `null` when no session is open (LUNA reports 32
+   * zeros then, fact 245).
+   */
   focusedUid;
   /** The focused Session object, when it is among the open ones. */
   focused;
@@ -17637,7 +18477,11 @@ var Sessions = class extends Node {
   constructor(client) {
     super(client, "/sessions");
     this.items = new Collection(client, "/sessions", (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
-    this.focusedUid = this.writableProp("focused_session");
+    const rawFocus = this.writableProp("focused_session");
+    this.focusedUid = writable(
+      derived([rawFocus], () => rawFocus.value === NO_SESSION_UID ? null : rawFocus.value),
+      (uid) => rawFocus.set(uid)
+    );
     this.focused = derived([this.focusedUid, this.items], () => {
       const uid = this.focusedUid.value;
       return uid ? this.items.byId(uid) : void 0;
@@ -17656,10 +18500,21 @@ var Sessions = class extends Node {
         await Promise.all(this.items.items.map((s) => this.readHeader(s)));
         this.items.onChange(() => {
           for (const s of this.items.items) void this.readHeader(s);
+          this.refreshFocus();
         });
       });
     }
     return this.readyPromise;
+  }
+  /**
+   * LUNA does not push `focused_session` when a session is loaded over the focused one (fact
+   * 245), so `focusedUid` would keep naming the closed session and `focused` would read
+   * `undefined`. When the list changes and `focusedUid` is not in it, read it again.
+   */
+  refreshFocus() {
+    const uid = this.focusedUid.value;
+    if (!uid || this.items.byId(uid)) return;
+    void this.client.store.load(`${this.path}/focused_session`).catch(() => void 0);
   }
   headers = /* @__PURE__ */ new WeakSet();
   /** Read a session's own properties once, so `sessionPackageUid` is known without `ready()`. */
@@ -18656,10 +19511,11 @@ var AddOn = class extends Node {
    */
   runHidden;
   /**
-   * The manifest's `unload_on_close`: `false` unless it says `true`. With `true` LUNA unloads
-   * the page when the Add On is closed and loads it fresh when it is opened again, instead of
-   * keeping it running hidden. Meaningful for `'window'`, `'browser'` and `'editor'`.
-   * `undefined` on a LUNA older than the property.
+   * Whether closing the Add On unloads its page (`unload_on_close`): LUNA then loads it fresh
+   * when it is opened again, instead of keeping it running hidden. The manifest's value, else
+   * LUNA's default: `true` unless the Add On sets `run_hidden` (LUNA 3.1.2 and earlier:
+   * `false`). Meaningful for `'window'`, `'browser'` and `'editor'`. `undefined` on a LUNA
+   * older than the property.
    */
   unloadOnClose;
   /** The manifest's `manufacturer`, or `''` when it has none. */
@@ -19611,7 +20467,7 @@ var MAX_SECRET_NAME_LENGTH = 128;
 var MAX_SECRET_BYTES = 2560;
 var NAME2 = /^[A-Za-z0-9._-]+$/;
 var TIMEOUT_MS = 3e4;
-var pending = /* @__PURE__ */ new Map();
+var pending2 = /* @__PURE__ */ new Map();
 var memory = /* @__PURE__ */ new Map();
 var nextId = 1;
 var warned = false;
@@ -19692,10 +20548,10 @@ function request(body) {
   const id = nextId++;
   return new Promise((resolve11, reject) => {
     const timer = setTimeout(() => {
-      pending.delete(id);
+      pending2.delete(id);
       reject(new RequestTimeout(`secrets.${body.op}`, body.name, TIMEOUT_MS));
     }, TIMEOUT_MS);
-    pending.set(id, { resolve: resolve11, reject, timer });
+    pending2.set(id, { resolve: resolve11, reject, timer });
     send2({ id, ...body });
   });
 }
@@ -19706,9 +20562,9 @@ function listen() {
 }
 function onResult(result) {
   if (typeof result?.id !== "number") return;
-  const entry = pending.get(result.id);
+  const entry = pending2.get(result.id);
   if (!entry) return;
-  pending.delete(result.id);
+  pending2.delete(result.id);
   clearTimeout(entry.timer);
   if (result.ok === true) {
     entry.resolve(typeof result.value === "string" ? result.value : null);
@@ -19761,6 +20617,11 @@ var Client = class {
   gui;
   /** API keys and tokens in the OS credential store, scoped to this Add On (page memory outside LUNA). */
   secrets;
+  /**
+   * @internal Transactions this client has open, by session uid. Every {@link Session} for a
+   * uid shares it, so a slot or a track can tell it is inside a batch (fact 74).
+   */
+  openTransactions = /* @__PURE__ */ new Map();
   statusCell;
   statusUnsub;
   /** @internal Use {@link connect}. */

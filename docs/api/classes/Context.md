@@ -20,14 +20,15 @@
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
 | <a id="pinnedtracks"></a> `pinnedTracks` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`[] \| `null`\> | - | - |
 | <a id="pixelspertick"></a> `pixelsPerTick` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number`\> | Zoom. | - |
+| <a id="selectiongrouping"></a> `selectionGrouping` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected track moves the same control on the other selected tracks. LUNA keeps one setting for every window, so writing it on one context changes it on all (fact 247). **Example** `const others = ctx.selectionGrouping.value ? selected.filter((t) => t !== dragged) : [];` | - |
 | <a id="selectionnotes"></a> `selectionNotes` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<[`SelectedNotes`](../interfaces/SelectedNotes.md)[] \| `null`\> | Selected notes per playlist, in absolute ticks. The selection-based MIDI verbs (`mute_notes`, `clear`, `change_velocity`) act on this, not on a clip (fact 74). | - |
 | <a id="selectionplaylists"></a> `selectionPlaylists` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`[] \| `null`\> | - | - |
-| <a id="selectionstart"></a> `selectionStart` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number` \| `null`\> | Selection range in ticks; `null` when nothing is selected. | - |
+| <a id="selectionstart"></a> `selectionStart` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number` \| `null`\> | Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection property as the string `"null"` (fact 246); these four props read it as `null`. | - |
 | <a id="selectionstop"></a> `selectionStop` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number` \| `null`\> | - | - |
 | <a id="selectiontracks"></a> `selectionTracks` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`[] \| `null`\> | - | - |
 | <a id="sessionuid"></a> `sessionUid` | `readonly` | `string` | - | - |
 | <a id="settings"></a> `settings` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | The window's saved settings, a JSON string LUNA writes on a delayed save. | - |
-| <a id="timelineviewstarttick"></a> `timelineViewStartTick` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number`\> | The tick at the left edge of this window's timeline view, with [pixelsPerTick](#pixelspertick) the horizontal scroll (fact 159). Stored with the session, not undoable; `undefined` until something has set it. A page that draws its own timeline can share its scroll through it. **Example** `const x = (tick: number) => (tick - (ctx.timelineViewStartTick.value ?? 0)) * ctx.pixelsPerTick.value!; await ctx.timelineViewStartTick.set(Luna.WHOLE_NOTE * 8);` | - |
+| <a id="timelineviewstarttick"></a> `timelineViewStartTick` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number`\> | The tick at the left edge of this window's timeline view, with [pixelsPerTick](#pixelspertick) the horizontal scroll (fact 159). Stored with the session, not undoable; `undefined` until something has set it. A page that draws its own timeline can share its scroll through it. LUNA's own timeline neither reads nor writes it: to scroll that, use [reveal](#reveal). **Example** `const x = (tick: number) => (tick - (ctx.timelineViewStartTick.value ?? 0)) * ctx.pixelsPerTick.value!; await ctx.timelineViewStartTick.set(Luna.WHOLE_NOTE * 8);` | - |
 | <a id="waveformzoom"></a> `waveformZoom` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | LUNA's waveform zoom for this window: the amplitude multiplier its timeline draws audio with, 1 by default, doubled or halved by Zoom In/Out Waveform and bounded 1/8..256. Pass it with the clip gain to [waveformColumns](../functions/waveformColumns.md) to draw at LUNA's height. It is read from [settings](#settings), which LUNA saves some time after a change rather than at once (fact 94). **Example** `const gain = session.context.waveformZoom.value * 10 ** ((clip.gain.value ?? 0) / 20);` | - |
 
 ## Accessors
@@ -441,6 +442,46 @@ Write a snapshot back. No undo entry; LUNA echoes each property.
 #### Returns
 
 `Promise`\<`void`\>
+
+***
+
+### reveal()
+
+```ts
+reveal(tick, options): Promise<void>;
+```
+
+Scroll this window's timeline in LUNA so `tick` is in view, the way LUNA follows a jog
+wheel (fact 253): when the tick is off screen, or within about 40 pixels of the edge it is
+moving towards, the view scrolls to put it in the middle; otherwise nothing moves. The zoom
+and the selection are left alone. LUNA scrolls only as far as the timeline reaches: past the
+last clip, marker or other content it stops at the end.
+
+`direction` says which edge counts as "near": `'forward'` (the default) for a tick the
+user is moving towards on the right, `'back'` for one on the left. It resolves once LUNA
+has taken the command; the scroll follows on LUNA's next UI pass. Nothing scrolls while the
+window shows another page or LUNA is playing with auto-scroll on. With no LUNA UI (a
+headless or wasm engine) it rejects with `Luna.Unsupported`.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `tick` | `number` |
+| `options` | \{ `direction?`: `"forward"` \| `"back"`; \} |
+| `options.direction?` | `"forward"` \| `"back"` |
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Example
+
+```ts
+// Jump to a marker and bring it into view.
+await session.transport.setPlayStart(marker.location.value!);
+await session.context.reveal(marker.location.value!);
+```
 
 ***
 

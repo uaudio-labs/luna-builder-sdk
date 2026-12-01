@@ -38,6 +38,7 @@ import { float } from '../wire/codec';
 import { Automation } from './automation';
 import { Node } from './node';
 import { Taper } from './taper';
+import { expectUndoEntry } from './undo';
 
 /**
  * Every control type LUNA defines, as it writes them in `control_type` (`UA::ControlTypeToString`).
@@ -261,12 +262,24 @@ export class Control extends Node {
   async resetToDefault(): Promise<void> {
     const reset = (): Promise<void> => this.post('set_control_default_value', {}).then(() => undefined);
     if (this.gestureDepth > 0 || !this.touchable) return reset();
+    const mark = this.undoMark();
     await this.touch(true);
     try {
       await reset();
     } finally {
       await this.touch(false);
     }
+    expectUndoEntry(this.client, this.sessionUid, mark);
+  }
+
+  /**
+   * The session's `undo_uid` before a one-shot write, so an `undo` straight after can wait for
+   * the entry LUNA records about 100 ms after the touch is released (fact 251). `undefined`
+   * inside a transaction, whose commit makes the entry.
+   */
+  private undoMark(): unknown {
+    if (this.client.openTransactions.has(this.sessionUid)) return undefined;
+    return this.client.store.cell(`/sessions/${this.sessionUid}`, 'undo_uid').value;
   }
 
   /** True while inside a {@link begin}/{@link end} pair. */
@@ -293,12 +306,15 @@ export class Control extends Node {
           return;
         }
         // One-shot write outside a gesture: touch on, write, touch off, and only then resolve.
+        // A write that changes nothing makes no undo entry (fact 251), so none is expected.
+        const mark = view.value === v ? undefined : this.undoMark();
         await this.touch(true);
         try {
           await set(v);
         } finally {
           await this.touch(false);
         }
+        expectUndoEntry(this.client, this.sessionUid, mark);
       },
     };
   }

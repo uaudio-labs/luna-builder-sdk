@@ -85,6 +85,8 @@ describe('ua-builder new', () => {
     const withIt = await scaffold('--categories', 'midi, Mixing & Mastering,MIDI', '--target', 'app');
     expect(withIt.code).toBe(0);
     expect(JSON.parse(readFileSync(join(withIt.dir, 'manifest.json'), 'utf8')).categories).toEqual(['MIDI', 'Mixing & Mastering']);
+    // New Add Ons free their memory when closed, on every LUNA (older ones default to staying loaded).
+    expect(JSON.parse(readFileSync(join(withIt.dir, 'manifest.json'), 'utf8')).unload_on_close).toBe(true);
     expect(withIt.out).not.toContain('No --categories given');
     expect(() => readManifest(withIt.dir)).not.toThrow();
   });

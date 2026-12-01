@@ -595,10 +595,6 @@ the sub-category uid.
 addSession(uid, options): void;
 ```
 
-Convenience: a session shaped like LUNA's, with a transport, a master bus, named tracks
-(each with `outputs/main/controls/{gain,pan,mute}`, `controls/solo`, a meter and one
-playlist), and the session-level commands the SDK uses.
-
 #### Parameters
 
 | Parameter | Type |
@@ -1021,6 +1017,41 @@ engine.keepMedia('pkg_abc', 'src3', 'undo');
 
 ***
 
+### loadOver()
+
+```ts
+loadOver(uid, options): void;
+```
+
+Load session `uid` over the focused one, as LUNA does (fact 245): the old session goes with
+one `removed` per node (deepest first; LUNA's order is not measured), the new one is added,
+and `focused_session` changes with no push.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `uid` | `string` |
+| `options` | \{ `name?`: `string`; `tracks?`: `string`[]; \} |
+| `options.name?` | `string` |
+| `options.tracks?` | `string`[] |
+
+#### Returns
+
+`void`
+
+#### Example
+
+```ts
+engine.addSession('big', { tracks: ['Vox', 'Bass'] });
+engine.loadOver('small', { tracks: ['Keys'] });
+await engine.settled();
+await luna.settled();
+luna.sessions.focused.value?.uid; // 'small'
+```
+
+***
+
 ### loadTrackPreset()
 
 ```ts
@@ -1100,6 +1131,22 @@ without a `rowid` get the next id free across the session's clips, as in LUNA. T
 engine.midiEdit(clipPath, 'added', [{ tick: 0, status: 0x90, data1: 60, data2: 100 }]);
 engine.midiEdit(clipPath, 'deleted', [{ rowid: 1 }]);
 ```
+
+***
+
+### newSessionUid()
+
+```ts
+newSessionUid(): string;
+```
+
+A uid for a new session: `s<n>` after the sessions open now, skipping any uid a session has
+had before. LUNA's are fresh uuids, so a client never sees a closed session's uid come back
+(a reused one would leave its cached Session, with the old name and package, in place).
+
+#### Returns
+
+`string`
 
 ***
 
@@ -1635,6 +1682,46 @@ time, then publishes its error and terminal status and is removed in the same tu
 ```ts
 const uid = engine.startJob({ sessionUid: 'abc', jobType: 'chord_extraction' });
 ```
+
+***
+
+### transactionsOpen()
+
+```ts
+transactionsOpen(sessionUid): number;
+```
+
+The number of transactions open on a session: one a client left open stays (fact 249).
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `sessionUid` | `string` |
+
+#### Returns
+
+`number`
+
+***
+
+### undoEntries()
+
+```ts
+undoEntries(sessionUid): string[];
+```
+
+The undo entries of a session, oldest first, as uids.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `sessionUid` | `string` |
+
+#### Returns
+
+`string`[]
 
 ***
 

@@ -187,9 +187,10 @@ done(timeoutMs): Promise<void>;
 ```
 
 Resolve when the render completes; reject when it is aborted, fails, or the engine
-removes the node before it was seen to finish. A short offline render can finish and
-vanish before anything observes it (fact 44), which surfaces as a `removed` rejection
-even though the output was written.
+removes the node before it was seen to finish. A render from `session.bounce()`,
+`bounceMain()` or `exportMain()` is followed from its start, so even a short one that LUNA
+drops at once (fact 44) resolves; one found another way (`luna.renders`) is followed only
+from this call, and can still reject with `removed` though its output was written.
 
 #### Parameters
 
@@ -200,6 +201,13 @@ even though the output was written.
 #### Returns
 
 `Promise`\<`void`\>
+
+#### Example
+
+```ts
+const { render } = await session.bounceMain({ outputPath, range });
+await render.done();
+```
 
 ***
 

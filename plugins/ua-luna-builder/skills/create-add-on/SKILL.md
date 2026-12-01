@@ -130,6 +130,11 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
   `localStorage`, IndexedDB, cookies, the manifest or a file in the Add On. Name them by
   service (`openai.api_key`), and say so in the UI when `luna.secrets.storage` is `'memory'`.
   Namespace any other web storage keys by the Add On's `id`.
+- The scaffold's manifest has `"unload_on_close": true`: closing the Add On frees its page, and
+  reopening starts it fresh. Keep what the user expects back (a selection, a view) in
+  `session.storage` as it changes. Set it `false` only if reopening must be instant, and keep
+  it out of an Add On with `run_hidden` that must keep time while closed (docs/MANIFEST.md,
+  "unload_on_close").
 
 ## Verify
 

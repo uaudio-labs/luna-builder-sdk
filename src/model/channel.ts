@@ -8,13 +8,19 @@ import type { Prop, WritableProp } from '../store/prop';
 import { Collection } from './collection';
 import type { Control } from './control';
 import { Controls } from './controls';
-import { Effect } from './effect';
+import { Effect, type SetPluginOptions } from './effect';
 import type { Meter } from './meter';
 import { Node } from './node';
 import { Output } from './output';
 
 export type AutomationMode = 'off' | 'read' | 'write' | 'touch' | 'latch';
 export type StemFormat = 'mono' | 'stereo' | (string & {});
+
+/** Options for {@link Channel.insert}: a slot, and the plugin options of {@link Effect.setPlugin}. */
+export interface InsertOptions extends SetPluginOptions {
+  /** The slot to load into, such as `effect_2`. Default: the first empty effect slot. */
+  slot?: string;
+}
 
 export abstract class Channel extends Node {
   readonly uid: Prop<string>;
@@ -71,12 +77,27 @@ export abstract class Channel extends Node {
     return this.effectSlots.filter((e) => !e.isEmpty);
   }
 
-  /** Load a plugin into the first empty effect slot (or a named slot). */
-  async insert(pluginId: string, slot?: string): Promise<Effect | undefined> {
+  /**
+   * Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
+   * once the plugin has loaded (see {@link Effect.setPlugin} for `wait`, `timeoutMs` and the
+   * preset options). `undefined` when there is no empty slot or no slot of that name.
+   *
+   * Inside a batch {@link Session.transaction} it resolves on LUNA's reply without waiting,
+   * and the slot still reads empty until the commit (fact 74): a second `insert()` on the same
+   * channel in that batch would pick the same slot. Name the slots, or use
+   * {@link Session.insertPlugins}, which places and waits for several at once.
+   *
+   * @example
+   * const slot = await track.insert('com.uaudio.uadx.1176');
+   * await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
+   */
+  async insert(pluginId: string, slotOrOptions?: string | InsertOptions): Promise<Effect | undefined> {
+    const options: InsertOptions = typeof slotOrOptions === 'string' ? { slot: slotOrOptions } : (slotOrOptions ?? {});
     await this.effects.load();
-    const target = slot ? this.effects.byId(slot) : this.effectSlots.find((e) => e.isEmpty);
+    const target = options.slot ? this.effects.byId(options.slot) : this.effectSlots.find((e) => e.isEmpty);
     if (!target) return undefined;
-    await target.setPlugin(pluginId);
+    const { slot: _slot, ...plugin } = options;
+    await target.setPlugin(pluginId, plugin);
     return target;
   }
 
@@ -110,9 +131,12 @@ export abstract class Channel extends Node {
     return this.main.meter;
   }
 
-  /** Load this strip's properties plus the main output's controls in two round trips. */
+  /**
+   * Load this strip's properties, the main output's controls, and its destinations, so
+   * `main.assigned` and `main.destination` are right when it resolves.
+   */
   async loadStrip(): Promise<void> {
-    await Promise.all([this.load({ flatvalue: true, commands: false }), this.main.controls.load()]);
+    await Promise.all([this.load({ flatvalue: true, commands: false }), this.main.controls.load(), this.main.loadDestinations()]);
   }
 
   protected override release(): void {

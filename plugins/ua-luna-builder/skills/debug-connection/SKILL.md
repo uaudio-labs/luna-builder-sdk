@@ -54,7 +54,7 @@ reports `luna | mock`. In a browser with no `?port=`, the SDK uses
 |---|---|
 | `uasrv.invalid_property` | you `set` a node, not a property; add the property name |
 | `uasrv.read_only` | engine-owned value; find the command that changes it (`get <node>?properties=0&children=0`) |
-| `uasrv.invalid_object` | no such property or command at that path |
+| `uasrv.invalid_object` | no such property or command at that path; or, from edits that used to work (`set_inserts`), a transaction a reloaded page left open in LUNA (fact 249): `await session.abortTransaction()` |
 | `timeout` | the engine did not answer in `requestTimeoutMs`; the command may still be running |
 | `disconnected` | the socket dropped mid-request; retry after `connected` |
 

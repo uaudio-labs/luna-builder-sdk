@@ -238,6 +238,8 @@ function parsePan(text: string): number {
 
 /** The four coupled views of a control's value (fact 97). */
 const CONTROL_VIEWS = new Set(['value', 'real_value', 'normalized_value', 'string_value']);
+/** Context properties LUNA keeps as the string `"null"` once set to null (fact 246). */
+const NULL_STRING_SELECTION = new Set(['selection_start', 'selection_stop', 'selection_tracks', 'selection_playlists']);
 
 export interface MockEngineOptions {
   /**
@@ -255,12 +257,33 @@ export interface MockEngineOptions {
    * whose Auto Gain feature is off, where the node does not exist (fact 191).
    */
   autoGain?: boolean;
+  /**
+   * Hold a session's pushes while a batch transaction is open on it and deliver them at the
+   * commit (or abort), as LUNA does (fact 74). Default `false`: pushes arrive at once. Turn it
+   * on to test code that must not wait for a push inside `session.transaction()`. The mock does
+   * not roll state back on an abort; reads answer the new state throughout.
+   */
+  holdBatchPushes?: boolean;
+  /**
+   * How long after a touch is released LUNA records the touch's undo entry (`undo_uid` moves),
+   * in ms. LUNA takes about 100 ms (fact 251); the default `0` records it at once so tests stay
+   * fast. Set it to test code that must not undo before the entry exists.
+   */
+  undoEntryDelayMs?: number;
+}
+
+/** One undo entry in the mock: the control values a touch changed (fact 251). */
+interface MockUndoEntry {
+  uid: string;
+  restore: { path: string; before: Record<string, unknown>; after: Record<string, unknown> }[];
 }
 
 export class MockEngine {
   private readonly nodes = new Map<string, MockNode>();
   private readonly ports = new Set<MockPort>();
   private readonly faults = new Map<string, Fault>();
+  /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
+  private readonly sessionUidsUsed = new Set<string>();
   private pendingDeliveries = 0;
   private settleWaiters: (() => void)[] = [];
   /** Every request any port made, oldest first. Useful for asserting what a model did. */
@@ -274,22 +297,35 @@ export class MockEngine {
   /** Every route `set_page` handed to a page, in order (fact 243). The mock only records them. */
   readonly pageRoutes: { page: string; route: string; contextType: string }[] = [];
   private readonly compiledClipFades: boolean;
+  private readonly holdBatchPushes: boolean;
+  private readonly undoEntryDelayMs: number;
+  /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
+  private readonly undoStacks = new Map<string, { undo: MockUndoEntry[]; redo: MockUndoEntry[] }>();
+  /** Control values when a touch began, by control path. */
+  private readonly touchStarts = new Map<string, Record<string, unknown>>();
+  private undoSerial = 0;
+  /** Open transactions per session uid, oldest first: `true` for continuous (fact 249). */
+  private readonly openTransactions = new Map<string, boolean[]>();
+  /** Pushes held per session uid while a batch transaction is open on it (fact 74). */
+  private readonly heldPushes = new Map<string, { message: WireMessage; except: MockPort | undefined }[]>();
   /** Per playlist path: published compiled-clip node names by start tick, and the next name. */
   private readonly compiled = new Map<string, { byStart: Map<number, string>; next: number }>();
 
   constructor(options: MockEngineOptions = {}) {
     this.compiledClipFades = options.compiledClipFades ?? true;
+    this.holdBatchPushes = options.holdBatchPushes ?? false;
+    this.undoEntryDelayMs = options.undoEntryDelayMs ?? 0;
     this.nodes.set('/', { properties: new Map(), readOnly: new Set(), commands: new Map(), children: [] });
     this.addNode('/status', { properties: { timeout_ms: 0, version: 'mock', name: 'LUNA' } });
     this.addNode('/sessions', {
-      properties: { focused_session: '' },
+      properties: { focused_session: '00000000000000000000000000000000' }, // fact 245
       commands: {
         // Fact 152: the package takes the client's session_package_uid (else a new one) and is
         // listed in the workspace; session_type 'standalone' with standalone_id puts it in that
         // standalone sessions subfolder.
         new_session: (data, engine) => {
           const body = (data ?? {}) as { name?: string; directory_path?: string; session_uid?: string; session_package_uid?: string; session_type?: string; standalone_id?: string };
-          const uid = body.session_uid || `s${engine.children('/sessions').length + 1}`;
+          const uid = body.session_uid || engine.newSessionUid();
           const pkg = body.session_package_uid || `pkg_${uid}`;
           const name = body.name ?? 'Untitled';
           // LUNA treats a session_type it does not know as 'default'.
@@ -308,7 +344,7 @@ export class MockEngine {
         },
         open_session: (data, engine) => {
           const body = (data ?? {}) as { session_package_uid?: string };
-          const uid = `s${engine.children('/sessions').length + 1}`;
+          const uid = engine.newSessionUid();
           // Named from its workspace row, as LUNA names it from the package's file.
           const row = body.session_package_uid ? `/workspace/sessions/${body.session_package_uid}` : undefined;
           const fileName = row && engine.has(row) ? engine.value(row, 'file_name') : undefined;
@@ -346,7 +382,7 @@ export class MockEngine {
           if (engine.value(template, 'session_type') !== 'session_template') {
             throw new UAError('device.database_error', 'new_session_from_template: not a template', { cmd: 'post', path: '/sessions/new_session_from_template' });
           }
-          const uid = body.session_uid || `s${engine.children('/sessions').length + 1}`;
+          const uid = body.session_uid || engine.newSessionUid();
           const tracks = engine.templateTracks.get(pkg);
           engine.addSession(uid, { name: body.name ?? String(engine.value(template, 'file_name') ?? 'Untitled').replace(/\.lunatemplate$/, ''), focused: false, ...(tracks ? { tracks } : {}) });
           engine.setValue(`/sessions/${uid}`, 'loaded', false);
@@ -872,7 +908,7 @@ export class MockEngine {
     this.addNode('/gui/windows/main', { properties: { page: 'timeline' } });
     this.addNode('/gui/transport', { properties: { arm_mode: false } });
     this.addNode('/gui/add_ons', { properties: { blessed_folders: [] }, readOnly: ['blessed_folders'] });
-    this.addNode('/gui/add_ons/com.example.demo', { properties: { id: 'com.example.demo', name: 'Demo', targets: ['window'], icon: '', floating: true, show_with_session: false, fixed_size: false, run_hidden: false, unload_on_close: false, manufacturer: 'Example Co', description: 'A demo Add On.', categories: ['Utility'], network: [], network_allowed: [], version: '1.0.0', installed_from: 'folder', min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
+    this.addNode('/gui/add_ons/com.example.demo', { properties: { id: 'com.example.demo', name: 'Demo', targets: ['window'], icon: '', floating: true, show_with_session: false, fixed_size: false, run_hidden: false, unload_on_close: true, manufacturer: 'Example Co', description: 'A demo Add On.', categories: ['Utility'], network: [], network_allowed: [], version: '1.0.0', installed_from: 'folder', min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
     this.addNode('/gui/add_ons/com.example.demo/instances');
     this.addNode('/gui/file_chooser');
     this.addNode('/gui/plugin_windows', { properties: { open: [] }, readOnly: ['open'] });
@@ -2167,6 +2203,29 @@ export class MockEngine {
     this.clipChanged(clean);
   }
 
+  /**
+   * Load session `uid` over the focused one, as LUNA does (fact 245): the old session goes with
+   * one `removed` per node (deepest first; LUNA's order is not measured), the new one is added,
+   * and `focused_session` changes with no push.
+   *
+   * @example
+   * engine.addSession('big', { tracks: ['Vox', 'Bass'] });
+   * engine.loadOver('small', { tracks: ['Keys'] });
+   * await engine.settled();
+   * await luna.settled();
+   * luna.sessions.focused.value?.uid; // 'small'
+   */
+  loadOver(uid: string, options: { tracks?: string[]; name?: string } = {}): void {
+    const old = this.nodes.get('/sessions')?.properties.get('focused_session');
+    if (typeof old === 'string' && old && this.nodes.has(`/sessions/${old}`)) {
+      const root = `/sessions/${old}`;
+      const paths = [...this.nodes.keys()].filter((k) => k === root || k.startsWith(root + '/'));
+      for (const p of paths.sort((a, b) => b.split('/').length - a.split('/').length)) this.removeNode(p);
+    }
+    this.addSession(uid, { ...options, focused: false });
+    this.nodes.get('/sessions')!.properties.set('focused_session', uid);
+  }
+
   /** @internal Drop a property; LUNA pushes nothing for it (fact 110). */
   deleteValue(nodePath: string, property: string): void {
     this.nodes.get(normalize(nodePath))?.properties.delete(property);
@@ -2376,6 +2435,36 @@ export class MockEngine {
   }
 
   /** The tick `seconds` after `tick` through the tempo map. */
+  /** @internal `trim_clip` on one clip (fact 77). */
+  trimClip(sessionPath: string, clipPath: string, body: { start?: number; stop?: number; enable_tce?: boolean }): void {
+    const refuse = (why: string) => {
+      throw new UAError('uasrv.invalid_value', `trim_clip: ${why}`, { cmd: 'post', path: `${sessionPath}/contexts/main/commands/trim_clip` });
+    };
+    const start = Number(this.value(clipPath, 'start'));
+    const stop = Number(this.value(clipPath, 'stop'));
+    const newStart = body.start ?? start;
+    const newStop = body.stop ?? stop;
+    if (newStart >= newStop) refuse('start must be before stop');
+    const type = this.value(clipPath, 'clip_type');
+    const sourceStart = this.value(clipPath, 'source_start');
+    const sourceStop = this.value(clipPath, 'source_stop');
+    if ((type === 'audio' || type === 'video' || type === 0 || type === 1) && typeof sourceStart === 'number' && typeof sourceStop === 'number' && body.enable_tce !== true) {
+      const at = (tick: number) => this.secondsAt(sessionPath, tick);
+      const nsPerSecond = (sourceStop - sourceStart) / (at(stop) - at(start) || 1);
+      const toSource = (tick: number) => Math.round(sourceStart + (at(tick) - at(start)) * nsPerSecond);
+      const nextStart = toSource(newStart);
+      const nextStop = toSource(newStop);
+      const pkg = this.value(sessionPath, 'session_package_uid');
+      const length = this.value(`/workspace/sessions/${String(pkg)}/audio/${String(this.value(clipPath, 'source_uid'))}`, 'length');
+      if (nextStart < 0) refuse('the new start is before the start of the source file');
+      if (typeof length === 'number' && length > 0 && nextStop > length) refuse('the new stop is past the end of the source file');
+      this.setValue(clipPath, 'source_start', nextStart);
+      this.setValue(clipPath, 'source_stop', nextStop);
+    }
+    this.setValue(clipPath, 'start', newStart);
+    this.setValue(clipPath, 'stop', newStop);
+  }
+
   private tickAfter(sessionPath: string, tick: number, seconds: number): number {
     const target = this.secondsAt(sessionPath, tick) + seconds;
     let lo = tick, hi = tick + 96_000_000_000;
@@ -3034,7 +3123,19 @@ export class MockEngine {
    * (each with `outputs/main/controls/{gain,pan,mute}`, `controls/solo`, a meter and one
    * playlist), and the session-level commands the SDK uses.
    */
+  /**
+   * A uid for a new session: `s<n>` after the sessions open now, skipping any uid a session has
+   * had before. LUNA's are fresh uuids, so a client never sees a closed session's uid come back
+   * (a reused one would leave its cached Session, with the old name and package, in place).
+   */
+  newSessionUid(): string {
+    let n = this.children('/sessions').length + 1;
+    while (this.sessionUidsUsed.has(`s${n}`) || this.nodes.has(`/sessions/s${n}`)) n++;
+    return `s${n}`;
+  }
+
   addSession(uid: string, options: { tracks?: string[]; name?: string; focused?: boolean; packageUid?: string } = {}): void {
+    this.sessionUidsUsed.add(uid);
     const base = `/sessions/${uid}`;
     const pkg = options.packageUid ?? `pkg_${uid}`;
     const sessionCommands: Record<string, CommandHandler> = {
@@ -3122,20 +3223,26 @@ export class MockEngine {
       delete_playlists: (data, engine) => engine.deletePlaylists(uid, data),
       // Fact 172: as Edit_NewTracksFromInputs.
       new_tracks_from_inputs: (data, engine) => engine.newTracksFromInputs(uid, data),
-      begin_transaction: (_d, engine) => {
+      begin_transaction: (data, engine) => {
         engine.transactions.push('begin');
+        engine.openTransaction(uid, Boolean((data as { is_continuous?: boolean } | undefined)?.is_continuous));
         return null;
       },
       commit_transaction: (_d, engine) => {
         engine.transactions.push('commit');
+        engine.closeTransaction(uid);
         return null;
       },
+      // Fact 249: abort ends the session's newest transaction, whichever client opened it, and
+      // answers invalid_object when none is open.
       abort_transaction: (_d, engine) => {
         engine.transactions.push('abort');
+        if (!engine.closeTransaction(uid)) throw new UAError('uasrv.invalid_object', 'abort_transaction: no transaction open', { cmd: 'post', path: `${base}/abort_transaction` });
         return null;
       },
-      undo: () => ({ did_undo: true }),
-      redo: () => ({ did_redo: true }),
+      // Fact 251: undo_uid moves first, then the restored values are pushed.
+      undo: (_d, engine) => engine.undoRedo(uid, 'undo'),
+      redo: (_d, engine) => engine.undoRedo(uid, 'redo'),
       save_session: () => null,
       // While playing, 'now' restarts from the play start; next_bar and loop_end defer, and
       // stopped it does nothing (fact 90). The mock applies 'now' only.
@@ -3164,7 +3271,12 @@ export class MockEngine {
             total_samples: 0,
           },
         });
-        return { render_uid: uid, file: `/exports/${name} - MAIN.wav` };
+        // Fact 252: named after the session, in the package's Exported Files, an MP3 though
+        // the name says .wav; the whole session whatever the selection.
+        const session = `/sessions/${body.session_uid ?? ''}`;
+        const pkgPath = String(engine.value(session, 'session_package_path') ?? '/tmp/session.luna');
+        const folder = pkgPath.slice(0, pkgPath.lastIndexOf('/'));
+        return { render_uid: uid, file: `${folder}/Exported Files/${String(engine.value(session, 'name') ?? 'Untitled')} - Main Output.wav` };
       },
       insert_clip: (data, engine) => {
         const body = (data ?? {}) as { playlist_uid?: string; track_uid?: string; name?: string; start?: number; stop?: number; source_uid?: string; source_start?: number; source_stop?: number; clip_type?: number; layer?: number; length_follows?: string; alg_type?: string; clip_uid?: string };
@@ -3611,6 +3723,7 @@ export class MockEngine {
           : `/tmp/${options.name ?? uid}/${options.name ?? uid}.luna`,
         can_undo: false,
         can_redo: false,
+        undo_uid: null,
         change_count: 0,
         // LUNA's tokens for UA::ESoloMode (fact 157).
         solo_mode: 'latching',
@@ -3644,14 +3757,14 @@ export class MockEngine {
         click_during_count_in: true,
         merge_midi: false,
       },
-      readOnly: ['uid', 'loaded', 'session_package_uid', 'can_undo', 'can_redo', 'change_count', 'location'],
+      readOnly: ['uid', 'loaded', 'session_package_uid', 'can_undo', 'can_redo', 'undo_uid', 'change_count', 'location'],
       commands: { ...sessionCommands, ...groupCommands(uid) },
     });
     this.addNode(`${base}/tracks`);
     this.addNode(`${base}/playlists`);
     this.addNode(`${base}/buses`);
     this.addNode(`${base}/contexts/main`, {
-      properties: { context_type: 'main', focus: 'tracks', selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: '1_4', settings: '{}' },
+      properties: { context_type: 'main', selection_grouping: true, focus: 'tracks', selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: '1_4', settings: '{}' },
     });
     this.addNode(`${base}/contexts/main/commands`, {
       commands: {
@@ -3689,12 +3802,14 @@ export class MockEngine {
           return null;
         },
         /** A command of the edit context, not of the session. */
+        // Fact 77: the source offsets move with the edges, mapped through time as an unwarped
+        // clip's are; a trim that needs audio before the file's start or past its end, or
+        // leaves start >= stop, is refused whole with invalid_value.
         trim_clip: (data, engine) => {
-          const body = (data ?? {}) as { clip_uid?: string; start?: number; stop?: number };
+          const body = (data ?? {}) as { clip_uid?: string; start?: number; stop?: number; enable_tce?: boolean };
           const path = engine.findClip(base, body.clip_uid ?? '');
           if (!path) return null; // LUNA answers null for an unknown clip too (fact 71)
-          if (body.start !== undefined) engine.setValue(path, 'start', body.start);
-          if (body.stop !== undefined) engine.setValue(path, 'stop', body.stop);
+          engine.trimClip(base, path, body);
           return null;
         },
         /** Widens the range to the clips on the selected playlists, keeping them (fact 150). */
@@ -4000,6 +4115,9 @@ export class MockEngine {
         input_monitor_source: 'node',
         input_desc: null,
         input_node_uid: null,
+        input_connection_error: '', // fact 247: empty when the input is fine
+        midi_input_connection_error: '',
+        midi_input_source: null,
         playlist_uid: playlist,
         has_preamp: false,
         record_mute: false,
@@ -4705,6 +4823,8 @@ export class MockEngine {
           // A release with no touch to release is rejected (fact 78).
           if (count < 0) throw new UAError('uasrv.invalid_value', 'set_touch: control is not touched', { cmd: 'post', path: `${nodePath}/set_touch` });
           engine.setValue(nodePath, 'touch_count', count);
+          if (touching && count === 1) engine.touchBegan(nodePath);
+          if (!touching && count === 0) engine.touchReleased(nodePath);
           return null;
         },
         // The control's default is the value it was created with; LUNA answers the default
@@ -4863,8 +4983,7 @@ export class MockEngine {
 
   /**
    * A plugin parameter's `real_value` wants a float literal (fact 142): a bare whole number is
-   * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`; the mock cannot
-   * address a control's `value` property, which it reads as the `/value` suffix.) The mock sees
+   * refused with `uasrv.invalid_value`. (LUNA ignores one sent to `value`.) The mock sees
    * payload objects, so a `FloatLiteral` stands for the literal and a plain integer for the bare
    * token. Throws for a write to refuse.
    */
@@ -4883,7 +5002,9 @@ export class MockEngine {
       throw new UAError('uasrv.invalid_property', `set ${path}: uasrv.invalid_property`, { cmd: 'set', path });
     }
     let { node: nodePath, name } = splitPath(path);
-    if (name === 'value') ({ node: nodePath, name } = splitPath(nodePath));
+    // `<node>/<prop>/value` addresses `<prop>`, unless `<node>/<prop>` is itself a node: then
+    // the path names that node's own `value` property (a control's, HBH-36773), as `get` does.
+    if (name === 'value' && !this.nodes.get(nodePath)?.properties.has('value')) ({ node: nodePath, name } = splitPath(nodePath));
     // An Add On's preference context (fact 232): LUNA writes the value to its file at once.
     const pref = /^\/preferences\/([^/]+)$/.exec(nodePath);
     if (pref && this.nodes.has(nodePath)) {
@@ -4918,8 +5039,18 @@ export class MockEngine {
     // A track rename with request parameter `name_modified=true` marks the name as the
     // user's, so a later preset load keeps it (fact 165). Without it the flag is untouched.
     if (isTrack && name === 'name' && params['name_modified'] === 'true') this.setValue(nodePath, 'name_modified', true);
+    // A selection property set to null is kept, pushed and read back as the string "null" (fact 246).
+    if (data === null && NULL_STRING_SELECTION.has(name) && /^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath)) data = 'null';
     node.properties.set(name, data);
     this.push({ path: `${nodePath}/${name}/value`, data }, from);
+    // One selection-grouping setting for every window: the other contexts follow (fact 247).
+    const ctxOf = /^(\/sessions\/[^/]+)\/contexts\/[^/]+$/.exec(nodePath);
+    if (name === 'selection_grouping' && ctxOf) {
+      for (const c of this.children(`${ctxOf[1]}/contexts`)) {
+        const other = `${ctxOf[1]}/contexts/${c}`;
+        if (other !== nodePath && this.nodes.get(other)?.properties.has(name) && this.value(other, name) !== data) this.setValue(other, name, data);
+      }
+    }
     // `UpdateClipGain`: a clip's gain is also its gain control's value (fact 228).
     if (name === 'gain' && typeof data === 'number' && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath) && this.has(`${nodePath}/controls/gain`)) {
       const ctl = `${nodePath}/controls/gain`;
@@ -5149,7 +5280,117 @@ export class MockEngine {
     return result === undefined ? null : result;
   }
 
+  private static readonly CONTROL_VIEWS = ['value', 'real_value', 'normalized_value', 'string_value'];
+
+  private controlViews(path: string): Record<string, unknown> {
+    return Object.fromEntries(MockEngine.CONTROL_VIEWS.map((v) => [v, this.value(path, v)]));
+  }
+
+  /** @internal A control's first touch: remember its values for the undo entry. */
+  touchBegan(controlPath: string): void {
+    this.touchStarts.set(controlPath, this.controlViews(controlPath));
+  }
+
+  /**
+   * @internal A control's last touch released: a write that changed it becomes one undo entry,
+   * recorded `undoEntryDelayMs` later as LUNA does (fact 251). Inside a transaction it is part
+   * of the transaction's entry instead.
+   */
+  touchReleased(controlPath: string): void {
+    const before = this.touchStarts.get(controlPath);
+    this.touchStarts.delete(controlPath);
+    const after = this.controlViews(controlPath);
+    const sessionUid = /^\/sessions\/([^/]+)\//.exec(controlPath)?.[1];
+    if (!before || sessionUid === undefined || this.transactionsOpen(sessionUid) > 0) return;
+    if (MockEngine.CONTROL_VIEWS.every((v) => before[v] === after[v])) return; // no change, no entry (fact 251)
+    const entry: MockUndoEntry = { uid: `undo${++this.undoSerial}`, restore: [{ path: controlPath, before, after }] };
+    const record = () => this.recordUndo(sessionUid, entry);
+    if (this.undoEntryDelayMs > 0) {
+      this.pendingDeliveries++;
+      setTimeout(() => {
+        record();
+        this.pendingDeliveries--;
+        this.maybeSettled();
+      }, this.undoEntryDelayMs);
+    } else record();
+  }
+
+  private recordUndo(sessionUid: string, entry: MockUndoEntry): void {
+    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+    stacks.undo.push(entry);
+    stacks.redo = [];
+    this.undoStacks.set(sessionUid, stacks);
+    this.publishUndo(sessionUid);
+  }
+
+  private publishUndo(sessionUid: string): void {
+    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+    const path = `/sessions/${sessionUid}`;
+    this.setValue(path, 'undo_uid', stacks.undo.at(-1)?.uid ?? null);
+    this.setValue(path, 'can_undo', stacks.undo.length > 0);
+    this.setValue(path, 'can_redo', stacks.redo.length > 0);
+  }
+
+  /**
+   * @internal `undo`/`redo`: moves `undo_uid`, then pushes the restored values, and answers
+   * `{ uid }`, or `null` with nothing to undo or redo (fact 251). A redone entry gets a new uid.
+   */
+  undoRedo(sessionUid: string, which: 'undo' | 'redo'): { uid: string } | null {
+    const stacks = this.undoStacks.get(sessionUid);
+    const from = which === 'undo' ? stacks?.undo : stacks?.redo;
+    const entry = from?.pop();
+    if (stacks && entry) {
+      if (which === 'redo') entry.uid = `undo${++this.undoSerial}`;
+      (which === 'undo' ? stacks.redo : stacks.undo).push(entry);
+      this.publishUndo(sessionUid);
+      for (const r of entry.restore) {
+        const values = which === 'undo' ? r.before : r.after;
+        for (const [prop, v] of Object.entries(values)) if (this.has(r.path)) this.setValue(r.path, prop, v);
+      }
+    }
+    return entry ? { uid: entry.uid } : null;
+  }
+
+  /** The undo entries of a session, oldest first, as uids. */
+  undoEntries(sessionUid: string): string[] {
+    return (this.undoStacks.get(sessionUid)?.undo ?? []).map((e) => e.uid);
+  }
+
+  /** @internal Open a transaction on a session (`begin_transaction`). */
+  openTransaction(sessionUid: string, continuous: boolean): void {
+    const open = this.openTransactions.get(sessionUid) ?? [];
+    open.push(continuous);
+    this.openTransactions.set(sessionUid, open);
+  }
+
+  /** @internal Close a session's newest transaction; false when none is open. Releases held pushes. */
+  closeTransaction(sessionUid: string): boolean {
+    const open = this.openTransactions.get(sessionUid);
+    if (!open?.length) return false;
+    open.pop();
+    if (!open.includes(false)) {
+      const held = this.heldPushes.get(sessionUid) ?? [];
+      this.heldPushes.delete(sessionUid);
+      for (const h of held) this.push(h.message, h.except);
+    }
+    return true;
+  }
+
+  /** The number of transactions open on a session: one a client left open stays (fact 249). */
+  transactionsOpen(sessionUid: string): number {
+    return this.openTransactions.get(sessionUid)?.length ?? 0;
+  }
+
   private push(message: WireMessage, except: MockPort | undefined): void {
+    if (this.holdBatchPushes) {
+      const uid = /^\/sessions\/([^/]+)\//.exec(toEvent(message).path)?.[1];
+      if (uid !== undefined && this.openTransactions.get(uid)?.includes(false)) {
+        const held = this.heldPushes.get(uid) ?? [];
+        held.push({ message, except });
+        this.heldPushes.set(uid, held);
+        return;
+      }
+    }
     const event = toEvent(message);
     // Recipients are decided now, like a real engine: a port that subscribes after the change
     // happened does not hear about it.
@@ -5158,12 +5399,15 @@ export class MockEngine {
     setTimeout(() => {
       for (const port of targets) port.deliver(event);
       this.pendingDeliveries--;
-      if (this.pendingDeliveries === 0) {
-        const waiters = this.settleWaiters;
-        this.settleWaiters = [];
-        for (const w of waiters) w();
-      }
+      this.maybeSettled();
     }, 0);
+  }
+
+  private maybeSettled(): void {
+    if (this.pendingDeliveries !== 0) return;
+    const waiters = this.settleWaiters;
+    this.settleWaiters = [];
+    for (const w of waiters) w();
   }
 
   /** @internal */

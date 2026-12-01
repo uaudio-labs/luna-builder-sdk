@@ -20,6 +20,8 @@ import { SourceUsage } from './source-usage';
 import { SessionPackage } from './workspace';
 import { Bus, type FolderMode } from './bus';
 import type { Channel } from './channel';
+import type { Effect, SetPluginOptions } from './effect';
+import { followUndo, undoEntriesRecorded } from './undo';
 import { Collection } from './collection';
 import { RecordTakes } from './record';
 import { Context } from './context';
@@ -128,9 +130,26 @@ export interface BounceOptions {
 }
 
 export interface ExportOptions {
+  /** The render's name. LUNA names the file after the session, not this (fact 252). */
   name?: string;
   realTime?: boolean;
+  /**
+   * @deprecated LUNA's export renders the whole session whatever the selection (fact 252), so
+   * `exportMain()` rejects a range with `Luna.Unsupported`. Use {@link Session.bounceMain}.
+   */
   range?: { startTick: number; stopTick: number };
+}
+
+/** Options for {@link Session.bounceMain}. */
+export interface BounceMainOptions {
+  /** Absolute path of the WAV file to write. */
+  outputPath: string;
+  /** Absolute ticks to render. Without it, the timeline selection (LUNA renders the whole session when there is none). */
+  range?: { startTick: number; stopTick: number };
+  /** The render's name. Default `'Main'`. */
+  name?: string;
+  /** Render in real time instead of offline. */
+  realTime?: boolean;
 }
 
 export interface NewTrackOptions {
@@ -242,6 +261,24 @@ export interface ReorderOptions {
   after?: Channel | string | null;
 }
 
+/** One plugin for {@link Session.insertPlugins}. */
+export interface PluginInsert extends Omit<SetPluginOptions, 'wait' | 'timeoutMs'> {
+  /** The track or bus to insert on. */
+  channel: Channel;
+  /** The plugin to load. */
+  pluginId: string;
+  /** The slot, such as `effect_2`. Default: the channel's first empty effect slot not taken by an earlier entry. */
+  slot?: string;
+}
+
+/** Options for {@link Session.insertPlugins}. */
+export interface InsertPluginsOptions {
+  /** The undo entry's name. Default `'Insert plug-ins'`. */
+  name?: string;
+  /** How long to wait for each plugin after the commit, in ms. Default 10 000. */
+  timeoutMs?: number;
+}
+
 export interface TransactionOptions {
   /**
    * A live gesture (a drag, a slider, a preview being regenerated) instead of a batch. Each
@@ -267,6 +304,12 @@ export class Session extends Node {
   readonly sessionPackagePath: Prop<string>;
   readonly canUndo: Prop<boolean>;
   readonly canRedo: Prop<boolean>;
+  /**
+   * The uid of the newest undo entry, `null` when there is none: it moves when an edit is
+   * recorded and on every undo or redo. A touched control write's entry is recorded about
+   * 100 ms after the write resolves (fact 251).
+   */
+  readonly undoUid: Prop<string | null>;
   readonly changeCount: Prop<number>;
   /**
    * The session's solo mode, writable (fact 157). LUNA refuses any value but the two
@@ -307,6 +350,7 @@ export class Session extends Node {
    * selected track, else the first visible track. `undefined` only when the session has no
    * visible track. Notifies when the answer moves to a different track, not on every
    * selection write. The last fallback follows tracks being added and removed, not a reorder.
+   * For an action that must touch only the channel the user picked, use {@link focusedChannel}.
    *
    * @example
    * const draw = () => (label.textContent = session.focusedTrack.value?.name.value ?? 'No track');
@@ -314,9 +358,25 @@ export class Session extends Node {
    * draw();
    */
   readonly focusedTrack: Prop<Track>;
+  /**
+   * LUNA's focused channel, the one its Focus channel strip shows: the main context's
+   * `lastSelectedTrack` resolved to a {@link Track} or a {@link Bus}. `undefined` when nothing
+   * has been focused or the channel is gone. Unlike {@link focusedTrack} it covers buses and
+   * never falls back to another channel, so it suits an action that should touch only the
+   * channel the user picked. LUNA keeps the focus when the selection is cleared (fact 248):
+   * check `context.selectionTracks` too if the channel must still be selected.
+   *
+   * @example
+   * const muteFocused = async () => {
+   *   const channel = session.focusedChannel.value;
+   *   if (!channel) return; // nothing focused: do nothing rather than guess
+   *   await channel.mute.set(!channel.mute.value);
+   * };
+   * session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));
+   */
+  readonly focusedChannel: Prop<Track | Bus>;
   private sourcesCollection: Collection<AudioSource> | undefined;
   private sourcesRelease: Unsubscribe | undefined;
-  private openTransaction: TransactionMode | undefined;
 
   private watchRelease: Unsubscribe | undefined;
   private readyPromise: Promise<void> | undefined;
@@ -332,6 +392,7 @@ export class Session extends Node {
     this.sessionPackagePath = this.prop<string>('session_package_path');
     this.canUndo = this.prop<boolean>('can_undo');
     this.canRedo = this.prop<boolean>('can_redo');
+    this.undoUid = this.prop<string | null>('undo_uid');
     this.changeCount = this.prop<number>('change_count');
     this.soloMode = this.writableProp<SoloMode>('solo_mode');
     this.tempoEstablished = this.prop<boolean>('tempo_established');
@@ -340,7 +401,7 @@ export class Session extends Node {
     this.transport = new Transport(client, this.path, () => this.musical);
     this.tracks = new Collection<Track>(client, `${this.path}/tracks`, (p) => new Track(client, p, uid), { levels: 2, commands: false, flatvalue: true });
     this.buses = new Collection<Bus>(client, `${this.path}/buses`, (p) => new Bus(client, p, uid), { levels: 2, commands: false, flatvalue: true });
-    this.playlists = new Collection<Playlist>(client, `${this.path}/playlists`, (p) => new Playlist(client, p, uid, () => this.transactionMode), { levels: 2, commands: false, flatvalue: true });
+    this.playlists = new Collection<Playlist>(client, `${this.path}/playlists`, (p) => new Playlist(client, p, uid, () => this.transactionMode, () => this.musical), { levels: 2, commands: false, flatvalue: true });
     this.musical = new Musical(client, this.path, uid, (name, fn) => this.transaction(name, fn));
     this.markers = new Markers(client, this.path, uid, () => this.musical.timeline);
     this.lyrics = new Lyrics(client, this.path);
@@ -354,6 +415,18 @@ export class Session extends Node {
       const id = focusedId.value;
       return id === undefined ? undefined : this.tracks.byId(id);
     });
+    const channelId = derived([this.context.lastSelectedTrack, this.tracks, this.buses], () => this.focusedChannelId(), { distinct: true });
+    this.focusedChannel = derived([channelId], () => {
+      const id = channelId.value;
+      return id === undefined ? undefined : (this.tracks.byId(id) ?? this.buses.byId(id));
+    });
+  }
+
+  /** The uid behind {@link focusedChannel}: `lastSelectedTrack` while it names a track or bus. */
+  private focusedChannelId(): string | undefined {
+    const id = this.context.lastSelectedTrack.value;
+    if (typeof id !== 'string') return undefined;
+    return this.tracks.byId(id) !== undefined || this.buses.byId(id) !== undefined ? id : undefined;
   }
 
   /** The uid behind {@link focusedTrack}; a uid that names no track (a bus, a deleted track) is skipped. */
@@ -579,7 +652,7 @@ export class Session extends Node {
 
   /** The tracks `new_track` made: listed and loaded, or handles inside a batch. */
   private async resolveTracks(uids: readonly string[]): Promise<Track[]> {
-    if (this.openTransaction === 'batch') return uids.map((uid) => this.tracks.member(uid));
+    if (this.transactionMode === 'batch') return uids.map((uid) => this.tracks.member(uid));
     await settle(() => uids.every((uid) => this.tracks.byId(uid) !== undefined || this.buses.byId(uid) !== undefined), 'new tracks', {
       path: `${this.path}/tracks`,
       refresh: () => Promise.all([this.tracks.reload(), this.buses.reload()]).then(() => undefined),
@@ -717,7 +790,7 @@ export class Session extends Node {
     const expected = plannedOrder(rows, topLevel, anchor).join();
     await this.post('tracks/move_to_folder', payload);
     // A batch transaction holds the change back until its commit.
-    if (this.openTransaction === 'batch') return;
+    if (this.transactionMode === 'batch') return;
     const channels = () => topLevel.map((id) => this.tracks.byId(id) ?? this.buses.byId(id));
     const placed = () => channels().every((c) => c === undefined || (c.folderUid.value ?? null) === folderUid);
     // An item this session does not list yet can only be checked by its folder.
@@ -758,7 +831,7 @@ export class Session extends Node {
     const payload: Record<string, unknown> = { session_uid: this.uid, after_uids: ids };
     if (anchor !== null) payload['before_uid'] = anchor; // LUNA's name for the item to follow
     await this.post('tracks/change_order', payload);
-    if (this.openTransaction === 'batch') return;
+    if (this.transactionMode === 'batch') return;
     await settle(() => current().map((r) => r.id).join() === expected, 'reorder', {
       path: `${this.path}/tracks`,
       refresh: () => Promise.all([this.tracks.reload(), this.buses.reload()]).then(() => undefined),
@@ -797,12 +870,50 @@ export class Session extends Node {
     return this.resolveTracks(uids);
   }
 
+  /**
+   * Undo the last `count` steps, and resolve once LUNA has pushed what the undo restored, so
+   * the model reads the restored values. LUNA answers `undo` before it pushes them, and records
+   * a one-shot control write's own undo entry about 100 ms after the write resolves (fact 251):
+   * an undo straight after such a write from this client first waits for that entry, so it
+   * undoes the write and not the step before it. Each wait is capped at 2 s.
+   *
+   * @example
+   * await track.gain.real.set(-6);
+   * await session.undo();
+   * track.gain.real.value; // 0 again
+   */
   undo(count = 1): Promise<unknown> {
-    return this.post('undo', { session_uid: this.uid, count });
+    return this.undoOrRedo('undo', count);
   }
 
+  /**
+   * Redo the last `count` undone steps, resolving once LUNA has pushed what changed, as
+   * {@link undo} does.
+   *
+   * @example
+   * await session.undo();
+   * await session.redo();
+   */
   redo(count = 1): Promise<unknown> {
-    return this.post('redo', { session_uid: this.uid, count });
+    return this.undoOrRedo('redo', count);
+  }
+
+  private async undoOrRedo(command: 'undo' | 'redo', count: number): Promise<unknown> {
+    await undoEntriesRecorded(this.client, this.uid);
+    // Nothing to follow when the session's undo state is not followed, or inside a transaction.
+    const follow = this.undoUid.value !== undefined && !this.transactionMode;
+    const pushes = follow ? followUndo(this.client.store, this.path) : undefined;
+    try {
+      const reply = await this.post(command, { session_uid: this.uid, count });
+      // LUNA answers `{ uid }` when it undid something and `null` when there was nothing (fact 251).
+      if (pushes && reply !== null && reply !== undefined) {
+        await pushes.settled();
+        await this.client.settled();
+      }
+      return reply;
+    } finally {
+      pushes?.stop();
+    }
   }
 
   /** Save (commit) the session. */
@@ -837,34 +948,123 @@ export class Session extends Node {
    * await clip.midi.refresh();
    */
   async transaction<T>(name: string, fn: () => Promise<T>, options: TransactionOptions = {}): Promise<T> {
-    if (this.openTransaction) return fn();
+    if (this.transactionMode) return fn();
     const continuous = options.continuous ?? false;
     // Without sends_undo_notifications, the undo that replaces each continuous step is silent:
     // rows it deletes stay in LUNA's served tables, for every client (fact 115).
     const payload: Record<string, unknown> = { session_uid: this.uid, name, is_continuous: continuous };
     if (continuous) payload['sends_undo_notifications'] = true;
     await this.post('begin_transaction', payload);
-    this.openTransaction = continuous ? 'continuous' : 'batch';
+    const open = this.client.openTransactions;
+    open.set(this.uid, continuous ? 'continuous' : 'batch');
+    // LUNA keeps a transaction open after the client that began it goes away (fact 249), and
+    // the session's other edits then fail. A page that unloads mid-transaction aborts it.
+    const page = globalThis as { addEventListener?: (type: string, l: () => void) => void; removeEventListener?: (type: string, l: () => void) => void };
+    const onPageHide = () => {
+      if (open.get(this.uid) === undefined) return;
+      open.delete(this.uid);
+      this.post('abort_transaction', { session_uid: this.uid }).catch(() => undefined);
+    };
+    page.addEventListener?.('pagehide', onPageHide);
     try {
       const result = await fn();
-      this.openTransaction = undefined;
+      open.delete(this.uid);
       await this.post('commit_transaction', { session_uid: this.uid });
       return result;
     } catch (err) {
-      this.openTransaction = undefined;
+      open.delete(this.uid);
       await this.post('abort_transaction', { session_uid: this.uid }).catch(() => undefined);
+      throw err;
+    } finally {
+      page.removeEventListener?.('pagehide', onPageHide);
+    }
+  }
+
+  /**
+   * Abort the session's open transaction, to recover from one a client left open: LUNA keeps
+   * a transaction open after the page that began it reloads or disconnects (fact 249), and
+   * edits such as `set_inserts` then answer `uasrv.invalid_object`. Resolves `true` when one
+   * was open and is now aborted, `false` when none was. LUNA aborts the session's newest
+   * transaction whichever client began it, so this can end another client's batch: use it to
+   * recover, not to end your own {@link transaction} (throw from its function instead).
+   *
+   * @example
+   * try {
+   *   await slot.setPlugin('com.uaudio.uadx.1176');
+   * } catch (err) {
+   *   if (err.code === 'uasrv.invalid_object' && (await session.abortTransaction())) await slot.setPlugin('com.uaudio.uadx.1176');
+   *   else throw err;
+   * }
+   */
+  async abortTransaction(): Promise<boolean> {
+    this.client.openTransactions.delete(this.uid);
+    try {
+      await this.post('abort_transaction', { session_uid: this.uid });
+      return true;
+    } catch (err) {
+      if (err instanceof UAError && err.code === 'uasrv.invalid_object') return false;
       throw err;
     }
   }
 
+  /**
+   * Load plugins on several tracks or buses as one undo step, and resolve to their slots once
+   * every one has loaded. The inserts go out inside a batch transaction, and the wait comes
+   * after the commit, since LUNA holds the slots' pushes until then (fact 74). Each entry
+   * takes its channel's first empty effect slot that an earlier entry has not taken, or the
+   * slot it names. Nothing is sent when a channel has no free slot (`unavailable`) or two
+   * entries name the same slot (`invalid_slot`). A plugin that fails to load rejects with its
+   * `plugin_error` as the code (for example `mixer.missing_plug-in`) after the commit; the
+   * others stay loaded. Inside a transaction of your own, the inserts join it and this
+   * resolves without waiting: wait after your commit with {@link Effect.waitForPlugin}.
+   *
+   * @example
+   * const slots = await session.insertPlugins(
+   *   session.tracks.items.map((track) => ({ channel: track, pluginId: 'uaudio_neve_1073' })),
+   *   { name: 'Neve on every track' },
+   * );
+   * await Promise.all(slots.map((s) => s.controls.load()));
+   * slots[0].params.map((p) => p.name.value);
+   */
+  async insertPlugins(inserts: readonly PluginInsert[], options: InsertPluginsOptions = {}): Promise<Effect[]> {
+    const taken = new Set<Effect>();
+    const plan: { slot: Effect; insert: PluginInsert }[] = [];
+    for (const insert of inserts) {
+      await insert.channel.effects.load();
+      const { channel } = insert;
+      const slot = insert.slot ? channel.effects.byId(insert.slot) : channel.effectSlots.find((e) => e.isEmpty && !taken.has(e));
+      const where = channel.name.value ?? channel.id;
+      if (!slot) throw new UAError('unavailable', `insertPlugins(): ${where} has ${insert.slot ? `no slot ${insert.slot}` : 'no empty effect slot'}`, { path: channel.path });
+      if (taken.has(slot)) throw new UAError('invalid_slot', `insertPlugins(): two entries load into ${where} ${slot.id}`, { path: slot.path });
+      taken.add(slot);
+      plan.push({ slot, insert });
+    }
+    const joined = this.transactionMode !== undefined;
+    await this.transaction(options.name ?? 'Insert plug-ins', async () => {
+      for (const { slot, insert } of plan) {
+        const { channel: _channel, pluginId, slot: _slot, ...preset } = insert;
+        await slot.setPlugin(pluginId, { ...preset, wait: false });
+      }
+    });
+    const slots = plan.map((p) => p.slot);
+    if (joined) return slots;
+    await Promise.all(plan.map(({ slot, insert }) => slot.waitForPlugin(options.timeoutMs, insert.pluginId)));
+    const failed = plan.find(({ slot }) => slot.pluginError.value);
+    if (failed) {
+      const error = failed.slot.pluginError.value!;
+      throw new UAError(error, `insertPlugins(): ${failed.insert.pluginId} did not load into ${failed.slot.id}: ${error}`, { path: failed.slot.path });
+    }
+    return slots;
+  }
+
   /** True while a {@link transaction} is open, of either kind. */
   get batching(): boolean {
-    return this.openTransaction !== undefined;
+    return this.transactionMode !== undefined;
   }
 
   /** The kind of {@link transaction} open now, or `undefined` outside one. */
   get transactionMode(): TransactionMode | undefined {
-    return this.openTransaction;
+    return this.client.openTransactions.get(this.uid);
   }
 
   /**
@@ -920,7 +1120,7 @@ export class Session extends Node {
     }
     if (!playlistUid) throw new UAError('invalid_response', `insert_clip made ${uid}, but its playlist is not known`, { path: `${this.path}/insert_clip` });
     const clips = this.playlists.member(playlistUid).clips;
-    if (this.openTransaction === 'batch') return clips.member(uid);
+    if (this.transactionMode === 'batch') return clips.member(uid);
     await clips.load();
     await settle(() => clips.byId(uid) !== undefined, 'insert clip', {
       path: `${this.path}/playlists/${playlistUid}/clips`,
@@ -1325,6 +1525,8 @@ export class Session extends Node {
     try {
       await this.wire.post('/renders/new', body);
       const render = new Render(this.client, `/renders/${uid}`);
+      // Follow it before it starts, so done() knows how a short one ended (fact 44).
+      await render.follow();
       await this.wire.post('/renders/start', { uid });
       // LUNA has already applied `running` by the time start answers, so read rather than
       // wait a frame for the push (fact 44).
@@ -1336,29 +1538,60 @@ export class Session extends Node {
   }
 
   /**
-   * LUNA's own export (`export_session`): the main bus over the timeline selection, or
-   * `range`, to the session's export folder. The reply carries the path it wrote.
+   * LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
+   * 320 kbit/s VBR), into the package's `Exported Files` folder, named
+   * `<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
+   * that path. LUNA takes no range, format, sample rate or bitrate here, so a `range` rejects
+   * with `Luna.Unsupported`: for a range, or a path of your own, use {@link bounceMain}, which
+   * writes a WAV.
    *
-   * The render is already running when this resolves, so a very short offline export can
-   * finish and be dropped before anything observes it; `render.done()` then rejects with
-   * `removed` although the file was written (fact 44).
-   *
-   * @example const { render, file } = await session.exportMain({ name: 'Rough mix' });
+   * @example
+   * const { render, file } = await session.exportMain({ name: 'Rough mix' });
+   * await render.done();
    */
   async exportMain(options: ExportOptions = {}): Promise<{ render: Render; file: string | undefined }> {
-    const restore = await this.selectRange(options.range);
-    try {
-      const body: Record<string, unknown> = { session_uid: this.uid, realtime: options.realTime === true };
-      if (options.name !== undefined) body['bounce_name'] = options.name;
-      const reply = (await this.post('export_session', body)) as { render_uid?: string; file?: string } | null;
-      const uid = reply?.render_uid;
-      if (typeof uid !== 'string' || !uid) throw new UAError('no_effect', 'exportMain(): LUNA answered without a render_uid', { path: this.path });
-      const render = new Render(this.client, `/renders/${uid}`);
-      await render.reload({ children: false, flatvalue: true, commands: false }).catch(() => undefined);
-      return { render, file: typeof reply.file === 'string' ? reply.file : undefined };
-    } finally {
-      await restore();
+    if (options.range) throw new Unsupported("exportMain(): LUNA's export renders the whole session and ignores a range (fact 252); use session.bounceMain({ range, outputPath })");
+    const body: Record<string, unknown> = { session_uid: this.uid, realtime: options.realTime === true };
+    if (options.name !== undefined) body['bounce_name'] = options.name;
+    const reply = (await this.post('export_session', body)) as { render_uid?: string; file?: string } | null;
+    const uid = reply?.render_uid;
+    if (typeof uid !== 'string' || !uid) throw new UAError('no_effect', 'exportMain(): LUNA answered without a render_uid', { path: this.path });
+    const render = new Render(this.client, `/renders/${uid}`);
+    await render.follow();
+    await render.reload({ children: false, flatvalue: true, commands: false }).catch(() => undefined);
+    return { render, file: typeof reply.file === 'string' ? reply.file : undefined };
+  }
+
+  /**
+   * Render the main bus to a WAV file at `outputPath`, over `range` when given (LUNA honours a
+   * bounce's range exactly), restoring the user's selection afterwards. The file is 32-bit
+   * float at the engine's sample rate with the main bus's channels; LUNA takes no format,
+   * sample rate or bit depth (fact 252), so convert in the Add On for anything else. Resolves
+   * once the render has started; `render.done()` resolves when it completes, however short.
+   *
+   * @example
+   * const { render, file } = await session.bounceMain({
+   *   outputPath: '/Users/me/Music/Exports/01 - Intro.wav',
+   *   range: { startTick: marker.location.value!, stopTick: next.location.value! },
+   * });
+   * await render.done();
+   */
+  async bounceMain(options: BounceMainOptions): Promise<{ render: Render; file: string }> {
+    const path = options.outputPath;
+    if (typeof path !== 'string' || !(path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path))) {
+      throw new UAError('out_of_range', `bounceMain(): outputPath must be an absolute path, not ${JSON.stringify(path)}`, { path: this.path });
     }
+    await this.buses.load();
+    const main = this.master;
+    if (!main) throw new UAError('unavailable', 'bounceMain(): the session has no main bus', { path: this.path });
+    const { render } = await this.bounce({
+      channelUids: [main.id],
+      outputPaths: [path],
+      name: options.name ?? 'Main',
+      ...(options.realTime !== undefined ? { realTime: options.realTime } : {}),
+      ...(options.range ? { range: options.range } : {}),
+    });
+    return { render, file: path };
   }
 
   /**

@@ -1,7 +1,9 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, posix, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, posix, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { vendorBundle } from './new';
-import { flagString, readManifest, type Args } from './util';
+import { probe } from './probe';
+import { flagString, parseArgs, readManifest, type Args, type ManifestEntry } from './util';
 import { createZip, type ZipEntry } from './zip';
 
 /** Top-level entries of the Add On folder that never ship in a `.lunaaddon`. */
@@ -137,6 +139,67 @@ export function checkPageReferences(dir: string, pages: string[], packed: Set<st
 }
 
 /**
+ * Every Add On needs a `screenshot`: a manifest path, resolved like `html`, to a picture of it
+ * for its listing. One that is missing is made with `ua-builder probe --mock --screenshot` (the
+ * page on the mock engine, in headless Chrome) and, when the manifest names none, written as
+ * `screenshot.png` (`screenshot-<id>.png` in the `add_ons` shape) and added to `manifest.json`.
+ * Returns the paths it made, whether it changed the folder, a manifest error for a `screenshot`
+ * that is not a path inside the folder, and a warning for each Add On it could not give one
+ * (no Chrome, as on most build machines, or a page that does not load on the mock engine): that
+ * Add On is still packed, without a screenshot.
+ */
+export async function ensureScreenshots(dir: string, addOns: ManifestEntry[]): Promise<{ made: string[]; changed: boolean; errors: string[]; warnings: string[] }> {
+  const path = join(dir, 'manifest.json');
+  const raw = JSON.parse(readFileSync(path, 'utf8')) as ManifestEntry & { add_ons?: ManifestEntry[] };
+  const rawEntries = Array.isArray(raw.add_ons) ? raw.add_ons : [raw];
+  const made: string[] = [];
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  let named = false;
+  for (const [i, e] of addOns.entries()) {
+    const where = `entry ${i} (${e.id})`;
+    if (e['screenshot'] !== undefined && (typeof e['screenshot'] !== 'string' || !e['screenshot'])) {
+      errors.push(`${where}: "screenshot" must be a path to an image`);
+      continue;
+    }
+    const rel = (e['screenshot'] as string | undefined) ?? (Array.isArray(raw.add_ons) ? `screenshot-${e.id}.png` : 'screenshot.png');
+    if (isAbsolute(rel) || !resolve(dir, rel).startsWith(resolve(dir) + sep)) {
+      errors.push(`${where}: "screenshot" must be a path inside the Add On folder, not ${JSON.stringify(rel)}`);
+      continue;
+    }
+    if (!existsSync(join(dir, rel))) {
+      const page = e.html ? pathToFileURL(join(dir, e.html.split(/[?#]/)[0]!)).href : e.url!;
+      // probe prints its --expr result on stdout; pack only wants the file.
+      const log = console.log;
+      console.log = () => {};
+      let code: number;
+      try {
+        code = await probe(parseArgs([page, '--mock', '--screenshot', join(dir, rel), '--expr', 'null']));
+      } catch {
+        code = 1;
+      } finally {
+        console.log = log;
+      }
+      if (code !== 0 || !existsSync(join(dir, rel))) {
+        warnings.push(`${where}: no screenshot, and one could not be made (it needs Chrome, and the page to load on the mock engine). Packed without one; add a picture of the Add On to the folder and name it in manifest.json, for example "screenshot": "screenshot.png"`);
+        continue;
+      }
+      made.push(rel);
+    }
+    if (e['screenshot'] === undefined) {
+      rawEntries[i]!['screenshot'] = rel;
+      named = true;
+    }
+  }
+  if (named && !errors.length) {
+    const text = readFileSync(path, 'utf8');
+    const indent = /\n([ \t]+)"/.exec(text)?.[1] ?? 2;
+    writeFileSync(path, `${JSON.stringify(raw, null, indent)}\n`);
+  }
+  return { made, changed: made.length > 0 || named, errors, warnings };
+}
+
+/**
  * Validate the manifest, refresh the vendored SDK bundle if the Add On carries one, and zip
  * the folder into a `.lunaaddon` file for distribution: a zip holding the Add On folder
  * (`<folder>/manifest.json`), the same as zipping it in the Finder or Explorer and renaming
@@ -144,6 +207,7 @@ export function checkPageReferences(dir: string, pages: string[], packed: Set<st
  * folder. Dotfiles and OS metadata files are left out at every depth (see {@link isJunk}), and
  * so are sources, source maps and build configs (see {@link isBuildOnly}; `--source-maps`
  * keeps the maps). Refuses when a page loads a script or stylesheet the zip would not hold.
+ * Makes a missing screenshot, and warns when it cannot (see {@link ensureScreenshots}).
  */
 export async function pack(args: Args): Promise<number> {
   const dir = resolve(args.positional[0] ?? process.cwd());
@@ -164,9 +228,16 @@ export async function pack(args: Args): Promise<number> {
     console.error(`Not packed; the Add On would not load:\n  - ${errors.join('\n  - ')}`);
     return 1;
   }
+  const shots = await ensureScreenshots(dir, addOns);
+  if (shots.errors.length) {
+    console.error(`Not packed; manifest.json is wrong:\n  - ${shots.errors.join('\n  - ')}`);
+    return 1;
+  }
+  for (const w of shots.warnings) console.warn(`warning: ${w}`);
   rmSync(out, { recursive: true, force: true });
-  writeFileSync(out, createZip(entries));
+  writeFileSync(out, createZip(shots.changed ? collect(dir, top, !!args.flags['source-maps']).entries : entries));
   console.log(`Packed ${addOns.length} Add On(s) -> ${out}`);
+  if (shots.made.length) console.log(`Made ${shots.made.join(', ')} with the page on the mock engine, named in manifest.json as "screenshot". Replace it with your own picture any time, or delete it to make a fresh one`);
   if (skipped) console.log(`Left out ${skipped} dotfile(s) and OS metadata file(s)`);
   if (buildOnly.length) {
     const shown = buildOnly.slice(0, 6).join(', ') + (buildOnly.length > 6 ? `, and ${buildOnly.length - 6} more` : '');

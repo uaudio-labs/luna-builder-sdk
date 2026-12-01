@@ -852,7 +852,9 @@ describe('examples/jobs.html', () => {
     const uid = engine.children('/renders')[0]!;
     engine.finishRender(uid, { state: 'completed' });
     await page.waitFor(() => page.all('#jobs tr')[0]!.children[4]!.textContent?.startsWith('file:') === true, 'the exported path');
-    expect(page.all('#jobs tr')[0]!.children[4]!.textContent).toContain('Rough mix - MAIN.wav');
+    // LUNA names the file after the session, not the render (fact 252).
+    expect(page.all('#jobs tr')[0]!.children[4]!.textContent).toContain('/Exported Files/');
+    expect(page.all('#jobs tr')[0]!.children[4]!.textContent).toContain(' - Main Output.wav');
     page.close();
   });
 

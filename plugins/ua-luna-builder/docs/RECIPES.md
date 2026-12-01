@@ -154,7 +154,7 @@ Pointers for an agent that wants the shortest path. The API reference is `docs/a
 | 8 Sends | `channel.outputs` (`assign`/`unassign`/`retarget`/`moveTo`), `output.controls`, `output.meter`; `examples/sends.html` |
 | 9 Scenes | `channel.controls`, `effect.controls`, `session.transaction`, browser `localStorage` |
 | 10 Report | every read-only surface, plus `luna.renders`; the `check-*.mjs` scripts are the model |
-| 11 Stems | `session.bounce`, `session.exportMain`, `render.progress`, `render.done`, `render.abort`; `examples/jobs.html` |
+| 11 Stems | `session.bounce`, `session.bounceMain`, `session.exportMain`, `render.progress`, `render.done`, `render.abort`; `examples/jobs.html` |
 | 12 Preset picker | `luna.presets.selection` (`search`, `tags`, `matchAnyTag`, `presets`, `recommendations`, `groups`, `recommendationError`), `luna.assistant.enabled`, `slot.loadPreset`, `slot.presetUid`; `examples/presets.html`, facts 120-122 |
 | 13 MIDI monitor | `Luna.MidiInput` (`listen`, `onNote`, `onControlChange`, `onSysEx`, `onGap`; never Web MIDI), `luna.midiDevices` (`watch`, `onChange`, `inputPort`), `Luna.MockEngine.receiveMidi`; `examples/midi-input.html`, fact 125 |
 

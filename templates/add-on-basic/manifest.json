@@ -13,6 +13,7 @@
     "target": "__TARGET__",
     "floating": __FLOATING__,
     "show_with_session": __SHOW_WITH_SESSION__,
+    "unload_on_close": true,
     "width": __WIDTH__,
     "height": __HEIGHT__
 }

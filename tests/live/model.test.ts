@@ -2,7 +2,8 @@
  * Live lane for the domain model. Needs LUNA on 4718 with a session open.
  * Read-mostly: the writes toggle a track's mute, add and delete a marker, turn an audio
  * track's input monitor on for as long as it takes to read it back, and move the play start
- * and loop marks while stopped; each is restored.
+ * and loop marks while stopped; each is restored. The focused channel check moves the main
+ * context's focus to the master bus and clears the track selection, then restores both.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Luna } from '../../src/index';
@@ -155,5 +156,23 @@ describe.skipIf(!live)('live: model', () => {
     await track.mute.real.set(before);
     await new Promise((r) => setTimeout(r, 300));
     expect(track.mute.on).toBe(before);
+  });
+  it('focuses a bus and keeps the focus when the selection is cleared (fact 248)', async () => {
+    const ctx = session.context;
+    const master = session.master!;
+    const saved = ctx.snapshot();
+    try {
+      await ctx.lastSelectedTrack.set(master.id);
+      await Luna.settle(() => session.focusedChannel.value === master, 'focus the master bus');
+      expect(session.focusedChannel.value).toBe(master);
+      await ctx.selectionTracks.set(null);
+      await new Promise((r) => setTimeout(r, 300));
+      const fresh = await luna.raw.get(`${ctx.path}/last_selected_track`);
+      console.info('[live] last_selected_track after clearing the selection =', JSON.stringify(fresh));
+      expect(ctx.lastSelectedTrack.value).toBe(master.id);
+      expect(session.focusedChannel.value).toBe(master);
+    } finally {
+      await ctx.restore(saved);
+    }
   });
 });

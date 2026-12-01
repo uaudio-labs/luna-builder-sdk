@@ -11,7 +11,7 @@
 | <a id="bypasscontrol"></a> `bypassControl` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | Name of the control that carries the IN/OUT state, or `null` if the plugin has none. | - |
 | <a id="bypasscontrolactivelow"></a> `bypassControlActiveLow` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean` \| `null`\> | Polarity of [bypassControl](#bypasscontrol): true when a nonzero value means IN; false or `null` when zero means IN. | - |
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
-| <a id="controls"></a> `controls` | `readonly` | [`Controls`](Controls.md) | Every child of the slot's `controls` folder, including parameters a cleared plugin left behind (fact 86). Prefer [params](#params). | - |
+| <a id="controls"></a> `controls` | `readonly` | [`Controls`](Controls.md) | Every child of the slot's `controls` folder, including parameters a cleared plugin left behind (fact 86). Prefer [params](#params). Once loaded, the folder is read again whenever the slot's plugin changes (a load, a clear, an undo or redo of either), because LUNA does not push every parameter change those make (fact 250). | - |
 | <a id="editoropen"></a> `editorOpen` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean` \| `undefined`\> | True while LUNA has this plugin's editor window open, whoever opened it (fact 126). `undefined` until known and on a LUNA that does not report editor windows. Follows LUNA after `session.ready()`. | - |
 | <a id="enabled"></a> `enabled` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | Reported by the engine; not the bypass state. See [in](#in). | - |
 | <a id="frozen"></a> `frozen` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
@@ -560,6 +560,11 @@ slot is the proof: an unknown or unusable plugin rejects with the slot's
 `plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
 to resolve on the reply alone.
 
+Inside a batch [Session.transaction](Session.md#transaction) it resolves on the reply: LUNA holds the slot's
+pushes until the commit (fact 74), so waiting there could only time out. Wait after the
+commit with [waitForPlugin](#waitforplugin), or use [Session.insertPlugins](Session.md#insertplugins), which does. `wait:
+true` inside a batch rejects with `unavailable` before anything is sent.
+
 A preset can ride in the same call: `presetUid` (from [Presets.find](Presets.md#find)) makes LUNA
 load that preset onto the effect — state and identity, which is what the preset browser
 keys on — while `presetName` alone only labels the effect (fact 99).
@@ -569,24 +574,27 @@ keys on — while `presetName` alone only labels the effect (fact 99).
 | Parameter | Type |
 | ------ | ------ |
 | `pluginId` | `string` |
-| `options` | \{ `pluginName?`: `string`; `presetName?`: `string`; `presetUid?`: `string`; `timeoutMs?`: `number`; `wait?`: `boolean`; \} |
-| `options.pluginName?` | `string` |
-| `options.presetName?` | `string` |
-| `options.presetUid?` | `string` |
-| `options.timeoutMs?` | `number` |
-| `options.wait?` | `boolean` |
+| `options` | [`SetPluginOptions`](../interfaces/SetPluginOptions.md) |
 
 #### Returns
 
 `Promise`\<`unknown`\>
 
-#### Example
+#### Examples
 
 ```ts
 await slot.setPlugin('com.uaudio.uadx.1176');
 slot.loaded.value; // true
 const preset = await luna.presets.find('uaudio_qi', '4-Band EQ');
 await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
+```
+
+```ts
+// Several slots as one undo step: insert inside the batch, wait after the commit.
+await session.transaction('Add EQs', async () => {
+  for (const s of slots) await s.setPlugin('uaudio_qi');
+});
+await Promise.all(slots.map((s) => s.waitForPlugin(10_000, 'uaudio_qi')));
 ```
 
 ***

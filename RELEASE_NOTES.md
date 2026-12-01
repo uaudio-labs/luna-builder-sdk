@@ -3,6 +3,43 @@
 What changed in each release of `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin
 it carries, in brief. `CHANGELOG.md` has the detail.
 
+## 3.1.2 Update 2 — 2026-12-01
+
+- **Breaking:** Add Ons made with `ua-builder new` declare `"unload_on_close": true`, so a
+  closed Add On loses its page state; keep what must survive in storage, or set it to `false`
+  (see `CHANGELOG.md`).
+- **Breaking:** `session.exportMain()` rejects a `range`, which LUNA's export never honoured;
+  use the new `session.bounceMain({ range, outputPath })` to render a range of the main bus to
+  a WAV (see `CHANGELOG.md`).
+- **Breaking:** `luna.sessions.focusedUid` is `null` instead of 32 zeros when no session is
+  open, and is typed `string | null` (see `CHANGELOG.md`).
+- `session.context.reveal(tick)` scrolls LUNA's timeline to a position, for marker and
+  section navigators.
+- Every Add On can carry a screenshot for its listing: `ua-builder pack` makes one for you
+  and adds it to `manifest.json`.
+- `session.focusedChannel` is the track or bus LUNA has focused, or `undefined` when none:
+  no fallback to another channel, unlike `session.focusedTrack`.
+- `session.insertPlugins()` loads plugins on several channels as one undo step and waits until
+  all have loaded; `track.insert()` takes options.
+- `track.insert()` and `slot.setPlugin()` no longer time out inside a batch transaction.
+- A transaction is aborted when its page goes away, and `session.abortTransaction()` recovers
+  one another client left open.
+- `session.undo()` right after a control write undoes that write, `undo()`/`redo()` resolve
+  with the restored values already in the model, and `session.undoUid` names the newest entry.
+- A slot's `params` follow undo and redo of a plugin load.
+- `clip.sourceRangeAt()` tells a trim tool how far a clip can grow; `clip.trim()` says why
+  LUNA refused a trim.
+- `render.done()` resolves for short renders instead of rejecting with `removed`.
+- `context.selectionGrouping`, `track.inputError`, `track.midiInputError` and
+  `track.midiInputSource` are typed.
+- A cleared selection reads `null` instead of the string `"null"`.
+- A page no longer freezes when a large session closes or another loads over it, and
+  `sessions.focused` follows a session loaded over the focused one.
+- `luna.settled()` no longer waits 20 s or more after `luna.plugins.load()`.
+- `ua-builder pack` and `install` accept an `html` with a query string, so two Add Ons in one
+  manifest can share a page.
+- The docs explain that a prop's `value` moves before its `onChange` listeners run.
+
 ## 3.1.2 Update 1 — 2026-11-24
 
 - **Breaking:** `track.duplicate()` resolves to the new `Luna.Track` instead of LUNA's reply;

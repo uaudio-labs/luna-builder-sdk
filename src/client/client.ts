@@ -67,6 +67,11 @@ export class Client {
   /** API keys and tokens in the OS credential store, scoped to this Add On (page memory outside LUNA). */
   readonly secrets: Secrets;
 
+  /**
+   * @internal Transactions this client has open, by session uid. Every {@link Session} for a
+   * uid shares it, so a slot or a track can tell it is inside a batch (fact 74).
+   */
+  readonly openTransactions = new Map<string, 'batch' | 'continuous'>();
   private readonly statusCell: Cell<PortStatus>;
   private readonly statusUnsub: Unsubscribe;
 

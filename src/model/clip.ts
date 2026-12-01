@@ -25,6 +25,7 @@ import { MidiClip } from './midi';
 import { Disposed, UAError } from '../wire/errors';
 import { Node } from './node';
 import { midiByte, requireTick, settle } from './settle';
+import type { Musical } from './musical';
 import type { TransactionMode } from './session';
 
 export type ClipType = 'audio' | 'video' | 'midi';
@@ -110,9 +111,14 @@ export class Clip extends Node {
   readonly start: Prop<number>;
   /** Timeline end, ticks. */
   readonly stop: Prop<number>;
-  /** Offset into the source file, nanoseconds. */
+  /**
+   * Where the clip's audio starts in its source file, nanoseconds: the source position heard at
+   * {@link start}. A trim, or a Clear or split that cuts the clip's start, moves it with the
+   * edge (fact 77). Between `start` and `stop` the mapping is linear in time only for a clip
+   * without warp markers; use {@link sourceRangeAt} for any other position.
+   */
   readonly sourceStart: Prop<number>;
-  /** End offset into the source file, nanoseconds. */
+  /** Where the clip's audio ends in its source file, nanoseconds: the source position at {@link stop}. */
   readonly sourceStop: Prop<number>;
   /** Uid of the source audio file under the session's workspace `audio` folder. */
   readonly sourceUid: Prop<string>;
@@ -146,6 +152,8 @@ export class Clip extends Node {
     private readonly transactionMode?: () => TransactionMode | undefined,
     /** @internal The playlist's clip list, to hand back the clips a copy or split makes. */
     private readonly siblings?: () => Collection<Clip>,
+    /** @internal The session's tempo map, for {@link sourceRangeAt}. */
+    private readonly musical?: () => Musical,
   ) {
     super(client, path);
     this.uid = this.prop<string>('uid');
@@ -299,14 +307,24 @@ export class Clip extends Node {
   }
 
   /**
-   * Set new timeline bounds (ticks). With `split`, cut the clip instead of trimming it; with
+   * Set new timeline bounds (ticks), shorter or longer at either edge, as one undo step. The
+   * source offsets move with the edges. With `split`, cut the clip instead of trimming it; with
    * `stretch`, time-compress or expand the content to fit rather than revealing or hiding
    * source audio.
    *
+   * LUNA refuses the whole trim with `uasrv.invalid_value`, changing nothing, when an audio
+   * clip would need audio before the start or past the end of its source file, or when start is
+   * not before stop (fact 77). Check first with {@link sourceRangeAt} and the source's length.
    * `trim_clip` is a command of the **edit context**, not of the session.
    *
    * @example
    * await clip.trim(clip.start.value!, clip.stop.value! - Luna.QUARTER_NOTE);
+   *
+   * @example
+   * // Grow the start by a beat only if the file has audio there.
+   * const start = clip.start.value! - Luna.QUARTER_NOTE;
+   * const { sourceStartNs } = await clip.sourceRangeAt(start, clip.stop.value!);
+   * if (sourceStartNs >= 0) await clip.trim(start, clip.stop.value!);
    */
   async trim(startTick: number, stopTick: number, options: { split?: boolean; stretch?: boolean } = {}): Promise<unknown> {
     this.assertLive();
@@ -317,8 +335,14 @@ export class Clip extends Node {
     try {
       reply = await this.wire.post(`/sessions/${this.sessionUid}/contexts/main/commands/trim_clip`, payload);
     } catch (err) {
+      const code = (err as { code?: string }).code;
+      // LUNA says only `invalid_value` when it refuses a trim (fact 77): name the likely cause.
+      if (code === 'uasrv.invalid_value') {
+        const why = startTick >= stopTick ? 'start must be before stop' : 'the new bounds need audio outside the source file (check with clip.sourceRangeAt())';
+        throw new UAError(code, `trim(): LUNA refused the trim: ${why}`, { path: this.path });
+      }
       // Older builds carry `trim_clip` on the session instead of on the edit context (fact 77).
-      if ((err as { code?: string }).code !== 'uasrv.invalid_object') throw err;
+      if (code !== 'uasrv.invalid_object') throw err;
       reply = await this.sessionPost('trim_clip', { clip_uid: this.id, context_type: 'main', start: startTick, stop: stopTick, ...(options.split !== undefined ? { split: options.split } : {}) });
     }
     // A split leaves this clip on one side of the cut, so only a plain trim has bounds to wait for (fact 71).
@@ -326,6 +350,52 @@ export class Clip extends Node {
       await settle(() => this.start.value === startTick && this.stop.value === stopTick, 'trim clip', { ...this.settleOptions(), refresh: () => this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }) });
     }
     return reply;
+  }
+
+  /**
+   * The source-file range, in nanoseconds, that this clip would play between two timeline
+   * positions, as LUNA maps them for a trim (fact 77). The positions may lie outside the clip:
+   * the mapping carries on past its edges, so a trim tool can see how far the clip can grow
+   * before it runs out of audio (`sourceStartNs < 0`, or `sourceStopNs` past the source's
+   * `length`). It follows the clip's warp markers, through time, between `start` and `stop`
+   * and the markers; for a clip whose length follows ticks across a tempo change, LUNA maps in
+   * ticks and the answer is close rather than exact. Audio and video clips only; others reject
+   * with `unavailable`. Loads the warp markers and the tempo map on first use.
+   *
+   * @example
+   * const source = session.sources!.byId(clip.sourceUid.value!)!;
+   * const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(clip.start.value! - Luna.WHOLE_NOTE, clip.stop.value!);
+   * const canGrow = sourceStartNs >= 0 && sourceStopNs <= source.length.value!;
+   */
+  async sourceRangeAt(startTick: number, stopTick: number): Promise<{ sourceStartNs: number; sourceStopNs: number }> {
+    this.assertLive();
+    requireTick(startTick, 'startTick');
+    requireTick(stopTick, 'stopTick');
+    const type = this.clipType.value;
+    if (type !== 'audio' && type !== 'video') throw new UAError('unavailable', `sourceRangeAt(): a ${type ?? 'not yet loaded'} clip has no source time`, { path: this.path });
+    const musical = this.musical?.();
+    if (!musical) throw new UAError('unavailable', 'sourceRangeAt(): this clip was not reached through a session', { path: this.path });
+    await Promise.all([musical.ready(), this.warps.load()]);
+    const [start, stop, sourceStart, sourceStop] = [this.start.value, this.stop.value, this.sourceStart.value, this.sourceStop.value];
+    if (start === undefined || stop === undefined || sourceStart === undefined || sourceStop === undefined) throw new UAError('unavailable', 'sourceRangeAt(): the clip is not loaded', { path: this.path });
+    const t = musical.timeline;
+    // As LUNA flattens a clip's warps: its start and stop pinned to its source offsets, and
+    // each marker (clip-relative ticks) pinned to its own source position.
+    const points = new Map<number, number>([[start, sourceStart], [stop, sourceStop]]);
+    for (const w of this.warps.markers) if (!points.has(start + w.start)) points.set(start + w.start, w.sourceStart);
+    const line = [...points].map(([tick, ns]) => ({ s: t.seconds(tick), ns })).sort((a, b) => a.s - b.s);
+    const at = (tick: number): number => {
+      const s = t.seconds(tick);
+      // The segment holding `s`; past either end, the end segment carries on.
+      let i = line.findIndex((p) => p.s >= s);
+      if (i === -1) i = line.length - 1;
+      else if (i === 0) i = 1;
+      const a = line[i - 1]!;
+      const b = line[i]!;
+      if (b.s === a.s) return a.ns;
+      return Math.round(a.ns + ((s - a.s) * (b.ns - a.ns)) / (b.s - a.s));
+    };
+    return { sourceStartNs: at(startTick), sourceStopNs: at(stopTick) };
   }
 
   /**

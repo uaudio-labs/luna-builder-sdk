@@ -128,6 +128,7 @@
 | [AudioInput](interfaces/AudioInput.md) | A device input a track can record from, as [Client.audioInputs](classes/Client.md#audioinputs) lists it. |
 | [AutoGainStartOptions](interfaces/AutoGainStartOptions.md) | Options for [AutoGain.start](classes/AutoGain.md#start). |
 | [BarBeat](interfaces/BarBeat.md) | A bar|beat position as the engine reports it in `location.bar_beat`, and as `timeline.barBeat()` returns it. `tick` is in **engine** ticks (the remainder within the beat), not display ticks; [formatBarBeat](functions/formatBarBeat.md) does the conversion. |
+| [BounceMainOptions](interfaces/BounceMainOptions.md) | Options for [Session.bounceMain](classes/Session.md#bouncemain). |
 | [BounceOptions](interfaces/BounceOptions.md) | - |
 | [Breakpoint](interfaces/Breakpoint.md) | - |
 | [ChordAnalysisResult](interfaces/ChordAnalysisResult.md) | `analysis/chord`: what chord detection found in the source (fact 207). |
@@ -163,6 +164,8 @@
 | [ImportedFile](interfaces/ImportedFile.md) | A MIDI or video file copied into a session's package by [Session.importPath](classes/Session.md#importpath). Only the file is added: no track or clip is made (fact 163). A MIDI file is filed in the package's `midi` folder, a video file, with its extension, in `video`. |
 | [ImportPathOptions](interfaces/ImportPathOptions.md) | - |
 | [InsertClipOptions](interfaces/InsertClipOptions.md) | - |
+| [InsertOptions](interfaces/InsertOptions.md) | Options for [Channel.insert](classes/Channel.md#insert): a slot, and the plugin options of [Effect.setPlugin](classes/Effect.md#setplugin). |
+| [InsertPluginsOptions](interfaces/InsertPluginsOptions.md) | Options for [Session.insertPlugins](classes/Session.md#insertplugins). |
 | [InstrumentAnalysisResult](interfaces/InstrumentAnalysisResult.md) | `analysis/instrument` (fact 207). |
 | [JobCriteria](interfaces/JobCriteria.md) | What a launch is matched on (fact 201). |
 | [JobResult](interfaces/JobResult.md) | How a job that did what it was asked ended. |
@@ -203,6 +206,7 @@
 | [ParsedChord](interfaces/ParsedChord.md) | A chord name split the way LUNA spells chords: root, type suffix, slash bass. |
 | [PathDrop](interfaces/PathDrop.md) | Where a native drag is, in page pixels, and the absolute paths it carries. |
 | [PathDropHandlers](interfaces/PathDropHandlers.md) | - |
+| [PluginInsert](interfaces/PluginInsert.md) | One plugin for [Session.insertPlugins](classes/Session.md#insertplugins). |
 | [PluginManifest](interfaces/PluginManifest.md) | - |
 | [PluginQueryOptions](interfaces/PluginQueryOptions.md) | - |
 | [PluginRequirement](interfaces/PluginRequirement.md) | One entry of an Add On manifest's `requires_plugins`, as LUNA reports it on [AddOn.requiresPlugins](classes/AddOn.md#requiresplugins) (fact 148). It is met when any of `plugin_id` is installed at `min_version` or later (any version when `''`). One plugin has a different id per format (AU, VST3, ...), so list each. `name` is what LUNA shows, since a plugin that is not installed has no name to look up. Unless `optional`, LUNA will not open the Add On while it is unmet. |
@@ -229,6 +233,7 @@
 | [SendMidiTrackTarget](interfaces/SendMidiTrackTarget.md) | A track entry for [SendMidi.sendNoteToTracks](classes/SendMidi.md#sendnotetotracks). |
 | [SessionPackageRow](interfaces/SessionPackageRow.md) | - |
 | [SetPageOptions](interfaces/SetPageOptions.md) | Options for [Gui.setPage](classes/Gui.md#setpage). |
+| [SetPluginOptions](interfaces/SetPluginOptions.md) | Options for [Effect.setPlugin](classes/Effect.md#setplugin) and [Channel.insert](classes/Channel.md#insert). |
 | [SettleOptions](interfaces/SettleOptions.md) | - |
 | [SetWarpOptions](interfaces/SetWarpOptions.md) | Options for [Warps.set](classes/Warps.md#set). |
 | [ShortcutsBinding](interfaces/ShortcutsBinding.md) | The listeners [bindShortcuts](functions/bindShortcuts.md) installed. |

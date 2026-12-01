@@ -7,6 +7,11 @@ import { pack } from '../../cli/pack';
 import { bundlePath, parseArgs } from '../../cli/util';
 import { fakeEngine, quietly, removeTemps, scaffold, temp } from '../helpers/cli';
 
+// pack makes a missing screenshot with `ua-builder probe`; stand in for it, so no Chrome is needed.
+vi.mock('../../cli/probe', () => ({
+  probe: async (args: { flags: Record<string, unknown> }) => (writeFileSync(String(args.flags['screenshot']), 'png'), 0),
+}));
+
 /** Run `run` with `cwd` as the current directory, where the default output goes. */
 async function inDir<T>(cwd: string, run: () => Promise<T>): Promise<T> {
   const spy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);

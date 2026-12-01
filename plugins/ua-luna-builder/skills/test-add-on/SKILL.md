@@ -75,6 +75,11 @@ Make a test prove something:
   crossfades at edits and LUNA's split/trim on a move (docs/CLIPS.md §9). Setting a clip's
   property recompiles its lane; to imitate a state of LUNA's compiled clips, set the compiled
   clip's properties alone. `new Luna.MockEngine({ compiledClipFades: false })` has no fade data.
+- Transactions: `new Luna.MockEngine({ holdBatchPushes: true })` holds a session's pushes until
+  the commit, as LUNA does, so code that waits for a push inside `session.transaction()` fails
+  as it would live. `engine.transactions` lists begin/commit/abort.
+- Undo: a touched control write is one entry; `new Luna.MockEngine({ undoEntryDelayMs: 100 })`
+  records it as late as LUNA does (fact 251), and `engine.undoEntries(uid)` lists them.
 - Presets: `engine.addPreset(pluginId, name, { tags })`, `engine.addPresetTagGroup(pluginId,
   group, tags)`, `engine.setAssistantEnabled(true)` (off by default, as when UA Assistant is
   not connected), and `engine.setPresetRecommendations(pluginId, fn)` to script its answer.

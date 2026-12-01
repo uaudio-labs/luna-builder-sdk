@@ -242,13 +242,16 @@ export class Collection<T extends Node> implements List<T> {
     // A child announced by an `added` push carries no properties on native LUNA (fact 7),
     // so a member that appears after the folder was read has nothing in its cells. Fetch
     // it once, and hold its onChange until the read lands so no listener sees it empty.
-    // One that already has properties (the wasm engine sends them with the add, fact 13, and
-    // a folder read fills every member) shows at once.
+    // One that already has properties shows at once. One a read reply filled (a folder read,
+    // or the wasm engine's add, fact 13) is not read again: a second read of every member of a
+    // big folder is wasted, and one slow member held `settled()` (fact 244).
     if (this.loading) {
       for (const [name] of next) {
         const path = `${this.path}/${name}`;
         if (this.members.has(name) || this.fetched.has(path)) continue;
         this.fetched.add(path);
+        // Read by the folder read already: nothing to fetch, and nothing to hold.
+        if (this.client.store.wasRead(path)) continue;
         const hold = !this.client.store.hasProperties(path);
         const read = this.client.store.load(path, this.loadOptions).then(
           () => undefined,

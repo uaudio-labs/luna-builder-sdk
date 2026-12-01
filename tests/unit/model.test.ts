@@ -51,6 +51,19 @@ describe('Luna.Sessions', () => {
     expect(luna.sessions.focusedUid.value).toBe('s1');
   });
 
+  it('gives a session made after another closed a uid of its own, as LUNA does, so clients do not keep the old one', async () => {
+    const engine = new Luna.MockEngine();
+    const luna = await Luna.connect({ port_: engine.port() });
+    const first = await luna.sessions.create({ name: 'Song' });
+    await luna.sessions.close(first.uid);
+    await engine.settled();
+    const next = await luna.sessions.create({ name: 'Lessons' });
+    expect(next.uid).not.toBe(first.uid);
+    await engine.settled();
+    await luna.settled();
+    expect(luna.sessions.current()?.name.value).toBe('Lessons');
+  });
+
   it('tracks sessions closing', async () => {
     const { engine, luna } = await connected();
     const session = await luna.session();
