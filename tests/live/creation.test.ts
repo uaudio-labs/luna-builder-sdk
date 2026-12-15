@@ -86,6 +86,21 @@ describe.skipIf(!live)('live: creation verbs (fact 135)', () => {
     expect(copy.start.value).toBe(4 * W);
   });
 
+  it('LUNA stores a missing source span as 0..0, so insertClip refuses one (fact 264)', async () => {
+    const [track] = await session.newTrack({ name: 'SDK live no span', makeNameUnique: true });
+    made.push(track!);
+    await expect(session.insertClip({ trackUid: track!.id, sourceUid: source.id, startTick: 0, stopTick: W })).rejects.toMatchObject({ code: 'out_of_range' });
+    const lane = session.playlistFor(track!)!;
+    await lane.clips.load();
+    expect(lane.clips.items).toHaveLength(0);
+    // What the SDK used to send: LUNA makes the clip, with an empty span.
+    const reply = (await luna.raw.post(`${session.path}/insert_clip`, { session_uid: session.uid, track_uid: track!.id, source_uid: source.id, start: 0, stop: W })) as { uid?: string };
+    await Luna.settle(() => lane.clips.byId(String(reply.uid))?.sourceStop.value !== undefined, 'raw clip', { refresh: () => lane.clips.reload() });
+    const raw = lane.clips.byId(String(reply.uid))!;
+    expect(raw.sourceStart.value).toBe(0);
+    expect(raw.sourceStop.value).toBe(0);
+  });
+
   it('inside a batch, a new track and its clip are one undo entry and become the listed objects', async () => {
     let track: Luna.Track | undefined;
     let clip: Luna.Clip | undefined;
@@ -99,5 +114,26 @@ describe.skipIf(!live)('live: creation verbs (fact 135)', () => {
     expect(session.tracks.byId(track!.id)).toBe(track);
     expect(session.playlistFor(track!)?.clips.byId(clip!.id)).toBe(clip);
     expect(clip!.name.value).toBe('SDK live batch');
+  });
+
+  // Fact 258. Hangs LUNA 3.1.2 and earlier when a compile is pending; run it on a LUNA with the fix.
+  it('inside a batch, get_clip_info answers without compiled_clips, and the abort ends the batch', async () => {
+    let inBatch: Record<string, unknown> | null = null;
+    let trackId = '';
+    await expect(session.transaction('SDK live batch clip info', async () => {
+      const [track] = await session.newTrack({ name: 'SDK live batch info', makeNameUnique: true });
+      trackId = track!.id;
+      const clip = await session.insertClip({ trackUid: track!.id, sourceUid: source.id, startTick: 0, stopTick: W, sourceStartNs: 0, sourceStopNs: span() });
+      inBatch = (await luna.raw.post(`/sessions/${session.uid}/get_clip_info`, { session_uid: session.uid, clip_uid: clip.id })) as Record<string, unknown>;
+      throw new Error('abort on purpose');
+    })).rejects.toThrow('abort on purpose');
+    expect(inBatch!['track_uid']).toBe(trackId);
+    expect(inBatch!['playlist_uid']).toBeTruthy();
+    expect(inBatch).not.toHaveProperty('compiled_clips');
+    expect(session.batching).toBe(false);
+    // The aborted track is gone, and the session takes edits again.
+    expect(session.tracks.byId(trackId)).toBeUndefined();
+    const [after] = await session.newTrack({ name: 'SDK live after abort', makeNameUnique: true });
+    made.push(after!);
   });
 });

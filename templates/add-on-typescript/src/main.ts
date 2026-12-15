@@ -71,7 +71,7 @@ async function bindSession(): Promise<void> {
   $('stop').onclick = () => void t.stop();
 
   // Load each strip's controls once, then re-render on any change.
-  await Promise.all(session.visibleTracks.map((track) => Promise.all([track.loadStrip(), track.controls.load()])));
+  await Promise.all(session.visibleTracks.map((track) => track.loadStrip()));
   renderTracks();
   keep(session.tracks.onChange(renderTracks));
   for (const track of session.visibleTracks) {
@@ -100,7 +100,7 @@ async function connect(): Promise<void> {
   Luna.bindShortcuts(luna);
   await luna.sessions.ready();
   luna.sessions.focused.onChange(() => void bindSession());
-  luna.sessions.items.onChange(() => void bindSession());
+  luna.sessions.onChange(() => void bindSession());
   luna.status.onChange(() => {
     if (luna.status.value === 'disconnected') $('status').textContent = 'reconnecting...';
   });

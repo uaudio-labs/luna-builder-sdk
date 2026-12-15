@@ -12,6 +12,82 @@ async function connected(tracks: string[] = ['Vocal']) {
   return { engine, luna, session };
 }
 
+describe('Luna.Effect.setPlugin outcomes (fact 265)', () => {
+  async function slots() {
+    const engine = new Luna.MockEngine();
+    engine.addSession('abc', { tracks: [], name: 'Demo' });
+    engine.addTrack('abc', 'Mono', { name: 'Mono', stemFormat: 'mono' });
+    engine.addTrack('abc', 'Keys', { name: 'Keys', trackType: 'instrument', stemFormat: 'stereo' });
+    engine.addPlugin('com.appl.au.aufx_dely', { name: 'AUDelay' });
+    engine.addPlugin('com.appl.au.aufx_rvb2', { name: 'AUReverb2' });
+    engine.addPlugin('com.appl.au.aufx_mrev', { name: 'AUMatrixReverb', formats: [['stereo', 'stereo']] });
+    engine.addPlugin('com.appl.au.aumx_3dem', { name: 'AUSpatialMixer', formats: [['stereo', 'stereo']] });
+    engine.addPlugin('com.appl.au.aumu_dls ', { name: 'DLSMusicDevice', effectType: 'instrument' });
+    await engine.settled();
+    const luna = await Luna.connect({ port_: engine.port() });
+    const session = await luna.session();
+    await session.ready();
+    const mono = session.tracks.byId('Mono')!;
+    const keys = session.tracks.byId('Keys')!;
+    await Promise.all([mono.effects.load(), keys.effects.load()]);
+    return { engine, luna, fx: mono.effects.byId('effect_0')!, instrument: keys.effects.byId('instrument')! };
+  }
+
+  it('loads a plugin after one that failed, without clearing in between (HBH-36937)', async () => {
+    const { fx } = await slots();
+    await expect(fx.setPlugin('com.appl.au.aufx_mrev')).rejects.toMatchObject({ code: 'mixer.audio_unit_channel_format_mismatch' });
+    await fx.setPlugin('com.appl.au.aufx_dely');
+    expect(fx.loaded.value).toBe(true);
+    expect(fx.pluginError.value).toBe(null);
+  });
+
+  it('rejects a failing plugin over a loaded one, as on an empty slot (HBH-36947)', async () => {
+    const { fx } = await slots();
+    await fx.setPlugin('com.appl.au.aufx_dely');
+    // A swap that loads resolves on the new plugin's instance, not the one it replaced.
+    const first = fx.instanceId.value;
+    await fx.setPlugin('com.appl.au.aufx_rvb2');
+    expect(fx.instanceId.value).not.toBe(first);
+    expect(fx.loaded.value).toBe(true);
+    await expect(fx.setPlugin('com.appl.au.aufx_mrev')).rejects.toMatchObject({ code: 'mixer.audio_unit_channel_format_mismatch' });
+    // A second failure in a row repeats the same error and is still this load's own.
+    await expect(fx.setPlugin('com.appl.au.aumx_3dem')).rejects.toMatchObject({ code: 'mixer.audio_unit_channel_format_mismatch' });
+    await fx.setPlugin('com.appl.au.aufx_rvb2');
+    expect(fx.loaded.value).toBe(true);
+  });
+
+  it('leaves the slot empty when the plugin does not load (HBH-36818)', async () => {
+    const { engine, fx } = await slots();
+    await expect(fx.setPlugin('com.appl.au.aufx_mrev')).rejects.toMatchObject({ code: 'mixer.audio_unit_channel_format_mismatch' });
+    await engine.settled();
+    expect(fx.isEmpty).toBe(true);
+    expect(fx.pluginError.value).toBe(null);
+    // Without waiting, nothing is checked or cleared.
+    await fx.setPlugin('com.appl.au.aufx_mrev', { wait: false });
+    await engine.settled();
+    expect(fx.pluginId.value).toBe('com.appl.au.aufx_mrev');
+  });
+
+  it('refuses an effect in the instrument slot before sending (HBH-36940)', async () => {
+    const { engine, instrument } = await slots();
+    const sent = () => engine.requests.filter((r) => r.path === '/sessions/abc/set_inserts').length;
+    const before = sent();
+    await expect(instrument.setPlugin('com.appl.au.aufx_dely')).rejects.toMatchObject({ code: 'invalid_slot' });
+    expect(sent()).toBe(before);
+    await instrument.setPlugin('com.appl.au.aumu_dls ');
+    expect(instrument.loaded.value).toBe(true);
+  });
+
+  it('stores the catalog name with an instrument (HBH-36944)', async () => {
+    const { engine, instrument } = await slots();
+    await instrument.setPlugin('com.appl.au.aumu_dls ');
+    expect(instrument.pluginName.value).toBe('DLSMusicDevice');
+    await instrument.setPlugin('com.appl.au.aumu_dls ', { pluginName: 'My Synth' });
+    await engine.settled();
+    expect(instrument.pluginName.value).toBe('My Synth');
+  });
+});
+
 describe('Luna.Effect and Luna.Plugins', () => {
   it('lists slots, loads and clears a plugin through set_inserts', async () => {
     const { engine, luna, session } = await connected();
@@ -31,13 +107,13 @@ describe('Luna.Effect and Luna.Plugins', () => {
     expect(slot?.id).toBe('effect_0');
     await engine.settled();
     expect(slot!.pluginId.value).toBe('com.uaudio.uadx.1176');
-    // Loaded is the instance id; plugin_name can stay null, the catalog has the name (fact 86).
+    // Loaded is the instance id; the name comes from the catalog, sent as LUNA's own loads do (fact 265).
     expect(slot!.loaded.value).toBe(true);
-    expect(slot!.pluginName.value).toBe(null);
+    expect(slot!.pluginName.value).toBe('UA 1176');
     expect(luna.plugins.byId('com.uaudio.uadx.1176')?.name.value).toBe('UA 1176');
     expect(slot!.isEmpty).toBe(false);
     expect(track.loadedEffects.map((e) => e.id)).toEqual(['effect_0']);
-    expect(engine.requests.find((r) => r.path === '/sessions/abc/set_inserts')).toMatchObject({ data: { session_uid: 'abc', channel_uid: 'Vocal', inserts: [{ insert_type: 'effect_0', plugin_id: 'com.uaudio.uadx.1176' }] } });
+    expect(engine.requests.find((r) => r.path === '/sessions/abc/set_inserts')).toMatchObject({ data: { session_uid: 'abc', channel_uid: 'Vocal', inserts: [{ insert_type: 'effect_0', plugin_id: 'com.uaudio.uadx.1176', plugin_name: 'UA 1176' }] } });
 
     const second = await track.insert('com.appl.au.aufx_bpas');
     expect(second?.id).toBe('effect_1');
@@ -91,6 +167,112 @@ describe('Luna.Effect and Luna.Plugins', () => {
       await engine.settled();
       expect([raw(), slot.in.value]).toEqual([activeLow ? 0 : 1, false]);
     }
+  });
+
+  it('refuses setIn on a plugin with no bypass control, which LUNA would ignore (fact 255)', async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.appl.au.aufx_bpas'))!;
+    engine.setValue(slot.path, 'bypass_control', ''); // as an Apple AU reports it
+    await engine.settled();
+    const before = engine.requests.length;
+    await expect(slot.setIn(false)).rejects.toBeInstanceOf(Luna.Unsupported);
+    expect(engine.requests.slice(before).some((r) => r.path.endsWith('/set_inserts_in_out'))).toBe(false);
+    expect(slot.in.value).toBe(undefined);
+  });
+
+  it('sends setIn as before while a plugin with no bypass control reported is still loading', async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.appl.au.aufx_bpas'))!;
+    engine.setValue(slot.path, 'bypass_control', '');
+    engine.setValue(slot.path, 'external_sdk_instance_id', null); // not loaded yet (fact 86)
+    await engine.settled();
+    expect(slot.bypassed.value).toBe(undefined);
+    await slot.setIn(false);
+    expect(engine.requests.filter((r) => r.verb === 'post').at(-1)?.path).toBe('/sessions/abc/contexts/main/commands/set_inserts_in_out');
+  });
+
+  it('bypasses through power where a plugin has no bypass control', async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.appl.au.aufx_bpas'))!;
+    engine.setValue(slot.path, 'bypass_control', '');
+    await engine.settled();
+    expect(slot.bypassed.value).toBe(false);
+
+    await slot.setBypassed(true);
+    expect(engine.requests.filter((r) => r.verb === 'post').at(-1)).toMatchObject({ path: '/sessions/abc/contexts/main/commands/set_inserts_power', data: { channel_uid: 'Vocal', inserts: [slot.id], value: false } });
+    expect([slot.pluginPower.value, slot.bypassed.value]).toEqual([false, true]);
+
+    await slot.setBypassed(false);
+    expect([slot.pluginPower.value, slot.bypassed.value]).toEqual([true, false]);
+    expect(engine.requests.some((r) => r.path.endsWith('/set_inserts_in_out'))).toBe(false);
+  });
+
+  it('bypasses through IN/OUT where a plugin has a bypass control, and reads bypassed from it', async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.uaudio.uadx.1176'))!;
+    await slot.controls.load();
+    expect(slot.bypassed.value).toBe(false);
+
+    await slot.setBypassed(true);
+    await engine.settled();
+    expect(engine.requests.filter((r) => r.verb === 'post').at(-1)).toMatchObject({ path: '/sessions/abc/contexts/main/commands/set_inserts_in_out', data: { inserts: [slot.id], value: false } });
+    expect([slot.in.value, slot.bypassed.value, slot.pluginPower.value]).toEqual([false, true, true]);
+
+    // Power off alone is not bypass where IN/OUT exists: LUNA shows them apart.
+    await slot.setBypassed(false);
+    await engine.settled();
+    await slot.setPower(false);
+    expect(slot.bypassed.value).toBe(false);
+  });
+
+  it('reads an empty slot as neither, and refuses to bypass it', async () => {
+    const { session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = track.effectSlots[3]!;
+    expect(slot.bypassed.value).toBe(undefined);
+    await expect(slot.setIn(false)).rejects.toMatchObject({ code: 'empty_slot' });
+    await expect(slot.setBypassed(true)).rejects.toMatchObject({ code: 'empty_slot' });
+  });
+
+  it('sends setIn unchecked inside a batch, and refuses setBypassed there (fact 74)', async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.uaudio.uadx.1176'))!;
+    await session.transaction('Bypass', () => slot.setIn(false));
+    expect(engine.requests.some((r) => r.path.endsWith('/set_inserts_in_out'))).toBe(true);
+    await expect(session.transaction('Bypass', () => slot.setBypassed(true))).rejects.toMatchObject({ code: 'unavailable' });
+  });
+
+  it('shows the real value where a plugin leaves display empty (fact 256)', async () => {
+    const { engine, session } = await connected();
+    const track = session.tracks.byId('Vocal')!;
+    await track.effects.load();
+    const slot = (await track.insert('com.appl.au.aufx_bpas'))!;
+    await slot.controls.load();
+    const input = slot.controls.get('input');
+    expect(input.displayOrValue.value).toBe('0.0'); // the engine's own text wins
+    engine.setValue(input.path, 'string_value', '');
+    engine.setValue(input.path, 'real_value', 0.4567);
+    await engine.settled();
+    expect(input.displayOrValue.value).toBe('0.46');
+    engine.setValue(input.path, 'real_value', -12);
+    await engine.settled();
+    expect(input.displayOrValue.value).toBe('-12');
+    const bypass = slot.controls.get('bypass');
+    engine.setValue(bypass.path, 'string_value', ' ');
+    engine.setValue(bypass.path, 'real_value', true);
+    await engine.settled();
+    expect(bypass.displayOrValue.value).toBe('On');
   });
 
   it('starts a newly loaded plugin IN', async () => {
@@ -520,11 +702,16 @@ describe('Luna.Workspace and system nodes', () => {
     expect(sent).toEqual([{ name: 'Practice', session_package_uid: '7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7', session_type: 'standalone', standalone_id: 'com.example.practice' }]);
     expect(session.sessionPackageUid.value).toBe('7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
     const row = (await client.workspace.query()).find((r) => r.uid === '7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
-    expect(row).toMatchObject({ uid: '7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7', name: 'Practice', online: true, sessionType: 0 });
+    expect(row).toMatchObject({ uid: '7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7', name: 'Practice', online: true, sessionType: 7 });
     expect(engine.value('/workspace/sessions/7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7', 'directory_path')).toBe('/tmp/standalone/com.example.practice/Practice');
 
     await client.sessions.create({ name: 'Plain' });
     expect(sent[1]).toEqual({ name: 'Plain' });
+
+    // Opened again, the standalone package's row reports default (0), as on LUNA 3.1.3.
+    await client.sessions.open('7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
+    const reopened = (await client.workspace.query()).find((r) => r.uid === '7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
+    expect(reopened?.sessionType).toBe(0);
   });
 
   it('reopens an Add On\'s own session by its package uid, named from the workspace row', async () => {
@@ -796,7 +983,7 @@ describe('Luna.Markers, Luna.Context, Luna.Automation, MIDI, Luna.Gui, Luna.Jobs
     await luna.gui.main.reload();
     await luna.gui.openUrl('https://uaudio.com');
     await luna.gui.addOns.items[0]!.show();
-    expect(engine.requests.at(-1)).toMatchObject({ path: '/gui/show_add_on', data: { id: 'com.example.demo' } });
+    expect(engine.requests.find((r) => r.path === '/gui/show_add_on')).toMatchObject({ data: { id: 'com.example.demo' } });
 
     engine.nextDialogFiles = ['/tmp/a.wav', '/tmp/b.wav'];
     expect(await luna.gui.chooseFiles({ filters: ['*.wav'], allowMultiple: true })).toEqual(['/tmp/a.wav', '/tmp/b.wav']);
@@ -811,6 +998,85 @@ describe('Luna.Markers, Luna.Context, Luna.Automation, MIDI, Luna.Gui, Luna.Jobs
     await task.done();
     const taskPosts = engine.requests.filter((r) => r.path.startsWith('/gui/') && r.path.endsWith('_task')).map((r) => r.path);
     expect(taskPosts).toEqual(['/gui/add_task', '/gui/update_task', '/gui/remove_task']);
+  });
+
+  it('addOns.watch() loads each Add On\'s instances and follows pages LUNA opens and closes (GitHub #44)', async () => {
+    const { engine, luna } = await connected();
+    const first = engine.openAddOnInstance('com.example.demo', { instanceId: 'inst-a', width: 400, height: 300 });
+    await engine.settled();
+    await luna.gui.addOns.watch().ready;
+    const addOn = luna.gui.addOns.byId('com.example.demo')!;
+    expect(addOn.instances.items.map((i) => i.instanceId)).toEqual([first]);
+    expect(addOn.instances.items[0]!.width.value).toBe(400);
+
+    const second = engine.openAddOnInstance('com.example.demo', { instanceId: 'inst-b', width: 500, height: 200 });
+    await engine.settled();
+    await luna.settled();
+    expect(addOn.instances.items.map((i) => i.instanceId)).toEqual([first, second]);
+    expect(addOn.instances.items[1]!.width.value).toBe(500); // fetched, not empty (fact 7)
+
+    engine.closeAddOnInstance('com.example.demo', first);
+    await engine.settled();
+    await luna.settled();
+    expect(addOn.instances.items.map((i) => i.instanceId)).toEqual([second]);
+  });
+
+  it('addOn.show() resolves to the page LUNA opened, and undefined when it closed a window (GitHub #44, fact 270)', async () => {
+    const { engine, luna } = await connected();
+    await luna.gui.addOns.load();
+    const addOn = luna.gui.addOns.byId('com.example.demo')!;
+
+    const page = await addOn.show();
+    expect(page).toBeInstanceOf(Luna.AddOnInstance);
+    expect(page!.target.value).toBe('window');
+    expect(page!.width.value).toBe(400);
+    expect(addOn.instances.items).toEqual([page]);
+
+    // A window toggles: the second show closes it.
+    expect(await addOn.show()).toBeUndefined();
+    expect(addOn.instances.items).toEqual([]);
+
+    // A browser Add On is never toggled closed: shown again, it resolves to the page showing it.
+    engine.setValue('/gui/add_ons/com.example.demo', 'targets', ['browser']);
+    const browser = await addOn.show();
+    expect(browser!.target.value).toBe('browser');
+    expect(await addOn.show({ timeoutMs: 50 })).toBe(browser);
+
+    await expect(luna.gui.addOns.member('com.example.missing').show()).rejects.toMatchObject({ code: 'uasrv.invalid_value' });
+  });
+
+  it('addOn.show() works with addOns.watch() on, in either order (GitHub #44)', async () => {
+    // The skill's order: watch, then show.
+    {
+      const { luna } = await connected();
+      await luna.gui.addOns.watch().ready;
+      const addOn = luna.gui.addOns.byId('com.example.demo')!;
+      const page = await addOn.show();
+      expect(page!.width.value).toBe(400);
+      expect(addOn.instances.items).toEqual([page]);
+      expect(await addOn.show()).toBeUndefined();
+      expect(addOn.instances.items).toEqual([]);
+    }
+    // The report's order: show, then watch, then read instances.
+    {
+      const { luna } = await connected();
+      await luna.gui.addOns.load();
+      const addOn = luna.gui.addOns.byId('com.example.demo')!;
+      const page = await addOn.show();
+      await luna.gui.addOns.watch().ready;
+      await luna.settled();
+      expect(addOn.instances.items).toEqual([page]);
+      expect(page!.height.value).toBe(300);
+    }
+  });
+
+  it('sessions.current() warns through connect()\'s log when one is given (GitHub #44)', async () => {
+    const engine = new Luna.MockEngine();
+    const seen: string[] = [];
+    const luna = await Luna.connect({ port_: engine.port(), log: (level, message) => { seen.push(`${level} ${message}`); } });
+    expect(luna.sessions.current()).toBeUndefined();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatch(/^warn luna\.sessions\.current\(\)/);
   });
 
   it('finds its own Add On instance and resizes a window within the manifest limits (fact 143)', async () => {
@@ -1275,7 +1541,7 @@ describe('Clip snapshot, layer and mute; Meter streams and max', () => {
     engine.addSource('pkg_abc', 'src1', { lengthNs: 1_000_000_000 });
     const playlist = session.playlistFor(session.tracks.byId('Vocal')!)!;
     await playlist.clips.load();
-    const { id: uid } = await session.insertClip({ trackUid: 'Vocal', sourceUid: 'src1', startTick: 0, stopTick: Luna.WHOLE_NOTE, name: 'Take', clipType: 'audio' });
+    const { id: uid } = await session.insertClip({ trackUid: 'Vocal', sourceUid: 'src1', sourceStartNs: 0, sourceStopNs: 1e9, startTick: 0, stopTick: Luna.WHOLE_NOTE, name: 'Take', clipType: 'audio' });
     await Luna.settle(() => playlist.clips.byId(uid)?.start.value !== undefined, 'insert');
     const clip = playlist.clips.byId(uid)!;
     await clip.load();

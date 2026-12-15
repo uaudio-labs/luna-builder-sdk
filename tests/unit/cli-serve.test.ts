@@ -75,4 +75,14 @@ describe('servedFile', () => {
     expect(servedFile({ ...m, engineDir: undefined }, '/__engine/luna-engine.js')).toMatchObject({ status: 404 });
     expect(servedFile(m, '/../sdk/dist/luna.global.js')).toMatchObject({ status: 403 });
   });
+
+  it("serves this SDK's dev tools beside the engine, and only with an engine mounted", () => {
+    const m = layout();
+    const devTools = join(m.root, 'dist', 'luna-devtools.js');
+    writeFileSync(devTools, 'tools');
+    // An engine folder's own copy (an older stage, say) loses to the SDK's: the SDK loads it.
+    writeFileSync(join(m.engineDir!, 'luna-devtools.js'), 'stale');
+    expect(servedFile({ ...m, devTools }, '/__engine/luna-devtools.js')).toBe(devTools);
+    expect(servedFile({ ...m, devTools, engineDir: undefined }, '/__engine/luna-devtools.js')).toMatchObject({ status: 404 });
+  });
 });

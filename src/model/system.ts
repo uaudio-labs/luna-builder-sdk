@@ -282,14 +282,16 @@ export class Preferences extends Node {
   }
 
   /**
-   * The preferences under context `name`: JSON values kept on this computer across sessions
-   * and launches (fact 232). Contexts are shared and unprotected: any Add On, and LUNA itself,
-   * can read and write any of them, so pick a name nobody else will (such as your Add On's
-   * id) and keep secrets in `luna.secrets` instead.
+   * The preferences under context `name`: the same values as `luna.storage.context(name)`.
+   *
+   * @deprecated Use `luna.storage.context(name)`, which also has `remove(key)`. Values written
+   * either way are the same values (fact 232).
    *
    * @example
+   * // Before
    * const prefs = luna.preferences.context('com.example.my-add-on');
-   * await prefs.set('lastTemplate', template.uid);
+   * // Now
+   * const store = luna.storage.context('com.example.my-add-on');
    */
   context(name: string): PreferenceContext {
     return new PreferenceContext(this.client, name);

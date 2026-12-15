@@ -97,8 +97,19 @@ export class Control extends Node {
   readonly normalized: WritableProp<number>;
   /** Value in units (dB, pan position) or boolean for switches. */
   readonly real: WritableProp<number | boolean>;
-  /** Formatted for display, as the engine formats it. */
+  /** Formatted for display, as the engine formats it. Some plugins (Apple AUs) leave it empty (fact 256). */
   readonly display: Prop<string>;
+  /**
+   * Something to show for the value: {@link display} when the engine formats one, and
+   * otherwise {@link real} as text (`'On'`/`'Off'` for a switch, a number to two decimals at
+   * most), since some plugins (Apple AUs) report an empty `display` (fact 256). Units are left
+   * off, as `real` has none. `''` until the value is known.
+   *
+   * @example
+   * readout.textContent = param.displayOrValue.value;
+   * param.displayOrValue.onChange(() => (readout.textContent = param.displayOrValue.value));
+   */
+  readonly displayOrValue: Prop<string>;
   readonly uid: Prop<string>;
   readonly name: Prop<string>;
   readonly controlType: Prop<ControlType>;
@@ -148,6 +159,11 @@ export class Control extends Node {
     this.normalized = this.gated(this.writableProp<number>('normalized_value', wire));
     this.real = this.gated(this.writableProp<number | boolean>('real_value', wire));
     this.display = this.prop<string>('string_value');
+    this.displayOrValue = derived([this.display, this.real], () => {
+      const text = this.display.value;
+      if (typeof text === 'string' && text.trim() !== '') return text;
+      return formatReal(this.real.value);
+    });
     this.uid = this.prop<string>('uid');
     this.name = this.prop<string>('name');
     this.controlType = this.prop<ControlType>('control_type');
@@ -323,4 +339,11 @@ export class Control extends Node {
 function sessionUidFromPath(path: string): string {
   const m = /^\/sessions\/([^/]+)/.exec(path);
   return m?.[1] ?? '';
+}
+
+/** A control's real value as text, for {@link Control.displayOrValue}. */
+function formatReal(v: number | boolean | null | undefined): string {
+  if (typeof v === 'boolean') return v ? 'On' : 'Off';
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '';
+  return String(Number(v.toFixed(2)));
 }

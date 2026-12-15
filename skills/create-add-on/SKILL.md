@@ -14,14 +14,24 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
    - `browser`: a panel in LUNA's secondary browser beside the Timeline or Mixer.
    - `editor`: the editor panel under the Timeline, in place of the Clip Editor, at its
      height; it does not follow the selection.
-   - `app`: a full LUNA page alongside Timeline and Mixer.
+   - `app`: fills LUNA's window and stands on its own: it manages its own sessions and does
+     not need the Timeline or Mixer. LUNA's dashboard lists it with the apps.
+   - `page`: fills LUNA's window as one more LUNA page beside the Timeline and Mixer, and
+     relies on them (the open session, switching to the Timeline to edit). Not listed as an
+     app.
+
+   Help the user choose between `app` and `page` by what the Add On needs from the rest of
+   LUNA; the choice is theirs, and LUNA does not check it.
 
    The set of targets can change. If `ua-builder new` with no arguments prints a different
    `--target` list, or `docs/MANIFEST.md` (`target` values) describes one not listed here,
    offer what they say instead.
 
    For `window`, also ask whether it shows only while a session is open
-   (`--show-with-session`) or regardless of the session (the default). Do not ask about
+   (`--show-with-session`) or regardless of the session (the default). A `page` always
+   goes with the open session (the session reopens on it, closing the session closes it, and
+   it is disabled with no session open); say so when the user picks it, and point them to
+   `app` if the Add On must work without a session. Do not ask about
    floating: a window floats with LUNA's plugin windows by default. Pass `--no-floating`
    only if the user asks for an ordinary window.
 
@@ -34,7 +44,7 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
 2. Scaffold with the answers as explicit flags. From the folder that should contain the
    Add On:
    ```sh
-   npx ua-builder new <name> --name "<Name>" [--manufacturer "<Name>"] [--description "<what it does>"] [--categories "<Category>,<Category>"] --target window|app|browser|editor [--no-floating] [--show-with-session] [--width 900 --height 600] [--template add-on-typescript]   # floating, session and size flags: window only
+   npx ua-builder new <name> --name "<Name>" [--manufacturer "<Name>"] [--description "<what it does>"] [--categories "<Category>,<Category>"] --target window|app|page|browser|editor [--no-floating] [--show-with-session] [--width 900 --height 600] [--template add-on-typescript]   # floating, session and size flags: window only
    cd <name> && npm install && npm test
    ```
    Pass `--template add-on-typescript` when the Add On is TypeScript, React or anything else
@@ -91,6 +101,9 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
   drag or a regenerated preview use `{ continuous: true }`, where each command replaces the
   last; write each step from the starting state, not as a change from the previous one.
 - Keep every unsubscribe function and call it when the session changes.
+- For the LUNA look, use the `apply-style` skill when the `ua-ui-kit` plugin is installed;
+  otherwise tell the user it is available from `uaudio-labs/luna-ui-kit`. Don't invent LUNA's
+  colours or controls.
 - Meters and the playhead update many times a second while LUNA plays, and LUNA's web view
   repaints far slower than Chrome (docs/DRAWING.md): move them with `transform`, never
   `height`/`width`/`left`, and keep a playhead off the canvas, in its own element over it.
@@ -121,7 +134,10 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
 - API keys and tokens go in `luna.secrets` (docs/MANIFEST.md, "Secrets"), never in
   `localStorage`, IndexedDB, cookies, the manifest or a file in the Add On. Name them by
   service (`openai.api_key`), and say so in the UI when `luna.secrets.storage` is `'memory'`.
-  Namespace any other web storage keys by the Add On's `id`.
+  Presets, settings and anything else the user would mind losing go in
+  `luna.storage.context(id)`, which survives updates; do not count on web storage
+  (`localStorage`, IndexedDB) surviving one, so keep it for caches and data other Add Ons must not read, with
+  keys namespaced by the Add On's `id` (docs/MANIFEST.md, "Keeping data across updates").
 - The scaffold's manifest has `"unload_on_close": true`: closing the Add On frees its page, and
   reopening starts it fresh. Keep what the user expects back (a selection, a view) in
   `session.storage` as it changes. Set it `false` only if reopening must be instant, and keep

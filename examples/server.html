@@ -229,7 +229,7 @@ async function start() {
     // Follow the session: one opened, closed or focused after the page loaded is picked up.
     const rebind = () => void bindSession().catch((e) => { $('status').textContent = `${e.code ?? ''} ${e.message}`; });
     luna.sessions.focused.onChange(rebind);
-    luna.sessions.items.onChange(rebind);
+    luna.sessions.onChange(rebind);
     await bindSession();
   } catch (e) { $('status').textContent = `${e.code ?? ''} ${e.message}`; }
 }

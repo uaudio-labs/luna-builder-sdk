@@ -12,8 +12,9 @@
 | <a id="collapsedfolders"></a> `collapsedFolders` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`[] \| `null`\> | - | - |
 | <a id="contexttype"></a> `contextType` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | - | - |
 | <a id="focus"></a> `focus` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | - | - |
-| <a id="grid"></a> `grid` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`\> | Grid size such as `1_4`, `1_8`, `bar`. | - |
+| <a id="grid"></a> `grid` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`\> | Grid size: one of [GridValue](../type-aliases/GridValue.md), such as `1_4`, `1_8`, `bar`. `timeline.gridTicks()` lists its lines. | - |
 | <a id="gridenable"></a> `gridEnable` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | - | - |
+| <a id="gridmodifier"></a> `gridModifier` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<[`GridModifier`](../type-aliases/GridModifier.md)\> | How the grid's note value is played (fact 273): `'normal'`, `'dotted'`, `'triplet'` or `'swing'`. LUNA rejects any other value with `uasrv.invalid_value`. **Example** `const cuts = session.musical.timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);` | - |
 | <a id="hiddentracks"></a> `hiddenTracks` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`[] \| `null`\> | - | - |
 | <a id="lastselectedtrack"></a> `lastSelectedTrack` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string` \| `null`\> | The focused track, distinct from the selected set. | - |
 | <a id="linkeditandplay"></a> `linkEditAndPlay` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | - | - |
@@ -23,7 +24,7 @@
 | <a id="selectiongrouping"></a> `selectionGrouping` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected track moves the same control on the other selected tracks. LUNA keeps one setting for every window, so writing it on one context changes it on all (fact 247). **Example** `const others = ctx.selectionGrouping.value ? selected.filter((t) => t !== dragged) : [];` | - |
 | <a id="selectionnotes"></a> `selectionNotes` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<[`SelectedNotes`](../interfaces/SelectedNotes.md)[] \| `null`\> | Selected notes per playlist, in absolute ticks. The selection-based MIDI verbs (`mute_notes`, `clear`, `change_velocity`) act on this, not on a clip (fact 74). | - |
 | <a id="selectionplaylists"></a> `selectionPlaylists` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`[] \| `null`\> | - | - |
-| <a id="selectionstart"></a> `selectionStart` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number` \| `null`\> | Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection property as the string `"null"` (fact 246); these four props read it as `null`. | - |
+| <a id="selectionstart"></a> `selectionStart` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number` \| `null`\> | Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection property as the string `"null"` (fact 246); these props and [selectionNotes](#selectionnotes) read it as `null`. | - |
 | <a id="selectionstop"></a> `selectionStop` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number` \| `null`\> | - | - |
 | <a id="selectiontracks"></a> `selectionTracks` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`[] \| `null`\> | - | - |
 | <a id="sessionuid"></a> `sessionUid` | `readonly` | `string` | - | - |
@@ -223,7 +224,8 @@ duplicate(): Promise<unknown>;
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -511,7 +513,9 @@ select(options): Promise<void>;
 ```
 
 Set range, tracks, playlists and/or focus in one go; omitted parts are left alone. `focus`
-is what LUNA's selection commands act on: `timeline` for clips (fact 117).
+is what LUNA's selection commands act on: `timeline` for clips (fact 117). Selecting tracks
+does not make one LUNA's focused channel (`session.focusedChannel`), as a click in LUNA
+does: set [lastSelectedTrack](#lastselectedtrack) too for that (fact 282).
 
 #### Parameters
 

@@ -225,7 +225,7 @@ describe('Store', () => {
   });
 
   it('taps raw events before cells are written', async () => {
-    const engine = new MockEngine();
+    const engine = new MockEngine({ clock: false }); // no derived location pushes from the clock
     engine.addSession('abc');
     await engine.settled(); // the 'added' pushes from building the tree are not part of this test
     const store = new Store(engine.port());

@@ -31,16 +31,21 @@ describe.skipIf(!live)('live: an Add On\'s own session (fact 237)', () => {
     const find = async () => (await luna!.workspace.query()).find((r) => r.uid === uid);
 
     const before = await find();
+    // A fresh name per run: a package of the same name already in the standalone folder would
+    // make LUNA add " 1" to the folder, and the session is named from the folder.
+    const name = before?.name ?? `${NAME} ${uid.slice(0, 8)}`;
     open = before?.online
       ? await luna.sessions.open(uid, 60_000)
-      : await luna.sessions.create({ name: NAME, sessionPackageUid: uid, sessionType: 'standalone', standaloneId: 'com.uaudio.sdk-check', timeoutMs: 60_000 });
+      : await luna.sessions.create({ name, sessionPackageUid: uid, sessionType: 'standalone', standaloneId: 'com.uaudio.sdk-check', timeoutMs: 60_000 });
     await open.ready();
     expect(open.sessionPackageUid.value).toBe(uid);
 
     const row = await find();
     expect(row, 'the new package is not in workspace.query()').toBeDefined();
-    // A standalone package's row reports session_type 0 (default), not 7.
-    expect(row).toMatchObject({ online: true, name: NAME, ...(before ? {} : { sessionType: 0 }) });
+    // A new standalone package's row reports session_type 7 on LUNA 3.1.3 (0 after it is
+    // reopened), 0 (default) on earlier builds (fact 237).
+    expect(row).toMatchObject({ online: true, name });
+    if (!before) expect([0, 7]).toContain(row!.sessionType);
 
     // The sessions table answers every package whatever session_package_uid says.
     const all = await luna.workspace.query();
@@ -50,7 +55,7 @@ describe.skipIf(!live)('live: an Add On\'s own session (fact 237)', () => {
     await luna.sessions.close(open.id);
     open = await luna.sessions.open(uid, 60_000);
     await open.ready();
-    expect(open.name.value).toBe(NAME);
+    expect(open.name.value).toBe(name);
     expect(open.sessionPackageUid.value).toBe(uid);
   });
 });

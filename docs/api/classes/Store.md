@@ -301,14 +301,16 @@ watch(path, options): object;
 ```
 
 Subscribe to `path` and load it. Refcounted: the wire subscription is shared and released
-when the last watcher calls `release`.
+when the last watcher calls `release`. `excludedNames` (recursive only) leaves changes
+below those names out of the subscription (fact 262); what was loaded still includes them.
 
 #### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
 | `path` | `string` |
-| `options` | \{ `load?`: `false` \| [`GetOptions`](../interfaces/GetOptions.md); `recursive?`: `boolean`; \} |
+| `options` | \{ `excludedNames?`: readonly `string`[]; `load?`: `false` \| [`GetOptions`](../interfaces/GetOptions.md); `recursive?`: `boolean`; \} |
+| `options.excludedNames?` | readonly `string`[] |
 | `options.load?` | `false` \| [`GetOptions`](../interfaces/GetOptions.md) |
 | `options.recursive?` | `boolean` |
 

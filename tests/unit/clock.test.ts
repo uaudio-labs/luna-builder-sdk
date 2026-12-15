@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Luna } from '../../src/index';
 
 async function connected() {
-  const engine = new Luna.MockEngine();
+  // These tests push `location` themselves, so the mock's own transport clock stays off.
+  const engine = new Luna.MockEngine({ clock: false });
   engine.addSession('abc', { tracks: ['Vocal'], name: 'Demo' });
   await engine.settled();
   const luna = await Luna.connect({ port_: engine.port() });

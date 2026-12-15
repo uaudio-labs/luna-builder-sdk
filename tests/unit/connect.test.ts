@@ -68,6 +68,21 @@ describe('Luna.connect', () => {
     }
   });
 
+  it('takes the engine folder from a <meta name="luna-engine-url">, against the page URL, unless ?engine_url= names one', () => {
+    type D = { document?: { baseURI: string; querySelector: (s: string) => { getAttribute: (n: string) => string | null } | null } };
+    (globalThis as D).document = {
+      baseURI: 'https://host.example/sites/demo/pages/mix.html',
+      querySelector: (s) => (s === 'meta[name="luna-engine-url"]' ? { getAttribute: (n) => (n === 'content' ? '../__engine/' : null) } : null),
+    };
+    try {
+      expect(Luna.locationOptions()).toEqual({ engineUrl: 'https://host.example/sites/demo/__engine/' });
+      (globalThis as G).location = { search: '?engine_url=/elsewhere/' };
+      expect(Luna.locationOptions().engineUrl).toBe('/elsewhere/');
+    } finally {
+      delete (globalThis as D).document;
+    }
+  });
+
   it('lets explicit options beat the page URL', async () => {
     (globalThis as G).location = { search: '?port=4718' };
     const connecting = Luna.connect({ WebSocket: FakeSocket, host: 'studio.local', port: 5000 });

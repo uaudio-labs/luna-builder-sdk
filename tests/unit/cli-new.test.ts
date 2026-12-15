@@ -1,9 +1,9 @@
 /** `ua-builder new` writes only the manifest fields the chosen target uses. */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { newAddOn } from '../../cli/new';
+import { builderPath, installNote, newAddOn } from '../../cli/new';
 import { bundlePath, parseArgs, readManifest } from '../../cli/util';
 
 const dirs: string[] = [];
@@ -109,6 +109,17 @@ describe('ua-builder new', () => {
     });
   }
 
+  it('leaves floating, show_with_session and the size out of a page Add On, and says it goes with the session', async () => {
+    const { dir, code, out } = await scaffold('--target', 'page', '--show-with-session');
+    expect(code).toBe(0);
+    const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+    expect(m.target).toBe('page');
+    for (const k of ['floating', 'show_with_session', 'fixed_size', 'width', 'height']) expect(m).not.toHaveProperty(k);
+    expect(() => readManifest(dir)).not.toThrow();
+    expect(out).toContain('Add Ons > Apps');
+    expect(out).toMatch(/A "page" always goes with the open session/);
+  });
+
   it('refuses an unknown target before writing anything', async () => {
     const { dir, code } = await scaffold('--target', 'panel');
     expect(code).toBe(2);
@@ -181,5 +192,29 @@ describe('ua-builder new', () => {
     expect(code).toBe(1);
     expect(existsSync(dir)).toBe(false);
     expect(out).toMatch(/available: .*add-on-basic.*add-on-typescript/);
+  });
+});
+
+describe('builderPath (the scaffold\'s file: spec for the SDK)', () => {
+  const asJson = (template: string, spec: string) =>
+    JSON.parse(readFileSync(join(__dirname, '../../templates', template, 'package.json'), 'utf8').replace(/__BUILDER_PATH__/g, spec).replace(/__[A-Z_]+__/g, 'x'));
+
+  it('writes forward slashes on Windows, relative on the same drive', () => {
+    expect(builderPath('C:\\Users\\me\\addons\\big-mute', 'C:\\Users\\me\\sdk\\3.1.2', win32)).toBe('../../sdk/3.1.2');
+  });
+
+  it('writes the absolute path with forward slashes across drives, so package.json stays valid JSON', () => {
+    const spec = builderPath('D:\\addons\\big-mute', 'C:\\Users\\me\\ua-luna-builder\\3.1.2', win32);
+    expect(spec).toBe('C:/Users/me/ua-luna-builder/3.1.2');
+    for (const template of ['add-on-basic', 'add-on-typescript']) {
+      expect(asJson(template, spec).devDependencies['@uaudio/luna-builder-sdk']).toBe('file:C:/Users/me/ua-luna-builder/3.1.2');
+    }
+  });
+});
+
+describe('installNote (what new says install will do)', () => {
+  it('says copy on Windows and link elsewhere', () => {
+    expect(installNote('win32')).toMatch(/^copy .*run it again after each change/);
+    expect(installNote('darwin')).toMatch(/^link /);
   });
 });

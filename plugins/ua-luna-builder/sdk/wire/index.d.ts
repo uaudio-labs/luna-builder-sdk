@@ -73,6 +73,14 @@ interface GetOptions {
 interface SubscribeOptions {
     /** Receive changes for the whole subtree, not just this node and its direct properties. */
     recursive?: boolean;
+    /**
+     * With `recursive`, leave out changes whose path below the subscribed node, or whose
+     * property, has a segment of one of these names: `['meters']` keeps the session's meter
+     * levels off a whole-session subscription (fact 262). Subscribe to a left-out node on its own
+     * to get it. Several handlers on one path share one wire subscription, which leaves out only
+     * the names every one of them leaves out. A LUNA without the option sends everything.
+     */
+    excludedNames?: readonly string[];
 }
 /**
  * A connection to one engine.
@@ -108,6 +116,13 @@ interface Port {
 }
 /** Convert {@link GetOptions} to wire query parameters. */
 declare function getOptionsToParams(options: GetOptions | undefined): Record<string, string>;
+/**
+ * The names a shared recursive wire subscription leaves out: those every handler on it leaves
+ * out, sorted and comma-joined for `excluded_names`. `''` when any handler wants everything.
+ */
+declare function sharedExclusions(lists: Iterable<readonly string[]>): string;
+/** True when `eventPath`, below `subPath`, has a segment named in `excluded` (a comma list). */
+declare function excludedBelow(subPath: string, eventPath: string, excluded: string): boolean;
 /** Property updates arrive on `<node>/<prop>/value`; the model addresses `<node>/<prop>`. */
 declare function stripValueSuffix(path: string): string;
 /** Turn a decoded wire message into the normalised event the Store consumes. */
@@ -356,6 +371,8 @@ declare class WebSocketPort implements Port {
     private request;
     private fireAndForget;
     private sendSubscribe;
+    /** Recompute what `sub` leaves out; true when it changed. */
+    private updateExclusions;
     private resubscribeAll;
     private handleFrame;
     private failPending;
@@ -423,6 +440,15 @@ interface MockEngineOptions {
      */
     autoGain?: boolean;
     /**
+     * Run a transport clock, as LUNA does (fact 260): while a session plays, its `location`
+     * moves on from the play start at the session's tempo every 100 ms, wraps
+     * from the loop end to the loop start while looping, and goes back to the play start on
+     * stop. Default `true`. `false` leaves `location` where it is, for a test that drives it
+     * with `engine.setValue(sessionPath, 'location', engine.locationAt(sessionPath, tick))`.
+     * Under `vi.useFakeTimers()` the clock moves only as the test advances time.
+     */
+    clock?: boolean;
+    /**
      * Hold a session's pushes while a batch transaction is open on it and deliver them at the
      * commit (or abort), as LUNA does (fact 74). Default `false`: pushes arrive at once. Turn it
      * on to test code that must not wait for a push inside `session.transaction()`. The mock does
@@ -435,6 +461,21 @@ interface MockEngineOptions {
      * fast. Set it to test code that must not undo before the entry exists.
      */
     undoEntryDelayMs?: number;
+    /**
+     * How long after a session stops LUNA does its stop bookkeeping (fact 272), in ms: with the
+     * `play_from_stop_location` preference on, it moves `play_start` to where playback stopped;
+     * off, it writes `play_start` again unchanged. Either way `play_start` is pushed. LUNA takes
+     * about 100-200 ms; the default `0` does it straight after the stop. Set it to test code that
+     * must not write the play start before LUNA has moved it.
+     */
+    stopSettleMs?: number;
+    /**
+     * Store each Chord ruler entry's chord next to its name, in the read-only `chord` property,
+     * as LUNA 3.1.3 does (fact 263). Default `true`; `false` models a LUNA from before it, where
+     * entries hold only `rowid`, `location` and `name`. The mock reads only common chord
+     * qualities: another suffix gets no `chord`.
+     */
+    chordStructure?: boolean;
 }
 declare class MockEngine {
     private readonly nodes;
@@ -463,10 +504,21 @@ declare class MockEngine {
         contextType: string;
     }[];
     private readonly compiledClipFades;
+    private readonly chordStructure;
+    private readonly clockEnabled;
+    /** Running transport clocks by session path: the tick at `since` (ms, `Date.now()`). */
+    private readonly clocks;
+    /** True while a clock writes `location`, so its own write does not re-anchor it. */
+    private clockWriting;
     private readonly holdBatchPushes;
     private readonly undoEntryDelayMs;
+    private readonly stopSettleMs;
+    /** Per session uid: when its record pass punched in (`Date.now()`), so a take lasts as long as the pass. */
+    private readonly punchedAt;
     /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
-    private readonly undoStacks;
+    private readonly undoHistories;
+    /** The last rowid handed out in `undo_queues`: one table for every session, never reused. */
+    private undoRowid;
     /** Control values when a touch began, by control path. */
     private readonly touchStarts;
     private undoSerial;
@@ -890,8 +942,10 @@ declare class MockEngine {
     /** Create or update a fade row the way `set_fade` does: shape only for a new one (fact 117). */
     private putFade;
     private tickAfter;
-    /** Seconds at `tick`, integrating the session's tempo map (constant tempo between events). */
-    private secondsAt;
+    private startClock;
+    private stopClock;
+    private clockFrame;
+    private writeClockLocation;
     /**
      * A MIDI clip's table (facts 39-41): apply `rows` and push the matching delta, exactly as
      * LUNA does — the stored property stays the whole table, so a `get` answers the table
@@ -955,6 +1009,19 @@ declare class MockEngine {
         focused?: boolean;
         packageUid?: string;
     }): void;
+    /**
+     * Do what clicking a track or bus in LUNA does: select only it in the main context
+     * (`selection_tracks`) and make it the focused channel (`last_selected_track`), so
+     * `session.focusedChannel` and `session.focusedTrack` follow. Writing `selection_tracks`
+     * alone, as `context.select({ trackUids })` does, leaves `last_selected_track` where it was,
+     * in LUNA too: its timeline and mixer write both on a click (fact 282).
+     *
+     * @example
+     * engine.selectTrack('abc', 't1');
+     * await engine.settled();
+     * expect(session.focusedChannel.value?.id).toBe('t1');
+     */
+    selectTrack(sessionUid: string, trackUid: string): void;
     addTrack(sessionUid: string, id: string, options?: {
         name?: string;
         trackType?: string;
@@ -1180,6 +1247,16 @@ declare class MockEngine {
      */
     private writeControl;
     /**
+     * LUNA's stop bookkeeping (`Sesn_Session::CheckPlayFromStopLocation`, fact 272), run
+     * `stopSettleMs` after a stop: with `play_from_stop_location` on, the play start moves to
+     * where playback stopped (and the loop marks with it when they are equal, or to the loop start
+     * when it stopped at the loop end); off, the current play start is written again. Either way
+     * `play_start` is pushed. {@link settled} waits for it.
+     */
+    /** Where a playing session's node is about to stop: its live location. */
+    private stopTickOf;
+    private afterStop;
+    /**
      * Model LUNA's record pass (fact 75): arming the session rolls the transport and punches in
      * once any count-in is over; disarming finalizes a take on every armed track, but only when
      * the punch point lay inside the loop marks — outside them LUNA rolls and captures nothing.
@@ -1223,9 +1300,20 @@ declare class MockEngine {
     private post;
     private static readonly CONTROL_VIEWS;
     private controlViews;
+    /**
+     * Record an undo entry named `name` on a session as a new action would, with nothing for an
+     * undo to restore: it becomes the current entry in `undo_queues`, and the entries an undo
+     * left to redo are removed (fact 281). For testing an undo history without driving edits.
+     *
+     * @example
+     * engine.addUndoEntry('abc', 'Set Marker');
+     * await engine.settled();
+     */
+    addUndoEntry(sessionUid: string, name: string): string;
+    private undoHistory;
     private recordUndo;
     private publishUndo;
-    /** The undo entries of a session, oldest first, as uids. */
+    /** The applied undo entries of a session, oldest first, as uids (not those left to redo). */
     undoEntries(sessionUid: string): string[];
     /** The number of transactions open on a session: one a client left open stays (fact 249). */
     transactionsOpen(sessionUid: string): number;
@@ -1243,7 +1331,7 @@ declare class MockPort implements Port {
     get(path: string, options?: GetOptions): Promise<unknown>;
     set(path: string, data: unknown, params?: Record<string, string>): Promise<void>;
     post(path: string, data?: unknown): Promise<unknown>;
-    subscribe(path: string, handler: EventHandler, _options?: SubscribeOptions): Unsubscribe;
+    subscribe(path: string, handler: EventHandler, options?: SubscribeOptions): Unsubscribe;
     onStatus(listener: StatusListener): Unsubscribe;
     close(): Promise<void>;
     /**
@@ -1255,4 +1343,4 @@ declare class MockPort implements Port {
     private setStatus;
 }
 
-export { type CommandHandler, ConnectionLost, DEFAULT_LUNA_PORT, Disposed, type Event, type EventHandler, FloatLiteral, type GetOptions, type LogFn, type LogLevel, MockEngine, type MockEngineOptions, type MockJobPlan, type MockMidiRow, type MockMidiSent, type MockNodeSpec, MockPort, NoSessionOpen, NotRunning, type Operation, type Port, type PortStatus, RequestTimeout, type SocketConstructor, type SocketLike, type StatusListener, type SubscribeOptions, UAError, type Unsubscribe, Unsupported, type Verb, WebSocketPort, type WebSocketPortOptions, type WireMessage, appendParams, consoleLog, correlationId, decodeMessage, encodePayload, encodeRequest, eventMatches, expandMulti, float, getOptionsToParams, joinPath, propertyValue, splitPath, stripValueSuffix, toEvent };
+export { type CommandHandler, ConnectionLost, DEFAULT_LUNA_PORT, Disposed, type Event, type EventHandler, FloatLiteral, type GetOptions, type LogFn, type LogLevel, MockEngine, type MockEngineOptions, type MockJobPlan, type MockMidiRow, type MockMidiSent, type MockNodeSpec, MockPort, NoSessionOpen, NotRunning, type Operation, type Port, type PortStatus, RequestTimeout, type SocketConstructor, type SocketLike, type StatusListener, type SubscribeOptions, UAError, type Unsubscribe, Unsupported, type Verb, WebSocketPort, type WebSocketPortOptions, type WireMessage, appendParams, consoleLog, correlationId, decodeMessage, encodePayload, encodeRequest, eventMatches, excludedBelow, expandMulti, float, getOptionsToParams, joinPath, propertyValue, sharedExclusions, splitPath, stripValueSuffix, toEvent };

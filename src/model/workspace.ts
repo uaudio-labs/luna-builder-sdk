@@ -310,7 +310,7 @@ export class RecentSessions implements List<RecentSessionRow> {
     const sessions = this.workspace.client.sessions;
     await sessions.ready();
     const again = (): void => this.schedule();
-    this.releases.push(sessions.items.onChange(again), sessions.focusedUid.onChange(again));
+    this.releases.push(sessions.onChange(again), sessions.focusedUid.onChange(again));
     await this.refresh();
   }
 
@@ -340,7 +340,7 @@ export class RecentSessions implements List<RecentSessionRow> {
     const rows = await this.workspace.recent(this.limit);
     if (this.disposed || generation !== this.generation) return;
     const sessions = this.workspace.client.sessions;
-    await Promise.all(sessions.items.items.map((s) => (s.sessionPackageUid.value === undefined ? this.workspace.client.store.load(s.path, { children: false, commands: false, flatvalue: true }).catch(() => undefined) : undefined)));
+    await Promise.all(sessions.items.map((s) => (s.sessionPackageUid.value === undefined ? this.workspace.client.store.load(s.path, { children: false, commands: false, flatvalue: true }).catch(() => undefined) : undefined)));
     if (this.disposed || generation !== this.generation) return;
     const next = rows.map((r) => Object.freeze({ ...r, openSessionUid: sessions.byPackageUid(r.uid)?.uid }));
     if (JSON.stringify(next) === JSON.stringify(this.rows)) return;

@@ -132,6 +132,13 @@ function bundlePath() {
   }
   return void 0;
 }
+function devToolsPath() {
+  for (const dir of ["dist", "sdk"]) {
+    const p = join(packageRoot(), dir, "luna-devtools.js");
+    if (existsSync(p)) return p;
+  }
+  return void 0;
+}
 function sdkVersion() {
   try {
     return JSON.parse(readFileSync(join(packageRoot(), "package.json"), "utf8")).version;
@@ -343,14 +350,28 @@ function isWindow(target) {
   return target === void 0 || target === "window";
 }
 var SWAPPABLE_TARGETS = ["window", "browser", "editor"];
+var LISTABLE_TARGETS = [...SWAPPABLE_TARGETS, "app", "page"];
+var WASM_TARGET = "wasm";
+var FULL_PAGE_TARGETS = ["app", "page"];
+function isFullPage(target) {
+  return FULL_PAGE_TARGETS.includes(target);
+}
 function entryTargets(e) {
-  const single = typeof e.target === "string" ? e.target === "page" ? "app" : e.target : "window";
-  const listed = Array.isArray(e.targets) ? [...new Set(e.targets.filter((t) => typeof t === "string" && SWAPPABLE_TARGETS.includes(t)))] : [];
-  if (!listed.length || single === "app") return [single];
-  return listed.includes(single) && typeof e.target === "string" ? [single, ...listed.filter((t) => t !== single)] : listed;
+  const host = (t) => typeof t === "string" && LISTABLE_TARGETS.includes(t) ? t : void 0;
+  const targetWasm = e.target === WASM_TARGET;
+  const hasTarget = typeof e.target === "string" && !targetWasm;
+  const single = hasTarget ? e.target : "window";
+  const raw = Array.isArray(e.targets) ? e.targets : [];
+  const onlyWasm = raw.length > 0 && raw.every((t) => t === WASM_TARGET);
+  const listed = [...new Set(raw.map(host).filter((t) => t !== void 0))];
+  if (onlyWasm && !hasTarget || targetWasm && !listed.length) return [];
+  const full = hasTarget && isFullPage(single) ? single : listed.find(isFullPage);
+  if (full) return [full];
+  if (!listed.length) return [single];
+  return hasTarget && listed.includes(single) ? [single, ...listed.filter((t) => t !== single)] : listed;
 }
 function menuFor(target) {
-  if (target === "app" || target === "page") return "Add Ons > Apps";
+  if (isFullPage(target)) return "Add Ons > Apps";
   if (target === "browser") return "Add Ons > Browsers";
   if (target === "editor") return "Add Ons > Editors";
   return "Add Ons > Windows";
@@ -397,7 +418,17 @@ function addOnClashes(wanted, installed, except = []) {
   }
   return problems;
 }
-function readManifest(dir) {
+var WEB_SESSION_VALUES = ["new", "fresh"];
+var WEB_STORE_VALUES = ["own", "shared"];
+function webStoreProblems(value, where) {
+  return WEB_STORE_VALUES.includes(value) ? [] : [`${where}: "web_store" can only be ${WEB_STORE_VALUES.map((v) => `"${v}"`).join(", ")}, not ${JSON.stringify(value)}`];
+}
+function webSessionProblems(value, where) {
+  return WEB_SESSION_VALUES.includes(value) ? [] : [`${where}: "web_session" can only be ${WEB_SESSION_VALUES.map((v) => `"${v}"`).join(", ")}, not ${JSON.stringify(value)}`];
+}
+function readManifest(dir, options = {}) {
+  const warn = options.quiet ? () => {
+  } : (message) => console.warn(message);
   const path = join(dir, "manifest.json");
   if (!existsSync(path)) throw new Error(`no manifest.json in ${dir}`);
   let manifest;
@@ -416,6 +447,8 @@ function readManifest(dir) {
   }
   if (Array.isArray(manifest.add_ons) && manifest.categories !== void 0) problems.push(...categoryProblems(manifest.categories, "top level"));
   if (Array.isArray(manifest.add_ons) && manifest.network !== void 0) problems.push(...networkProblems(manifest.network, "top level"));
+  if (Array.isArray(manifest.add_ons) && manifest.web_session !== void 0) problems.push(...webSessionProblems(manifest.web_session, "top level"));
+  if (manifest.web_store !== void 0) problems.push(...webStoreProblems(manifest.web_store, "top level"));
   const notes = [];
   if (Array.isArray(manifest.add_ons) && manifest.requires_plugins !== void 0) {
     problems.push(...requiresPluginsProblems(manifest.requires_plugins, "top level"));
@@ -424,36 +457,46 @@ function readManifest(dir) {
   for (const [i, e] of entries.entries()) {
     const where = `entry ${i} (${e.id ?? "no id"})`;
     if (typeof e.id !== "string" || !e.id) problems.push(`${where}: "id" must be a non-empty string`);
-    else if (e.id !== e.id.toLowerCase()) console.warn(`manifest.json ${where}: LUNA reads "id" as "${e.id.toLowerCase()}"; write it in lowercase`);
+    else if (e.id !== e.id.toLowerCase()) warn(`manifest.json ${where}: LUNA reads "id" as "${e.id.toLowerCase()}"; write it in lowercase`);
     const nameKey = e.name === void 0 ? "title" : "name";
     if (nameKey === "title") {
       if (typeof e.title === "string") e.name = e.title;
     } else if (e.title !== void 0 && e.title !== e.name) {
-      console.warn(`manifest.json ${where}: "title" differs from "name"; LUNA shows "name" but older LUNA releases show "title". Make them match`);
+      warn(`manifest.json ${where}: "title" differs from "name"; LUNA shows "name" but older LUNA releases show "title". Make them match`);
     }
     if (typeof e.name !== "string" || !e.name) problems.push(`${where}: "${nameKey}" must be a non-empty string`);
-    const hosts = entryTargets(e);
-    const canBeWindow = hosts.includes("window");
+    const hosts2 = entryTargets(e);
+    const canBeWindow = hosts2.includes("window");
     for (const k of ["width", "height"]) {
       if (e[k] === void 0 ? canBeWindow : typeof e[k] !== "number") problems.push(`${where}: "${k}" must be a number${canBeWindow ? "" : " when present"}`);
     }
     if ((e.html ? 1 : 0) + (e.url ? 1 : 0) !== 1) problems.push(`${where}: exactly one of "html" or "url" is required`);
     if (e.html && !existsSync(join(dir, e.html.split(/[?#]/)[0]))) problems.push(`${where}: html file not found: ${e.html}`);
-    if (e.target !== void 0 && !["window", "app", "page", "browser", "editor"].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
+    if (e.target !== void 0 && !["window", "app", "page", "browser", "editor", WASM_TARGET].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
     if (e.targets !== void 0) {
       if (!Array.isArray(e.targets) || !e.targets.length) problems.push(`${where}: "targets" must be a non-empty array`);
       else {
         for (const t of e.targets) {
-          if (!SWAPPABLE_TARGETS.includes(t)) problems.push(`${where}: "targets" can only list ${SWAPPABLE_TARGETS.map((n) => `"${n}"`).join(", ")}, not ${JSON.stringify(t)}`);
+          if (t !== WASM_TARGET && !LISTABLE_TARGETS.includes(t)) problems.push(`${where}: "targets" can only list ${LISTABLE_TARGETS.map((n) => `"${n}"`).join(", ")}, not ${JSON.stringify(t)}`);
         }
-        if (new Set(e.targets).size !== e.targets.length) console.warn(`manifest.json ${where}: "targets" lists a target twice; LUNA keeps the first`);
-        if (e.target === "app" || e.target === "page") console.warn(`manifest.json ${where}: an "app" Add On is app only; LUNA ignores "targets"`);
-        else if (e.target !== void 0 && !e.targets.includes(e.target)) {
-          console.warn(`manifest.json ${where}: "target" "${e.target}" is not in "targets"; LUNA opens it as "${hosts[0]}", the first of "targets"`);
+        if (new Set(e.targets).size !== e.targets.length) warn(`manifest.json ${where}: "targets" lists a target twice; LUNA keeps the first`);
+        const listedHosts = e.targets.filter((t) => t !== WASM_TARGET);
+        const full = isFullPage(e.target) ? e.target : listedHosts.find(isFullPage);
+        if (full) {
+          if (listedHosts.some((t) => t !== full) || e.target !== void 0 && e.target !== WASM_TARGET && e.target !== full) {
+            warn(`manifest.json ${where}: ${full === "app" ? 'an "app"' : 'a "page"'} Add On is that alone; LUNA ignores its other targets`);
+          }
+          if (e.target !== full) {
+            warn(`manifest.json ${where}: "targets" lists "${full}" but "target" is not "${full}"; LUNA 3.1.2 and earlier ignore "${full}" in "targets" and treat the Add On as a window, which they do not list without "width" and "height". Add "target": "${full}"`);
+          }
+        } else if (e.target !== void 0 && e.target !== WASM_TARGET && listedHosts.length && !e.targets.includes(e.target)) {
+          warn(`manifest.json ${where}: "target" "${e.target}" is not in "targets"; LUNA opens it as "${hosts2[0]}", the first of "targets"`);
         }
       }
     }
+    if (!hosts2.length) warn(`manifest.json ${where}: its only target is "${WASM_TARGET}", so LUNA does not list it`);
     for (const k of ["floating", "show_with_session", "fixed_size", "run_hidden", "unload_on_close"]) if (e[k] !== void 0 && typeof e[k] !== "boolean") problems.push(`${where}: "${k}" must be true or false`);
+    if (hosts2[0] === "page" && e.show_with_session !== void 0) warn(`manifest.json ${where}: a "page" Add On always goes with the open session; LUNA ignores "show_with_session" on it`);
     for (const k of ["min_width", "min_height", "max_width", "max_height"]) {
       const v = e[k];
       if (v !== void 0 && (typeof v !== "number" || !Number.isInteger(v) || v <= 0)) problems.push(`${where}: "${k}" must be a whole number above 0`);
@@ -464,7 +507,7 @@ function readManifest(dir) {
       if (typeof min === "number" && typeof max === "number" && min > max) problems.push(`${where}: "min_${axis}" is above "max_${axis}"`);
     }
     if (!canBeWindow && ["min_width", "min_height", "max_width", "max_height"].some((k) => e[k] !== void 0)) {
-      console.warn(`manifest.json ${where}: "min_*" and "max_*" apply to a "window" only; LUNA ignores them here`);
+      warn(`manifest.json ${where}: "min_*" and "max_*" apply to a "window" only; LUNA ignores them here`);
     }
     if (e.manufacturer !== void 0 && typeof e.manufacturer !== "string") problems.push(`${where}: "manufacturer" must be a string`);
     if (e.description !== void 0 && !isDescription(e.description)) problems.push(`${where}: "description" must be a string or an array of strings`);
@@ -474,6 +517,8 @@ function readManifest(dir) {
       problems.push(...requiresPluginsProblems(e.requires_plugins, where));
       notes.push(...unnamedRequirementNotes(e.requires_plugins, where));
     }
+    if (e.web_session !== void 0) problems.push(...webSessionProblems(e.web_session, where));
+    if (Array.isArray(manifest.add_ons) && e.web_store !== void 0) problems.push(`${where}: "web_store" goes at the top level of manifest.json, not on one Add On: the Add Ons in it share their pages, and so one store`);
     if (e.url !== void 0) {
       const why = urlProblem(e.url, where);
       if (why) problems.push(why);
@@ -481,37 +526,59 @@ function readManifest(dir) {
   }
   if (problems.length) throw new Error(`manifest.json problems:
   - ${problems.join("\n  - ")}`);
-  for (const note of notes) console.warn(`manifest.json ${note}`);
-  for (const note of missingCategoryNotes(manifest, entries)) console.warn(`manifest.json ${note}`);
+  for (const note of notes) warn(`manifest.json ${note}`);
+  for (const note of missingCategoryNotes(manifest, entries)) warn(`manifest.json ${note}`);
   return { manifest, entries };
 }
+var COMMAND_USAGE = [
+  ["new", `  ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"]
+                        [--target window|app|page|browser|editor]
+                        [--no-floating] [--show-with-session] [--width 900 --height 600]
+                        [--template add-on-basic|add-on-typescript] [--dir path]`],
+  ["serve", "  ua-builder serve [dir] [--port 8790] [--host 0.0.0.0] [--luna [--forward-port 4719]]"],
+  ["test", "  ua-builder test [dir] [--live]"],
+  ["probe", "  ua-builder probe <url> [--expr <js>] [--wait <js>] [--timeout <ms>] [--screenshot <file.png> [--full-page]] [--width <px>] [--height <px>]\n                        read a served page's live DOM"],
+  ["install", `  ua-builder install [dir] [--name "Link Name"] [--force]
+                        macOS: links the folder; Windows: copies it, and again updates that copy (--force replaces another Add On's folder)`],
+  ["pack", "  ua-builder pack [dir] [--out Name.lunaaddon] [--source-maps]"],
+  ["doctor", "  ua-builder doctor"],
+  ["tree", "  ua-builder tree [path] [--levels 1] [--out tree.json]   the shape of LUNA's tree (read-only)"],
+  ["feedback", `  ua-builder feedback <improvement|bug|feature|feedback> --title "Summary" [--body "Text" | --body-file <file|->] [--print]
+                        open a prefilled issue for UA (needs a GitHub account to send)`]
+];
+var DOCS_LINE = "Docs: docs/QUICKSTART.md, docs/MANIFEST.md in the @uaudio/luna-builder-sdk package.";
 function usage() {
   return `ua-builder ${sdkVersion()} \u2014 build LUNA Add Ons
 
-  ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"]
-                        [--target window|app|browser|editor]
-                        [--no-floating] [--show-with-session] [--width 900 --height 600]
-                        [--template add-on-basic|add-on-typescript] [--dir path]
-  ua-builder serve [dir] [--port 8790] [--host 0.0.0.0] [--luna [--forward-port 4719]]
-  ua-builder test [dir] [--live]
-  ua-builder probe <url> [--expr <js>] [--wait <js>] [--timeout <ms>]   read a served page's live DOM
-  ua-builder install [dir] [--name "Link Name"]
-  ua-builder pack [dir] [--out Name.lunaaddon] [--source-maps]
-  ua-builder doctor
-  ua-builder tree [path] [--levels 1] [--out tree.json]   the shape of LUNA's tree (read-only)
-  ua-builder feedback <improvement|bug|feature|feedback> --title "Summary" [--body "Text" | --body-file <file|->] [--print]
-                        open a prefilled issue for UA (needs a GitHub account to send)
+${COMMAND_USAGE.map(([, text]) => text).join("\n")}
 
-Docs: docs/QUICKSTART.md, docs/MANIFEST.md in the @uaudio/luna-builder-sdk package.`;
+${DOCS_LINE}`;
+}
+function commandUsage(command) {
+  const entry = COMMAND_USAGE.find(([name]) => name === command);
+  if (!entry) return usage();
+  return `ua-builder ${sdkVersion()}
+
+${entry[1]}
+
+${DOCS_LINE}`;
+}
+function wantsHelp(args) {
+  return "help" in args.flags || args.positional.includes("-h") || Object.values(args.flags).includes("-h");
+}
+var COMMANDS = ["new", "serve", "test", "install", "pack", "eject-wasm", "publish-engine", "selftest", "probe", "doctor", "tree", "feedback"];
+function helpRequest(command, args) {
+  if (command === void 0 || !COMMANDS.includes(command) || !wantsHelp(args)) return void 0;
+  return commandUsage(command);
 }
 
 // cli/doctor.ts
 function probe(port, host = "127.0.0.1", timeoutMs = 800) {
-  return new Promise((resolve11) => {
+  return new Promise((resolve12) => {
     const s = connect(port, host);
     const done = (ok) => {
       s.destroy();
-      resolve11(ok);
+      resolve12(ok);
     };
     s.setTimeout(timeoutMs, () => done(false));
     s.once("connect", () => done(true));
@@ -573,37 +640,433 @@ async function doctor(_args) {
 }
 
 // cli/eject-wasm.ts
-import { existsSync as existsSync9, mkdirSync as mkdirSync5, readFileSync as readFileSync7, realpathSync as realpathSync3, rmSync as rmSync4, statSync as statSync5, writeFileSync as writeFileSync6 } from "fs";
-import { basename as basename2, dirname as dirname3, join as join9, relative as relative2, resolve as resolve6, sep as sep4 } from "path";
+import { createHash as createHash3 } from "crypto";
+import { existsSync as existsSync10, mkdirSync as mkdirSync5, readFileSync as readFileSync8, realpathSync as realpathSync3, rmSync as rmSync4, statSync as statSync5, writeFileSync as writeFileSync7 } from "fs";
+import { basename as basename2, dirname as dirname3, join as join10, posix as posix2, relative, resolve as resolve7, sep as sep4 } from "path";
 
 // cli/engine.ts
-import { existsSync as existsSync8 } from "fs";
-import { join as join8, resolve as resolve5 } from "path";
+import { existsSync as existsSync9 } from "fs";
+import { join as join9, resolve as resolve6 } from "path";
 
 // cli/engine-remote.ts
-import { createHash } from "crypto";
-import { createWriteStream, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync6, renameSync, rmSync as rmSync3, writeFileSync as writeFileSync5 } from "fs";
+import { createHash as createHash2 } from "crypto";
+import { copyFileSync, createWriteStream, existsSync as existsSync8, mkdirSync as mkdirSync4, readFileSync as readFileSync7, renameSync, rmSync as rmSync3, writeFileSync as writeFileSync6 } from "fs";
 import { homedir } from "os";
-import { dirname as dirname2, isAbsolute as isAbsolute3, join as join7, normalize as normalize2, resolve as resolve4 } from "path";
+import { dirname as dirname2, isAbsolute as isAbsolute3, join as join8, normalize as normalize2, resolve as resolve5 } from "path";
 import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
 
 // cli/engine-build.ts
-import { existsSync as existsSync6, readdirSync as readdirSync4, readFileSync as readFileSync5, statSync as statSync4 } from "fs";
-import { join as join6 } from "path";
+import { createHash } from "crypto";
+import { existsSync as existsSync7, readdirSync as readdirSync4, readFileSync as readFileSync6, statSync as statSync4 } from "fs";
+import { join as join7 } from "path";
 
 // cli/pack.ts
-import { existsSync as existsSync5, readdirSync as readdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync2, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync4 } from "fs";
-import { basename, isAbsolute as isAbsolute2, join as join5, posix, resolve as resolve3, sep as sep3 } from "path";
+import { existsSync as existsSync6, readdirSync as readdirSync3, readFileSync as readFileSync5, realpathSync as realpathSync2, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync5 } from "fs";
+import { basename, isAbsolute as isAbsolute2, join as join6, posix, resolve as resolve4, sep as sep3 } from "path";
 import { pathToFileURL } from "url";
 
+// cli/icon.ts
+import { existsSync as existsSync3, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "fs";
+import { isAbsolute, join as join3, resolve as resolve2, sep as sep2 } from "path";
+import { deflateSync } from "zlib";
+
+// cli/zip.ts
+import { deflateRawSync } from "zlib";
+var CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(data) {
+  let c = 4294967295;
+  for (const byte of data) c = CRC_TABLE[(c ^ byte) & 255] ^ c >>> 8;
+  return (c ^ 4294967295) >>> 0;
+}
+function dosDateTime(date) {
+  const year = Math.max(1980, date.getFullYear());
+  return {
+    time: date.getHours() << 11 | date.getMinutes() << 5 | date.getSeconds() >> 1,
+    date: year - 1980 << 9 | date.getMonth() + 1 << 5 | date.getDate()
+  };
+}
+var UTF8_NAMES = 2048;
+var MADE_BY_UNIX = 3 << 8 | 20;
+var VERSION_NEEDED = 20;
+var MAX_32 = 4294967295;
+function createZip(entries) {
+  if (entries.length > 65535) throw new Error(`zip: ${entries.length} entries is more than a zip without zip64 holds`);
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, "utf8");
+    const raw = entry.data ?? Buffer.alloc(0);
+    const deflated = raw.length ? deflateRawSync(raw, { level: 9 }) : raw;
+    const method = deflated.length < raw.length ? 8 : 0;
+    const body = method === 8 ? deflated : raw;
+    if (raw.length > MAX_32 || offset > MAX_32) throw new Error(`zip: ${entry.name} does not fit in a zip without zip64`);
+    const crc = crc32(raw);
+    const { time, date } = dosDateTime(entry.mtime);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(67324752, 0);
+    local.writeUInt16LE(VERSION_NEEDED, 4);
+    local.writeUInt16LE(UTF8_NAMES, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(time, 10);
+    local.writeUInt16LE(date, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt16LE(0, 28);
+    const isFolder = entry.name.endsWith("/");
+    const header = Buffer.alloc(46);
+    header.writeUInt32LE(33639248, 0);
+    header.writeUInt16LE(MADE_BY_UNIX, 4);
+    header.writeUInt16LE(VERSION_NEEDED, 6);
+    header.writeUInt16LE(UTF8_NAMES, 8);
+    header.writeUInt16LE(method, 10);
+    header.writeUInt16LE(time, 12);
+    header.writeUInt16LE(date, 14);
+    header.writeUInt32LE(crc, 16);
+    header.writeUInt32LE(body.length, 20);
+    header.writeUInt32LE(raw.length, 24);
+    header.writeUInt16LE(name.length, 28);
+    header.writeUInt32LE(((entry.mode & 65535) << 16 | (isFolder ? 16 : 0)) >>> 0, 38);
+    header.writeUInt32LE(offset, 42);
+    chunks.push(local, name, body);
+    central.push(header, name);
+    offset += local.length + name.length + body.length;
+  }
+  const centralSize = central.reduce((n, b) => n + b.length, 0);
+  if (offset > MAX_32) throw new Error("zip: archive does not fit in a zip without zip64");
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(101010256, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...chunks, ...central, end]);
+}
+
+// cli/icon.ts
+var ICON_SIZE = 512;
+var MIN_ICON = 256;
+var CONCEPTS = {
+  faders: { words: "mixer mix fader gain level volume bus aux send mastering loudness meter metering gainstaging", categories: ["Mixing & Mastering"] },
+  knobs: { words: "knob control controller eq equalizer compressor plugin insert preset parameter tone hardware surface automation uf8", categories: ["Control"] },
+  waveform: { words: "audio wave waveform clip edit editor trim fade crossfade comp comping vocal take warp slice chop glitch phase", categories: ["Editing"] },
+  keys: { words: "midi piano key keyboard chord scale arpeggio arpeggiator melody synth instrument transpose strum strummer drum", categories: ["MIDI", "Create"] },
+  markers: { words: "marker flag arrange arranger arrangement section locator structure cue song", categories: [] },
+  record: { words: "record recording mic microphone input arm punch overdub", categories: ["Recording"] },
+  play: { words: "transport play playback video film monitor listen listening solo preview", categories: [] },
+  tempo: { words: "tempo bpm click metronome beat bar grid quantize time timing varispeed swing groove", categories: [] },
+  search: { words: "search find browse browser sample library discover finder", categories: [] },
+  files: { words: "import export file folder bounce render download upload convert share backup", categories: ["Import & Export"] },
+  tracks: { words: "session track list rename version snapshot note organize colour color show hide view", categories: ["Session Management", "Workflow"] },
+  ai: { words: "ai assistant chat generate generative intelligence model gpt smart magic", categories: ["AI Tools"] },
+  learn: { words: "learn learning tutorial lesson teach education guide help tip newb beginner", categories: ["Education"] },
+  sliders: { words: "utility setting tool toolbox reset global setup", categories: ["Utility"] }
+};
+function iconConcept(e) {
+  const words = (text) => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).map((w) => w.replace(/(?<=..)(es|s)$/, ""));
+  const name = words(e.name);
+  const description = words([e.description ?? ""].flat().join(" "));
+  let best = "sliders";
+  let bestScore = 0;
+  for (const [concept, { words: list, categories }] of Object.entries(CONCEPTS)) {
+    const keys = new Set(list.split(" ").map((w) => w.replace(/(?<=..)(es|s)$/, "")));
+    const score = name.reduce((sum, w, i) => sum + (keys.has(w) ? 3 - i / 100 : 0), 0) + description.filter((w) => keys.has(w)).length + (categories.some((c) => e.categories?.includes(c)) ? 2 : 0);
+    if (score > bestScore) [best, bestScore] = [concept, score];
+  }
+  return best;
+}
+var box = (cx, cy, w, h, r = 0) => (x, y) => {
+  const qx = Math.abs(x - cx) - w / 2 + r;
+  const qy = Math.abs(y - cy) - h / 2 + r;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+};
+var circle = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) - r;
+var ring = (cx, cy, r, w) => (x, y) => Math.abs(Math.hypot(x - cx, y - cy) - r) - w / 2;
+var line = (ax, ay, bx, by, w) => (x, y) => {
+  const [dx, dy] = [bx - ax, by - ay];
+  const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot(x - ax - t * dx, y - ay - t * dy) - w / 2;
+};
+var arc = (cx, cy, r, w, from, sweep) => (x, y) => {
+  const t = ((Math.atan2(y - cy, x - cx) - from) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+  if (t <= sweep) return Math.abs(Math.hypot(x - cx, y - cy) - r) - w / 2;
+  const end = (a) => Math.hypot(x - cx - r * Math.cos(a), y - cy - r * Math.sin(a));
+  return Math.min(end(from), end(from + sweep)) - w / 2;
+};
+var polygon = (points) => (x, y) => {
+  let d = Infinity;
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const [ax, ay] = points[i];
+    const [bx, by] = points[j];
+    const [ex, ey, wx, wy] = [bx - ax, by - ay, x - ax, y - ay];
+    const t = Math.max(0, Math.min(1, (wx * ex + wy * ey) / (ex * ex + ey * ey)));
+    d = Math.min(d, Math.hypot(wx - ex * t, wy - ey * t));
+    if (ay > y !== by > y && x < ax + (y - ay) * ex / ey) inside = !inside;
+  }
+  return inside ? -d : d;
+};
+var star = (cx, cy, r) => polygon(Array.from({ length: 8 }, (_, i) => [cx + Math.sin(i * Math.PI / 4) * (i % 2 ? r * 0.3 : r), cy - Math.cos(i * Math.PI / 4) * (i % 2 ? r * 0.3 : r)]));
+var INK = [0.93, 0.93, 0.94];
+var STEEL = [0.45, 0.45, 0.48];
+var PANEL = [0.2, 0.2, 0.22];
+var HOLE = [0.09, 0.09, 0.1];
+var RED = [0.92, 0.27, 0.22];
+var ACCENTS = [[0.64, 0.38, 0.82], [0.93, 0.7, 0.23], [0.31, 0.66, 0.87], [0.36, 0.72, 0.45]];
+function picture(concept, n, a) {
+  const out = [];
+  const add = (shape, colour) => void out.push([shape, colour]);
+  switch (concept) {
+    case "faders":
+      add(box(256, 256, 340, 330, 30), PANEL);
+      for (const [i, x] of [168, 256, 344].entries()) {
+        const y = 160 + n() * 190;
+        add(line(x, 130, x, 382, 14), HOLE);
+        add(line(x, y, x, 382, 14), a[i]);
+        add(box(x, y, 78, 38, 9), INK);
+      }
+      break;
+    case "knobs":
+      for (const [i, x] of [150, 256, 362].entries()) {
+        const value = 0.15 + n() * 0.8;
+        const at = 0.75 * Math.PI + value * 1.5 * Math.PI;
+        add(arc(x, 210, 62, 10, 0.75 * Math.PI, 1.5 * Math.PI), PANEL);
+        add(arc(x, 210, 62, 10, 0.75 * Math.PI, value * 1.5 * Math.PI), a[i]);
+        add(circle(x, 210, 44), PANEL);
+        add(line(x, 210, x + Math.cos(at) * 32, 210 + Math.sin(at) * 32, 9), INK);
+      }
+      add(box(256, 350, 340, 64, 14), PANEL);
+      add(circle(124, 350, 13), a[0]);
+      add(line(162, 350, 300, 350, 10), STEEL);
+      add(line(330, 350, 386, 350, 10), HOLE);
+      break;
+    case "waveform": {
+      const phase = n() * 6;
+      for (let i = 0; i < 19; i++) {
+        const x = 112 + i * 16;
+        const h = 30 + 150 * Math.abs(Math.sin(i * 0.55 + phase) * Math.sin(i * 0.17 + 0.3)) + 30 * n();
+        add(line(x, 256 - h / 2, x, 256 + h / 2, 9), a[Math.min(2, Math.floor(i / 6.4))]);
+      }
+      const playhead = 180 + n() * 150;
+      add(line(playhead, 132, playhead, 380, 5), INK);
+      add(polygon([[playhead - 16, 118], [playhead + 16, 118], [playhead, 140]]), INK);
+      break;
+    }
+    case "keys": {
+      const lit = Math.floor(n() * 7);
+      const litBlack = [0, 1, 3, 4, 5][Math.floor(n() * 5)];
+      for (let i = 0; i < 7; i++) add(box(118 + i * 46, 270, 42, 210, 7), i === lit ? a[1] : INK);
+      for (const i of [0, 1, 3, 4, 5]) add(box(141 + i * 46, 220, 28, 120, 5), i === litBlack ? a[0] : HOLE);
+      break;
+    }
+    case "markers":
+      add(line(96, 372, 416, 372, 8), STEEL);
+      for (const [i, x] of [150, 260, 360].entries()) {
+        const top = 140 + n() * 80;
+        add(line(x, top, x, 372, 9), INK);
+        add(polygon([[x, top - 4], [x + 76, top - 4], [x + 60, top + 26], [x + 76, top + 56], [x, top + 56]]), a[i]);
+      }
+      break;
+    case "record":
+      add(arc(256, 222, 84, 14, 0, Math.PI), STEEL);
+      add(line(256, 306, 256, 360, 14), STEEL);
+      add(line(200, 366, 312, 366, 16), STEEL);
+      add(line(256, 156, 256, 226, 104), [0.78, 0.78, 0.8]);
+      for (let y = 150; y <= 232; y += 18) add(line(218, y, 294, y, 5), STEEL);
+      add(circle(376, 134, 26), RED);
+      break;
+    case "play":
+      add(box(256, 236, 330, 220, 24), PANEL);
+      add(polygon([[226, 180], [226, 292], [318, 236]]), a[1]);
+      add(line(112, 392, 400, 392, 10), HOLE);
+      add(line(112, 392, 140 + n() * 220, 392, 10), a[2]);
+      break;
+    case "tempo": {
+      const swing = (n() - 0.5) * 0.9;
+      add(polygon([[166, 396], [346, 396], [300, 116], [212, 116]]), a[0].map((c) => c * 0.75));
+      add(polygon([[200, 340], [312, 340], [290, 150], [222, 150]]), HOLE);
+      for (let y = 170; y < 330; y += 24) add(line(244, y, 268, y, 4), STEEL);
+      add(box(256, 396, 220, 30, 9), STEEL);
+      add(line(256, 352, 256 + Math.sin(swing) * 210, 352 - Math.cos(swing) * 210, 12), INK);
+      add(box(256 + Math.sin(swing) * 130, 352 - Math.cos(swing) * 130, 48, 34, 8), a[1]);
+      add(circle(256, 352, 16), INK);
+      break;
+    }
+    case "search":
+      for (let i = 0; i < 5; i++) {
+        const h = 30 + n() * 90;
+        add(line(186 + i * 26, 226 - h / 2, 186 + i * 26, 226 + h / 2, 12), a[i % 3]);
+      }
+      add(ring(238, 226, 104, 24), INK);
+      add(line(316, 304, 392, 380, 34), INK);
+      break;
+    case "files":
+      add(box(186, 156, 120, 60, 14), a[2].map((c) => c * 0.7));
+      add(box(256, 268, 330, 230, 22), a[2]);
+      add(line(256, 330, 256, 222, 20), INK);
+      add(line(256, 210, 210, 256, 20), INK);
+      add(line(256, 210, 302, 256, 20), INK);
+      break;
+    case "tracks": {
+      const active = Math.floor(n() * 3);
+      for (const [i, y] of [166, 256, 346].entries()) {
+        const on = i === active;
+        add(box(256, y, 340, 70, 14), PANEL);
+        if (on) add(box(92, y, 10, 70, 4), a[1]);
+        add(circle(136, y, 16), a[i]);
+        add(line(178, y, 250 + n() * 90, y, 12), on ? INK : STEEL);
+      }
+      break;
+    }
+    case "ai":
+      add(star(222, 280, 132), a[0]);
+      add(star(360, 152, 58), a[1]);
+      add(star(370, 370, 34), a[2]);
+      break;
+    case "learn":
+      for (let i = 0; i < 7; i++) {
+        const t = Math.PI + i * Math.PI / 6;
+        add(line(256 + Math.cos(t) * 132, 216 + Math.sin(t) * 132, 256 + Math.cos(t) * 162, 216 + Math.sin(t) * 162, 12), [0.74, 0.56, 0.18]);
+      }
+      add(circle(256, 216, 96), [0.93, 0.7, 0.23]);
+      add(box(256, 318, 92, 46, 10), STEEL);
+      add(line(226, 360, 286, 360, 14), STEEL);
+      add(line(238, 386, 274, 386, 14), STEEL);
+      break;
+    case "sliders":
+      for (const [i, y] of [168, 256, 344].entries()) {
+        const x = 150 + n() * 212;
+        add(line(120, y, 392, y, 12), PANEL);
+        add(line(120, y, x, y, 12), a[i]);
+        add(circle(x, y, 30), INK);
+        add(circle(x, y, 11), HOLE);
+      }
+      break;
+  }
+  return out;
+}
+function hash(text) {
+  let h = 2166136261;
+  for (const ch of text) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
+  return h >>> 0;
+}
+var SCALE = 1.15;
+function png(size, rgb) {
+  const chunk = (type2, data) => {
+    const body = Buffer.concat([Buffer.from(type2, "ascii"), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rows = Buffer.alloc((size * 3 + 1) * size);
+  for (let y = 0; y < size; y++) rgb.copy(rows, y * (size * 3 + 1) + 1, y * size * 3, (y + 1) * size * 3);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+}
+function pngSize(data) {
+  if (data.length < 24 || data.readUInt32BE(0) !== 2303741511 || data.toString("ascii", 12, 16) !== "IHDR") return void 0;
+  return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
+}
+function addOnIcon(e) {
+  let seed = hash(e.id);
+  const n = () => {
+    seed = Math.imul(seed ^ seed >>> 15, 739982445) >>> 0;
+    seed = (seed ^ seed >>> 12) >>> 0;
+    return seed % 10007 / 10007;
+  };
+  const shift = hash(e.id) % ACCENTS.length;
+  const accents = [...ACCENTS.slice(shift), ...ACCENTS.slice(0, shift)];
+  const shapes = picture(iconConcept(e), n, accents);
+  const out = Buffer.alloc(ICON_SIZE * ICON_SIZE * 3);
+  const at = (shape, x, y) => shape((x - 256) / SCALE + 256, (y - 256) / SCALE + 256) * SCALE;
+  for (let by = 0; by < ICON_SIZE; by += 16) {
+    for (let bx = 0; bx < ICON_SIZE; bx += 16) {
+      const near = shapes.filter(([shape]) => at(shape, bx + 8, by + 8) < 12.5);
+      for (let y = by; y < by + 16; y++) {
+        for (let x = bx; x < bx + 16; x++) {
+          const t = y / ICON_SIZE;
+          const light = 0.05 * Math.exp(-((x - 256) ** 2 + (y - 200) ** 2) / 4e4);
+          const colour = [0.19 - 0.11 * t + light, 0.19 - 0.11 * t + light, 0.2 - 0.11 * t + light];
+          for (const [shape, fill] of near) {
+            const cover = Math.max(0, Math.min(1, 0.5 - at(shape, x + 0.5, y + 0.5)));
+            if (cover > 0) for (let k = 0; k < 3; k++) colour[k] = colour[k] + (fill[k] - colour[k]) * cover;
+          }
+          for (let k = 0; k < 3; k++) out[(y * ICON_SIZE + x) * 3 + k] = Math.round(Math.max(0, Math.min(1, colour[k])) * 255);
+        }
+      }
+    }
+  }
+  return png(ICON_SIZE, out);
+}
+function ensureIcons(dir, addOns) {
+  const path = join3(dir, "manifest.json");
+  const raw = JSON.parse(readFileSync2(path, "utf8"));
+  const rawEntries = Array.isArray(raw.add_ons) ? raw.add_ons : [raw];
+  const made = [];
+  const errors = [];
+  const warnings = [];
+  let named = false;
+  for (const [i, e] of addOns.entries()) {
+    const where = `entry ${i} (${e.id})`;
+    if (e["icon"] !== void 0 && e["icon"] !== "" && typeof e["icon"] !== "string") {
+      errors.push(`${where}: "icon" must be a path to a PNG`);
+      continue;
+    }
+    const rel = e["icon"] || (Array.isArray(raw.add_ons) ? `icon-${e.id}.png` : "icon.png");
+    if (isAbsolute(rel) || !resolve2(dir, rel).startsWith(resolve2(dir) + sep2)) {
+      errors.push(`${where}: "icon" must be a path inside the Add On folder, not ${JSON.stringify(rel)}`);
+      continue;
+    }
+    if (existsSync3(join3(dir, rel))) {
+      const size = pngSize(readFileSync2(join3(dir, rel)));
+      if (!size || size.width !== size.height || size.width < MIN_ICON) {
+        warnings.push(`${where}: the icon ${rel} is ${size ? `${size.width} x ${size.height}` : "not a PNG"}; listings need a square PNG of at least ${MIN_ICON} px (${ICON_SIZE} x ${ICON_SIZE} is best). Delete it and remove "icon" from manifest.json to have one made`);
+      }
+    } else if (/\.png$/i.test(rel)) {
+      writeFileSync2(join3(dir, rel), addOnIcon({ id: e.id, name: e.name, description: e.description ?? raw.description, categories: e.categories ?? raw.categories }));
+      made.push(rel);
+    } else {
+      warnings.push(`${where}: the icon ${rel} does not exist; add it, or remove "icon" from manifest.json to have one made`);
+    }
+    if (!e["icon"]) {
+      rawEntries[i]["icon"] = rel;
+      named = true;
+    }
+  }
+  if (named && !errors.length) {
+    const text = readFileSync2(path, "utf8");
+    const indent = /\n([ \t]+)"/.exec(text)?.[1] ?? 2;
+    writeFileSync2(path, `${JSON.stringify(raw, null, indent)}
+`);
+  }
+  return { made, changed: made.length > 0 || named, errors, warnings };
+}
+
 // cli/new.ts
-import { cpSync, existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync2, readdirSync as readdirSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "fs";
-import { isAbsolute, join as join3, relative, resolve as resolve2, sep as sep2 } from "path";
+import { cpSync, existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, readdirSync as readdirSync2, statSync as statSync2, writeFileSync as writeFileSync3 } from "fs";
+import * as nodePath from "path";
+import { join as join4, resolve as resolve3 } from "path";
 var DOTFILES = { npmrc: ".npmrc", gitignore: ".gitignore" };
 var WINDOW_ONLY_FIELDS = ["floating", "show_with_session", "fixed_size", "width", "height"];
 function withoutFields(manifest, fields) {
-  const kept = manifest.split("\n").filter((line) => !fields.some((f) => line.trimStart().startsWith(`"${f}":`)));
+  const kept = manifest.split("\n").filter((line2) => !fields.some((f) => line2.trimStart().startsWith(`"${f}":`)));
   return kept.join("\n").replace(/,(\s*\})\s*$/, "$1\n");
 }
 function slug(name) {
@@ -615,47 +1078,50 @@ function titleCase(name) {
 function walk(dir) {
   const out = [];
   for (const entry of readdirSync2(dir)) {
-    const p = join3(dir, entry);
+    const p = join4(dir, entry);
     if (statSync2(p).isDirectory()) out.push(...walk(p));
     else out.push(p);
   }
   return out;
 }
-function builderPath(dir) {
-  const rel = relative(dir, packageRoot());
-  return isAbsolute(rel) ? packageRoot() : rel.split(sep2).join("/");
+function builderPath(dir, root = packageRoot(), paths = nodePath) {
+  const rel = paths.relative(dir, root);
+  return (paths.isAbsolute(rel) ? root : rel).split(paths.sep).join("/");
 }
 function vendorBundle(target) {
   const src = bundlePath();
   if (!src) throw new Error(`No SDK bundle under ${packageRoot()}. Run "npm run build" in the builder package.`);
-  mkdirSync3(join3(target, "vendor"), { recursive: true });
-  cpSync(src, join3(target, "vendor", "luna.global.js"));
-  if (existsSync3(`${src}.map`)) cpSync(`${src}.map`, join3(target, "vendor", "luna.global.js.map"));
+  mkdirSync3(join4(target, "vendor"), { recursive: true });
+  cpSync(src, join4(target, "vendor", "luna.global.js"));
+  if (existsSync4(`${src}.map`)) cpSync(`${src}.map`, join4(target, "vendor", "luna.global.js.map"));
+}
+function installNote(platform = process.platform) {
+  return platform === "win32" ? "copy into LUNA's Add Ons folder; run it again after each change" : "link into LUNA's Add Ons folder, so edits are live";
 }
 async function newAddOn(args) {
   const name = args.positional[0];
   if (!name) {
-    console.error('usage: ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"] [--target window|app|browser|editor] [--no-floating] [--show-with-session] [--width N --height N] [--template add-on-basic|add-on-typescript] [--dir path]\n  --no-floating, --show-with-session, --width and --height apply to --target window only');
+    console.error('usage: ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"] [--target window|app|page|browser|editor] [--no-floating] [--show-with-session] [--width N --height N] [--template add-on-basic|add-on-typescript] [--dir path]\n  --no-floating, --show-with-session, --width and --height apply to --target window only\n  app: stands on its own (its own sessions, no Timeline or Mixer needed); page: fills the LUNA window, relies on the rest of LUNA and always goes with the open session');
     return 2;
   }
-  const dir = resolve2(flagString(args, "dir") ?? process.cwd(), name);
-  if (existsSync3(dir)) {
+  const dir = resolve3(flagString(args, "dir") ?? process.cwd(), name);
+  if (existsSync4(dir)) {
     console.error(`${dir} already exists`);
     return 1;
   }
   const target = flagString(args, "target") ?? "window";
-  if (!["window", "app", "browser", "editor"].includes(target)) {
-    console.error(`unknown --target "${target}"; use window, app, browser or editor`);
+  if (!["window", "app", "page", "browser", "editor"].includes(target)) {
+    console.error(`unknown --target "${target}"; use window, app, page, browser or editor`);
     return 2;
   }
-  const templates = join3(packageRoot(), "templates");
-  const template = join3(templates, flagString(args, "template") ?? "add-on-basic");
-  if (!existsSync3(template)) {
+  const templates = join4(packageRoot(), "templates");
+  const template = join4(templates, flagString(args, "template") ?? "add-on-basic");
+  if (!existsSync4(template)) {
     console.error(`template not found: ${template}
 available: ${readdirSync2(templates).filter((t) => !t.startsWith(".")).join(", ")}`);
     return 1;
   }
-  const typescript = existsSync3(join3(template, "tsconfig.json"));
+  const typescript = existsSync4(join4(template, "tsconfig.json"));
   const id = flagString(args, "id") ?? `com.example.${slug(name)}`;
   const displayName = flagString(args, "name") ?? flagString(args, "title") ?? titleCase(name);
   const manufacturer = flagString(args, "manufacturer");
@@ -702,17 +1168,20 @@ Pick another with --id com.x.y and/or --name "Name".`);
   };
   for (const file of walk(template)) {
     const rel = file.slice(template.length + 1);
-    const dest = join3(dir, DOTFILES[rel] ?? rel);
-    mkdirSync3(join3(dest, ".."), { recursive: true });
-    let text = readFileSync2(file, "utf8");
+    const dest = join4(dir, DOTFILES[rel] ?? rel);
+    mkdirSync3(join4(dest, ".."), { recursive: true });
+    let text = readFileSync3(file, "utf8");
     for (const [k, v] of Object.entries(replacements)) text = text.replaceAll(k, v);
     if (rel === "manifest.json") {
       const omit = [...isWindow(target) ? [] : WINDOW_ONLY_FIELDS, ...manufacturer ? [] : ["manufacturer"], ...description ? [] : ["description"], ...categories ? [] : ["categories"]];
       if (omit.length) text = withoutFields(text, omit);
     }
-    writeFileSync2(dest, text);
+    writeFileSync3(dest, text);
   }
   vendorBundle(dir);
+  if (target === "page") {
+    console.log('A "page" always goes with the open session: the session reopens on it, closing the session closes it, and it is disabled with no session open. Use --target app for an Add On that stands on its own.\n');
+  }
   if (!categories) {
     const guess = suggestAddOnCategories(`${displayName} ${description ?? ""}`);
     console.log(`No --categories given, so manifest.json has none. Add a "categories" array with one or more of
@@ -729,7 +1198,7 @@ Next:
   npm test                    # runs against Luna.MockEngine, no LUNA needed
   npm run build               # src/ -> dist/main.js, the classic script index.html loads
   npx ua-builder serve        # http://localhost:8790/ (LUNA must be running for live data)
-  npx ua-builder install      # link into LUNA's Add Ons folder; it appears under ${menuFor(target)}
+  npx ua-builder install      # ${installNote()}; it appears under ${menuFor(target)}
   npm run pack                # build, then a .lunaaddon without sources or source maps
 
 Edit src/main.ts for the UI and src/logic.ts for the parts tests exercise; run npm run dev to
@@ -743,7 +1212,7 @@ Next:
   npm install                 # vitest + the SDK for tests
   npm test                    # runs against Luna.MockEngine, no LUNA needed
   npx ua-builder serve        # http://localhost:8790/ (LUNA must be running for live data)
-  npx ua-builder install      # link into LUNA's Add Ons folder; it appears under ${menuFor(target)}
+  npx ua-builder install      # ${installNote()}; it appears under ${menuFor(target)}
 
 Edit main.js for the UI and logic.js for the parts tests exercise. See docs/QUICKSTART.md.`);
   return 0;
@@ -751,9 +1220,9 @@ Edit main.js for the UI and logic.js for the parts tests exercise. See docs/QUIC
 
 // cli/probe.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync4, mkdtempSync, readFileSync as readFileSync3, rmSync, writeFileSync as writeFileSync3 } from "fs";
+import { existsSync as existsSync5, mkdtempSync, readFileSync as readFileSync4, rmSync, writeFileSync as writeFileSync4 } from "fs";
 import { tmpdir } from "os";
-import { join as join4 } from "path";
+import { join as join5 } from "path";
 var DEFAULT_WAIT = `(async () => {
   if (typeof Luna === 'undefined') return true;
   if (typeof Luna.clients !== 'function') return 'no-clients-hook';
@@ -842,21 +1311,47 @@ function mockUrl(url) {
   u.searchParams.set("engine", "mock");
   return u.toString();
 }
+var MAX_VIEWPORT = 16384;
+function viewportRequest(args) {
+  const request2 = { fullPage: args.flags["full-page"] === true };
+  for (const key of ["width", "height"]) {
+    const raw = args.flags[key];
+    if (raw === void 0) continue;
+    const n = typeof raw === "string" ? Number(raw) : NaN;
+    if (!Number.isInteger(n) || n < 1 || n > MAX_VIEWPORT) {
+      return `probe: --${key} needs a whole number of CSS pixels from 1 to ${MAX_VIEWPORT}, for example --${key} ${key === "width" ? 320 : 800}`;
+    }
+    request2[key] = n;
+  }
+  const stray = args.flags["full-page"];
+  if (typeof stray === "string") {
+    return `probe: --full-page takes no value (it read "${stray}"): put it last or before another flag, for example --screenshot page.png --full-page`;
+  }
+  if (request2.fullPage && flagString(args, "screenshot") === void 0) {
+    return "probe: --full-page only changes a screenshot: add --screenshot <file.png>";
+  }
+  return request2;
+}
 async function probe2(args) {
   const url = args.positional[0];
   if (!url) {
-    console.error("usage: ua-builder probe <url> [--expr <js>] [--wait <js>] [--settle <ms>] [--timeout <ms>] [--mock [setup.js]] [--luna-bridge] [--screenshot <file.png>] [--chrome <path>]");
+    console.error("usage: ua-builder probe <url> [--expr <js>] [--wait <js>] [--settle <ms>] [--timeout <ms>] [--mock [setup.js]] [--luna-bridge] [--screenshot <file.png> [--full-page]] [--width <px>] [--height <px>] [--chrome <path>]");
     return 2;
   }
   const mock = args.flags["mock"];
   const mockSetup = typeof mock === "string" ? mock : void 0;
-  if (mockSetup !== void 0 && !existsSync4(mockSetup)) {
+  if (mockSetup !== void 0 && !existsSync5(mockSetup)) {
     console.error(`probe: no mock setup file ${mockSetup} (it should assign globalThis.LunaMockSetup = (engine) => { ... })`);
     return 2;
   }
   const screenshot = flagString(args, "screenshot");
   if (args.flags["screenshot"] === true) {
     console.error("probe: --screenshot needs a file name, for example --screenshot page.png");
+    return 2;
+  }
+  const viewport = viewportRequest(args);
+  if (typeof viewport === "string") {
+    console.error(viewport);
     return 2;
   }
   const target = mock ? mockUrl(url) : url;
@@ -868,7 +1363,7 @@ async function probe2(args) {
     console.error("no Chrome found: pass --chrome <path> or set UA_CHROME");
     return 1;
   }
-  const profile = mkdtempSync(join4(tmpdir(), "ua-probe-"));
+  const profile = mkdtempSync(join5(tmpdir(), "ua-probe-"));
   const browser = spawn(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--autoplay-policy=no-user-gesture-required", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: "ignore" });
   try {
     const cdpPort = await devtoolsPort(profile, timeoutMs);
@@ -876,9 +1371,16 @@ async function probe2(args) {
     const page = await openPage(tab.webSocketDebuggerUrl);
     try {
       await page.send("Page.enable");
+      if (viewport.width !== void 0 || viewport.height !== void 0) {
+        const current = await page.evalJson("[innerWidth, innerHeight]");
+        const width = viewport.width ?? current?.[0] ?? 800;
+        const height = viewport.height ?? current?.[1] ?? 600;
+        await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+        console.error(`probe: viewport ${width}x${height}`);
+      }
       await page.send("Page.addScriptToEvaluateOnNewDocument", { source: FILE_HELPERS });
       if (args.flags["luna-bridge"]) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: FAKE_LUNA_BRIDGE });
-      if (mockSetup !== void 0) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: readFileSync3(mockSetup, "utf8") });
+      if (mockSetup !== void 0) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: readFileSync4(mockSetup, "utf8") });
       await page.send("Page.navigate", { url: target });
       const started = Date.now();
       const timedOut = async (condition) => {
@@ -914,12 +1416,12 @@ async function probe2(args) {
       }
       if (screenshot !== void 0) {
         await page.evaluate(PAINTED);
-        const shot = await page.send("Page.captureScreenshot", { format: "png" });
+        const shot = await page.send("Page.captureScreenshot", viewport.fullPage ? await fullPageCapture(page) : { format: "png" });
         if (!shot.result?.data) {
           console.error("probe: Chrome returned no screenshot");
           return 1;
         }
-        writeFileSync3(screenshot, Buffer.from(shot.result.data, "base64"));
+        writeFileSync4(screenshot, Buffer.from(shot.result.data, "base64"));
         console.error(`probe: wrote ${screenshot}`);
       }
       const result = await page.evaluate(expr);
@@ -943,6 +1445,14 @@ async function probe2(args) {
     }
   }
 }
+async function fullPageCapture(page) {
+  const metrics = (await page.send("Page.getLayoutMetrics")).result;
+  const size = metrics?.cssContentSize ?? metrics?.contentSize;
+  if (!size) return { format: "png" };
+  const viewportWidth = Number(await page.evalJson("innerWidth")) || 0;
+  const width = Math.ceil(Math.max(size.width, viewportWidth));
+  return { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width, height: Math.ceil(size.height), scale: 1 } };
+}
 function findChrome() {
   const candidates = [
     process.env["UA_CHROME"],
@@ -953,14 +1463,19 @@ function findChrome() {
     "/usr/bin/chromium",
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
   ].filter((c) => typeof c === "string" && c.length > 0);
-  return candidates.find((c) => existsSync4(c));
+  return candidates.find((c) => existsSync5(c));
 }
 async function devtoolsPort(profile, timeoutMs) {
-  const file = join4(profile, "DevToolsActivePort");
+  const file = join5(profile, "DevToolsActivePort");
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    if (existsSync4(file)) {
-      const port = Number(readFileSync3(file, "utf8").split("\n")[0]);
+    if (existsSync5(file)) {
+      let text = "";
+      try {
+        text = readFileSync4(file, "utf8");
+      } catch {
+      }
+      const port = Number(text.split("\n")[0]);
       if (Number.isFinite(port) && port > 0) return port;
     }
     await sleep(100);
@@ -1002,95 +1517,19 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-// cli/zip.ts
-import { deflateRawSync } from "zlib";
-var CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-function crc32(data) {
-  let c = 4294967295;
-  for (const byte of data) c = CRC_TABLE[(c ^ byte) & 255] ^ c >>> 8;
-  return (c ^ 4294967295) >>> 0;
-}
-function dosDateTime(date) {
-  const year = Math.max(1980, date.getFullYear());
-  return {
-    time: date.getHours() << 11 | date.getMinutes() << 5 | date.getSeconds() >> 1,
-    date: year - 1980 << 9 | date.getMonth() + 1 << 5 | date.getDate()
-  };
-}
-var UTF8_NAMES = 2048;
-var MADE_BY_UNIX = 3 << 8 | 20;
-var VERSION_NEEDED = 20;
-var MAX_32 = 4294967295;
-function createZip(entries) {
-  if (entries.length > 65535) throw new Error(`zip: ${entries.length} entries is more than a zip without zip64 holds`);
-  const chunks = [];
-  const central = [];
-  let offset = 0;
-  for (const entry of entries) {
-    const name = Buffer.from(entry.name, "utf8");
-    const raw = entry.data ?? Buffer.alloc(0);
-    const deflated = raw.length ? deflateRawSync(raw, { level: 9 }) : raw;
-    const method = deflated.length < raw.length ? 8 : 0;
-    const body = method === 8 ? deflated : raw;
-    if (raw.length > MAX_32 || offset > MAX_32) throw new Error(`zip: ${entry.name} does not fit in a zip without zip64`);
-    const crc = crc32(raw);
-    const { time, date } = dosDateTime(entry.mtime);
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(67324752, 0);
-    local.writeUInt16LE(VERSION_NEEDED, 4);
-    local.writeUInt16LE(UTF8_NAMES, 6);
-    local.writeUInt16LE(method, 8);
-    local.writeUInt16LE(time, 10);
-    local.writeUInt16LE(date, 12);
-    local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(body.length, 18);
-    local.writeUInt32LE(raw.length, 22);
-    local.writeUInt16LE(name.length, 26);
-    local.writeUInt16LE(0, 28);
-    const isFolder = entry.name.endsWith("/");
-    const header = Buffer.alloc(46);
-    header.writeUInt32LE(33639248, 0);
-    header.writeUInt16LE(MADE_BY_UNIX, 4);
-    header.writeUInt16LE(VERSION_NEEDED, 6);
-    header.writeUInt16LE(UTF8_NAMES, 8);
-    header.writeUInt16LE(method, 10);
-    header.writeUInt16LE(time, 12);
-    header.writeUInt16LE(date, 14);
-    header.writeUInt32LE(crc, 16);
-    header.writeUInt32LE(body.length, 20);
-    header.writeUInt32LE(raw.length, 24);
-    header.writeUInt16LE(name.length, 28);
-    header.writeUInt32LE(((entry.mode & 65535) << 16 | (isFolder ? 16 : 0)) >>> 0, 38);
-    header.writeUInt32LE(offset, 42);
-    chunks.push(local, name, body);
-    central.push(header, name);
-    offset += local.length + name.length + body.length;
-  }
-  const centralSize = central.reduce((n, b) => n + b.length, 0);
-  if (offset > MAX_32) throw new Error("zip: archive does not fit in a zip without zip64");
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(101010256, 0);
-  end.writeUInt16LE(entries.length, 8);
-  end.writeUInt16LE(entries.length, 10);
-  end.writeUInt32LE(centralSize, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...chunks, ...central, end]);
-}
-
 // cli/pack.ts
 function isExcluded(name) {
   return name === "node_modules" || name === ".git" || name === "tests" || name === "package-lock.json" || name.startsWith("vitest.config.") || name.endsWith(".zip") || name.endsWith(".lunaaddon");
 }
 function isEjectOutput(folder) {
-  return existsSync5(join5(folder, "serve.py")) && existsSync5(join5(folder, "__engine", "luna-engine.js"));
+  if (existsSync6(join6(folder, "serve.py")) && existsSync6(join6(folder, "__engine", "luna-engine.js"))) return true;
+  if (!existsSync6(join6(folder, "README.txt"))) return false;
+  try {
+    const manifest = JSON.parse(readFileSync5(join6(folder, "manifest.json"), "utf8"));
+    return typeof manifest === "object" && manifest !== null && typeof manifest["wasm_version"] === "string";
+  } catch {
+    return false;
+  }
 }
 var BUILD_CONFIG = /^(tsconfig(\..+)?\.json|(vite|rollup|webpack|esbuild|rspack)\.config\.[cm]?[jt]s)$/;
 function hasBuildStep(dir) {
@@ -1119,7 +1558,7 @@ function collect(dir, top, keepMaps) {
     const at = entries.length;
     entries.push({ name: `${prefix}/`, mtime: stat.mtime, mode: 16877 });
     for (const name of readdirSync3(folder).sort()) {
-      if (isRoot && (isExcluded(name) || isEjectOutput(join5(folder, name)))) continue;
+      if (isRoot && (isExcluded(name) || isEjectOutput(join6(folder, name)))) continue;
       if (isJunk(name)) {
         skipped++;
         continue;
@@ -1128,7 +1567,7 @@ function collect(dir, top, keepMaps) {
         buildOnly.push(`${prefix}/${name}`.slice(top.length + 1));
         continue;
       }
-      const path = join5(folder, name);
+      const path = join6(folder, name);
       let entryStat;
       try {
         entryStat = statSync3(path);
@@ -1137,7 +1576,7 @@ function collect(dir, top, keepMaps) {
       }
       if (entryStat.isDirectory()) walk2(path, `${prefix}/${name}`, false);
       else if (entryStat.isFile()) {
-        entries.push({ name: `${prefix}/${name}`, data: readFileSync4(path), mtime: entryStat.mtime, mode: 32768 | entryStat.mode & 511 });
+        entries.push({ name: `${prefix}/${name}`, data: readFileSync5(path), mtime: entryStat.mtime, mode: 32768 | entryStat.mode & 511 });
       }
     }
     if (!isRoot && entries.length === at + 1) entries.pop();
@@ -1145,33 +1584,43 @@ function collect(dir, top, keepMaps) {
   walk2(dir, top, true);
   return { entries, skipped, buildOnly };
 }
+function pageReferences(dir, pages) {
+  const refs = [];
+  for (const page of new Set(pages)) {
+    const html = page.split(/[?#]/)[0];
+    const path = join6(dir, html);
+    if (!existsSync6(path)) continue;
+    const text = readFileSync5(path, "utf8").replace(/<!--[\s\S]*?-->/g, "");
+    for (const [tag] of text.matchAll(/<(script|link)\b[^>]*>/gi)) {
+      const ref = /\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+      const url = ref?.[1] ?? ref?.[2];
+      if (!url || /^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(url)) {
+        refs.push({ html, tag, url: url ?? "", rel: "" });
+        continue;
+      }
+      const rel = posix.normalize(posix.join(posix.dirname(html.split(sep3).join("/")), decodeURI(url.split(/[?#]/)[0])));
+      refs.push({ html, tag, url, rel });
+    }
+  }
+  return refs;
+}
 function checkPageReferences(dir, pages, packed) {
   const errors = [];
   const warnings = [];
-  for (const page of new Set(pages)) {
-    const html = page.split(/[?#]/)[0];
-    const path = join5(dir, html);
-    if (!existsSync5(path)) continue;
-    const text = readFileSync4(path, "utf8").replace(/<!--[\s\S]*?-->/g, "");
-    for (const [tag] of text.matchAll(/<(script|link)\b[^>]*>/gi)) {
-      if (/^<script/i.test(tag) && /\stype\s*=\s*["']?module\b/i.test(tag)) {
-        warnings.push(`${html}: ${tag} is a module script, which LUNA on Windows will not run (it loads Add Ons from file://). Bundle to a classic script instead.`);
-      }
-      const ref = /\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-      const url = ref?.[1] ?? ref?.[2];
-      if (!url || /^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(url)) continue;
-      const rel = posix.normalize(posix.join(posix.dirname(html.split(sep3).join("/")), decodeURI(url.split(/[?#]/)[0])));
-      if (packed.has(rel)) continue;
-      errors.push(
-        existsSync5(join5(dir, rel)) ? `${html} loads ${url}, which the pack leaves out (a source, source map or build file). Load the built file instead.` : `${html} loads ${url}, which does not exist.${rel.startsWith("dist/") ? " Run the build first (npm run build)." : ""}`
-      );
+  for (const { html, tag, url, rel } of pageReferences(dir, pages)) {
+    if (/^<script/i.test(tag) && /\stype\s*=\s*["']?module\b/i.test(tag)) {
+      warnings.push(`${html}: ${tag} is a module script, which LUNA on Windows will not run (it loads Add Ons from file://). Bundle to a classic script instead.`);
     }
+    if (!rel || packed.has(rel)) continue;
+    errors.push(
+      existsSync6(join6(dir, rel)) ? `${html} loads ${url}, which the pack leaves out (a source, source map or build file). Load the built file instead.` : `${html} loads ${url}, which does not exist.${rel.startsWith("dist/") ? " Run the build first (npm run build)." : ""}`
+    );
   }
   return { errors, warnings };
 }
 async function ensureScreenshots(dir, addOns) {
-  const path = join5(dir, "manifest.json");
-  const raw = JSON.parse(readFileSync4(path, "utf8"));
+  const path = join6(dir, "manifest.json");
+  const raw = JSON.parse(readFileSync5(path, "utf8"));
   const rawEntries = Array.isArray(raw.add_ons) ? raw.add_ons : [raw];
   const made = [];
   const errors = [];
@@ -1184,24 +1633,24 @@ async function ensureScreenshots(dir, addOns) {
       continue;
     }
     const rel = e["screenshot"] ?? (Array.isArray(raw.add_ons) ? `screenshot-${e.id}.png` : "screenshot.png");
-    if (isAbsolute2(rel) || !resolve3(dir, rel).startsWith(resolve3(dir) + sep3)) {
+    if (isAbsolute2(rel) || !resolve4(dir, rel).startsWith(resolve4(dir) + sep3)) {
       errors.push(`${where}: "screenshot" must be a path inside the Add On folder, not ${JSON.stringify(rel)}`);
       continue;
     }
-    if (!existsSync5(join5(dir, rel))) {
-      const page = e.html ? pathToFileURL(join5(dir, e.html.split(/[?#]/)[0])).href : e.url;
+    if (!existsSync6(join6(dir, rel))) {
+      const page = e.html ? pathToFileURL(join6(dir, e.html.split(/[?#]/)[0])).href : e.url;
       const log = console.log;
       console.log = () => {
       };
       let code;
       try {
-        code = await probe2(parseArgs([page, "--mock", "--screenshot", join5(dir, rel), "--expr", "null"]));
+        code = await probe2(parseArgs([page, "--mock", "--screenshot", join6(dir, rel), "--expr", "null"]));
       } catch {
         code = 1;
       } finally {
         console.log = log;
       }
-      if (code !== 0 || !existsSync5(join5(dir, rel))) {
+      if (code !== 0 || !existsSync6(join6(dir, rel))) {
         warnings.push(`${where}: no screenshot, and one could not be made (it needs Chrome, and the page to load on the mock engine). Packed without one; add a picture of the Add On to the folder and name it in manifest.json, for example "screenshot": "screenshot.png"`);
         continue;
       }
@@ -1213,23 +1662,40 @@ async function ensureScreenshots(dir, addOns) {
     }
   }
   if (named && !errors.length) {
-    const text = readFileSync4(path, "utf8");
+    const text = readFileSync5(path, "utf8");
     const indent = /\n([ \t]+)"/.exec(text)?.[1] ?? 2;
-    writeFileSync4(path, `${JSON.stringify(raw, null, indent)}
+    writeFileSync5(path, `${JSON.stringify(raw, null, indent)}
 `);
   }
   return { made, changed: made.length > 0 || named, errors, warnings };
 }
+async function ensureIconsAndScreenshots(dir, addOns) {
+  const icons = ensureIcons(dir, addOns);
+  if (icons.errors.length) return { changed: false, errors: icons.errors, warnings: [], made: [] };
+  const shots = await ensureScreenshots(dir, addOns);
+  const made = [];
+  if (icons.made.length) made.push(`Made ${icons.made.join(", ")} from what the Add On does, named in manifest.json as "icon". Replace it with your own square PNG (512 x 512) any time`);
+  if (shots.made.length) made.push(`Made ${shots.made.join(", ")} with the page on the mock engine, named in manifest.json as "screenshot". Replace it with your own picture any time, or delete it to make a fresh one`);
+  return { changed: icons.changed || shots.changed, errors: shots.errors, warnings: [...icons.warnings, ...shots.warnings], made };
+}
 async function pack(args) {
-  const dir = resolve3(args.positional[0] ?? process.cwd());
+  if (typeof args.flags["web"] === "string") {
+    console.error(`Not packed: --web takes no value (got "${args.flags["web"]}"); put the Add On folder before it.`);
+    return 1;
+  }
+  const dir = resolve4(args.positional[0] ?? process.cwd());
   const { entries: addOns } = readManifest(dir);
-  if (existsSync5(join5(dir, "vendor", "luna.global.js")) && !args.flags["no-vendor"]) {
+  if (existsSync6(join6(dir, "vendor", "luna.global.js")) && !args.flags["no-vendor"]) {
     vendorBundle(dir);
     console.log("Refreshed vendor/luna.global.js");
   }
-  let out = resolve3(flagString(args, "out") ?? `${basename(dir)}.lunaaddon`);
+  let out = resolve4(flagString(args, "out") ?? `${basename(dir)}.lunaaddon`);
   if (!out.endsWith(".lunaaddon")) out += ".lunaaddon";
   const top = basename(dir);
+  if (args.flags["web"] === true) {
+    if (addOns.some(declaresWasm)) return packWeb(args, dir, top, out);
+    console.warn(`warning: --web packs for the web only an Add On that lists "${WASM_TARGET}" in its "targets", and none in manifest.json does; packing it for LUNA only.`);
+  }
   const { entries, skipped, buildOnly } = collect(dir, top, !!args.flags["source-maps"]);
   const packed = new Set(entries.filter((e) => e.data).map((e) => e.name.slice(top.length + 1)));
   const pages = addOns.flatMap((a) => a.html ? [a.html] : []);
@@ -1240,17 +1706,17 @@ async function pack(args) {
   - ${errors.join("\n  - ")}`);
     return 1;
   }
-  const shots = await ensureScreenshots(dir, addOns);
-  if (shots.errors.length) {
+  const images = await ensureIconsAndScreenshots(dir, addOns);
+  if (images.errors.length) {
     console.error(`Not packed; manifest.json is wrong:
-  - ${shots.errors.join("\n  - ")}`);
+  - ${images.errors.join("\n  - ")}`);
     return 1;
   }
-  for (const w of shots.warnings) console.warn(`warning: ${w}`);
+  for (const w of images.warnings) console.warn(`warning: ${w}`);
   rmSync2(out, { recursive: true, force: true });
-  writeFileSync4(out, createZip(shots.changed ? collect(dir, top, !!args.flags["source-maps"]).entries : entries));
+  writeFileSync5(out, createZip(images.changed ? collect(dir, top, !!args.flags["source-maps"]).entries : entries));
   console.log(`Packed ${addOns.length} Add On(s) -> ${out}`);
-  if (shots.made.length) console.log(`Made ${shots.made.join(", ")} with the page on the mock engine, named in manifest.json as "screenshot". Replace it with your own picture any time, or delete it to make a fresh one`);
+  for (const line2 of images.made) console.log(line2);
   if (skipped) console.log(`Left out ${skipped} dotfile(s) and OS metadata file(s)`);
   if (buildOnly.length) {
     const shown = buildOnly.slice(0, 6).join(", ") + (buildOnly.length > 6 ? `, and ${buildOnly.length - 6} more` : "");
@@ -1263,34 +1729,97 @@ async function pack(args) {
 // cli/engine-build.ts
 var ENGINE_FILES = ["luna-engine.js", "luna-engine.wasm", "build.json"];
 var ENGINE_FOLDERS = ["plugins"];
+var START_FILES = ["luna-engine.js", "luna-engine.wasm"];
+var MANIFEST_FILE = "files.json";
 function engineFiles(dir) {
-  const missing = ["luna-engine.js", "luna-engine.wasm"].filter((f) => !existsSync6(join6(dir, f)));
+  const missing = START_FILES.filter((f) => !existsSync7(join7(dir, f)));
   if (missing.length) throw new Error(`${dir} is not a wasm engine build (no ${missing.join(" or ")})`);
+  const listed = listedFiles(dir);
+  if (listed) {
+    return listed.map((path) => {
+      const file = join7(dir, ...path.split("/"));
+      const stat = statSync4(file);
+      return { path, file, mtime: stat.mtime, mode: stat.mode & 511 };
+    });
+  }
   const files = [];
   const add = (file, path) => {
     const stat = statSync4(file);
     if (stat.isDirectory()) {
-      for (const child of readdirSync4(file).sort()) if (!isJunk(child)) add(join6(file, child), `${path}/${child}`);
+      for (const child of readdirSync4(file).sort()) if (!isJunk(child)) add(join7(file, child), `${path}/${child}`);
     } else if (stat.isFile()) {
       files.push({ path, file, mtime: stat.mtime, mode: stat.mode & 511 });
     }
   };
-  for (const f of [...ENGINE_FILES, ...ENGINE_FOLDERS]) if (existsSync6(join6(dir, f))) add(join6(dir, f), f);
+  for (const f of [...ENGINE_FILES, ...ENGINE_FOLDERS]) if (existsSync7(join7(dir, f))) add(join7(dir, f), f);
   return files;
 }
 function readEngineId(dir) {
+  const id = readBuildJson(dir)?.["engine_id"];
+  return typeof id === "string" ? id : void 0;
+}
+function engineIdOf(files) {
+  const lines = Object.keys(files).filter((path) => path !== "build.json").sort().map((path) => `${path} ${files[path]}
+`).join("");
+  return createHash("sha256").update(lines, "utf8").digest("hex").slice(0, 12);
+}
+function enginePluginIds(paths) {
+  const ids = /* @__PURE__ */ new Set();
+  for (const path of paths) {
+    const m = /^plugins\/([^/]+)\.lunacomponent\//.exec(path);
+    if (m) ids.add(m[1]);
+  }
+  return ids.size ? [...ids].sort() : void 0;
+}
+function listsFiles(dir) {
+  const build = readBuildJson(dir);
+  return build !== void 0 && "files" in build;
+}
+function readBuildJson(dir) {
   try {
-    const id = JSON.parse(readFileSync5(join6(dir, "build.json"), "utf8")).engine_id;
-    return typeof id === "string" ? id : void 0;
+    const build = JSON.parse(readFileSync6(join7(dir, "build.json"), "utf8"));
+    return build !== null && typeof build === "object" && !Array.isArray(build) ? build : void 0;
   } catch {
     return void 0;
+  }
+}
+function listedFiles(dir) {
+  const build = readBuildJson(dir);
+  if (build === void 0 || !("files" in build)) return void 0;
+  const listed = build["files"];
+  const where = `${join7(dir, "build.json")}'s "files"`;
+  if (!Array.isArray(listed) || !listed.every((p) => typeof p === "string")) throw new Error(`${where} is not a list of paths`);
+  const paths = [.../* @__PURE__ */ new Set(["build.json", ...listed])].sort();
+  const problems = [];
+  for (const path of paths) {
+    if (!isFolderPath(path)) problems.push(`${JSON.stringify(path)} is not a path inside the folder`);
+    else if (path === MANIFEST_FILE) problems.push(`it lists ${MANIFEST_FILE}, the manifest a published folder carries`);
+    else if (!isFile(join7(dir, ...path.split("/")))) problems.push(`it lists ${path}, which the build does not have`);
+  }
+  for (const name of START_FILES) if (!paths.includes(name)) problems.push(`it leaves out ${name}, which the engine starts from`);
+  if (problems.length) throw new Error(`${where} cannot be used: ${problems.join("; ")}`);
+  return paths;
+}
+function isFolderPath(path) {
+  return path !== "" && !path.includes("\\") && path.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+}
+function isFile(path) {
+  try {
+    return statSync4(path).isFile();
+  } catch {
+    return false;
   }
 }
 
 // cli/engine-remote.ts
 var ENGINE_CACHE_ENV = "UA_WASM_ENGINE_CACHE";
-var KNOWN_FILE = "luna-versions.json";
+var KNOWN_FILE = "engine-versions.json";
+var LATEST_FILE = "latest.json";
+var LISTING_FILE = "files.json";
+var CACHED_LISTING = "files.json";
+var REQUIRED_FILES = ["luna-engine.js", "luna-engine.wasm"];
 var ENGINE_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
+var ENGINE_VERSION = /^\d+_\d+_\d+_\d+$/;
 var IDLE_TIMEOUT_MS = 3e4;
 var SCHEMA = 1;
 function checkSchema(doc, what) {
@@ -1299,154 +1828,294 @@ function checkSchema(doc, what) {
   if (typeof schema === "number" && schema > SCHEMA) throw new Error(`${what} uses schema ${schema}, and this ua-builder reads only schema ${SCHEMA}; update the LUNA Builder SDK`);
   throw new Error(`${what} has no usable schema (expected ${SCHEMA}, got ${JSON.stringify(schema)})`);
 }
-function normalizeLunaVersion(version) {
-  const parts = version.trim().split(".");
-  if (parts.length > 3 || parts.some((p) => !/^\d+$/.test(p))) {
-    throw new Error(`"${version}" is not a LUNA version (expected major.minor.patch, e.g. 3.2.0)`);
+function checkEngineVersion(version) {
+  const v = version.trim();
+  if (!ENGINE_VERSION.test(v)) throw new Error(`"${version}" is not a wasm engine version (expected major_minor_patch_build, e.g. 1_0_0_10)`);
+  return v;
+}
+function engineMajor(version) {
+  return Number(checkEngineVersion(version).split("_")[0]);
+}
+function compareEngineVersions(a, b) {
+  const pa = checkEngineVersion(a).split("_").map(Number);
+  const pb = checkEngineVersion(b).split("_").map(Number);
+  for (let i = 0; i < pa.length; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
   }
-  while (parts.length < 3) parts.push("0");
-  return parts.map(Number).join(".");
+  return 0;
 }
 function engineCacheDir() {
   const env = process.env[ENGINE_CACHE_ENV];
-  if (env) return resolve4(env);
-  if (process.platform === "darwin") return join7(homedir(), "Library", "Caches", "ua-builder", "engines");
-  if (process.platform === "win32") return join7(process.env["LOCALAPPDATA"] ?? join7(homedir(), "AppData", "Local"), "ua-builder", "engines");
-  return join7(process.env["XDG_CACHE_HOME"] ?? join7(homedir(), ".cache"), "ua-builder", "engines");
+  if (env) return resolve5(env);
+  if (process.platform === "darwin") return join8(homedir(), "Library", "Caches", "ua-builder", "engines");
+  if (process.platform === "win32") return join8(process.env["LOCALAPPDATA"] ?? join8(homedir(), "AppData", "Local"), "ua-builder", "engines");
+  return join8(process.env["XDG_CACHE_HOME"] ?? join8(homedir(), ".cache"), "ua-builder", "engines");
 }
 async function resolveRemoteEngine(options) {
-  const log = options.log ?? (() => void 0);
-  const idleMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
-  const lunaVersion = normalizeLunaVersion(options.lunaVersion);
-  const base = options.base.replace(/\/+$/, "");
-  const cacheRoot = options.cacheDir ?? engineCacheDir();
-  const remembered = readKnown(cacheRoot).remotes[base]?.[lunaVersion];
-  if (remembered !== void 0 && ENGINE_ID.test(remembered) && existsSync7(join7(cacheRoot, remembered, "files.json"))) {
-    return { dir: join7(cacheRoot, remembered), engineId: remembered, lunaVersion };
-  }
-  const index = await fetchJson(`${base}/index.json`, idleMs);
-  checkSchema(index, `the engine remote's ${base}/index.json`);
-  const known = index.luna && typeof index.luna === "object" ? index.luna : {};
-  const engineId = known[lunaVersion];
-  if (typeof engineId !== "string") {
-    const versions = Object.keys(known).sort(compareVersions);
-    throw new Error(`the engine remote ${base} has no engine for LUNA ${lunaVersion}${versions.length ? ` (it has ${versions.join(", ")})` : " (its index is empty)"}`);
-  }
-  if (!ENGINE_ID.test(engineId)) throw new Error(`the engine remote's index names an invalid engine_id "${engineId}" for LUNA ${lunaVersion}`);
-  const dir = join7(cacheRoot, engineId);
-  if (!existsSync7(join7(dir, "files.json"))) await downloadEngine(base, engineId, lunaVersion, dir, log, idleMs);
-  remember(cacheRoot, base, lunaVersion, engineId);
-  return { dir, engineId, lunaVersion };
+  const { base, cacheRoot, log, idleMs } = remoteSetup(options);
+  const version = checkEngineVersion(options.version);
+  const remembered = cachedEngine(cacheRoot, base, version);
+  if (remembered) return remembered;
+  const engineUrl = `${base}/${version}`;
+  const listing = await fetchListing(base, version, idleMs);
+  const dir = join8(cacheRoot, listing.engine_id);
+  if (!existsSync8(join8(dir, CACHED_LISTING))) await downloadEngine(engineUrl, listing, dir, log, idleMs);
+  remember(cacheRoot, base, version, listing.engine_id);
+  return { dir, engineId: listing.engine_id, version };
 }
-async function downloadEngine(base, engineId, lunaVersion, dir, log, idleMs) {
-  const engineUrl = `${base}/engines/${engineId}`;
-  const listing = await fetchJson(`${engineUrl}/files.json`, idleMs);
-  checkSchema(listing, `${engineUrl}/files.json`);
-  if (listing.engine_id !== engineId || !listing.files || typeof listing.files !== "object") {
-    throw new Error(`${engineUrl}/files.json does not describe engine ${engineId}`);
+async function resolveLatestEngine(options) {
+  const { base, cacheRoot, idleMs } = remoteSetup(options);
+  const { major } = options;
+  let latest;
+  try {
+    latest = await latestEngineVersions(base, idleMs);
+  } catch (err) {
+    if (err.status !== void 0) throw err;
+    const fallback = newestCached(cacheRoot, base, major);
+    if (!fallback) throw new Error(`${errorMessage(err)}, and no wasm engine ${major}_* from it is cached`);
+    return { ...fallback, offline: { reason: errorMessage(err) } };
   }
+  return resolveRemoteEngine({ ...options, version: pickLatest(latest, major, base) });
+}
+function pickLatest(latest, major, base) {
+  const version = latest[major];
+  if (version !== void 0) return version;
+  const newest = Object.keys(latest).map(Number).sort((a, b) => b - a)[0];
+  if (newest !== void 0 && newest > major) {
+    throw new Error(`the latest wasm engine on ${base} is ${latest[newest]}, and this LUNA Builder SDK supports only wasm engine ${major}; install a newer LUNA Builder SDK`);
+  }
+  throw new Error(`this LUNA Builder SDK needs wasm engine ${major}, and ${base} has none; no engine ${major} has been published yet`);
+}
+async function checkRemoteEngine(options) {
+  const base = options.base.replace(/\/+$/, "");
+  const idleMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+  const version = checkEngineVersion(options.version);
+  const listing = await fetchListing(base, version, idleMs);
+  const url = `${base}/${version}/`;
+  const files = Object.entries(listing.files);
+  for (const [path] of files) checkEnginePath(path);
+  const missing = REQUIRED_FILES.filter((f) => !listing.files[f]);
+  if (missing.length) throw new Error(`${url}${LISTING_FILE} does not list ${missing.join(" or ")}`);
+  const problems = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const [path, expected] = files[next++];
+      const size = await remoteSize(`${url}${encodePath(path)}`, idleMs);
+      if (size === "missing") problems.push(`${path} is missing`);
+      else if (size !== void 0 && size !== expected.size) problems.push(`${path} is ${size} bytes, not the ${expected.size} its listing says`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(options.concurrency ?? 6, files.length) }, worker));
+  if (problems.length) {
+    problems.sort();
+    throw new Error(`engine ${version} on ${base} is incomplete: ${problems.slice(0, 5).join("; ")}${problems.length > 5 ? `; and ${problems.length - 5} more` : ""}`);
+  }
+  return { url, engineId: listing.engine_id, version, files: files.length, bytes: files.reduce((n, [, f]) => n + f.size, 0), paths: files.map(([p]) => p).sort() };
+}
+async function fetchListing(base, version, idleMs) {
+  const url = `${base}/${version}/${LISTING_FILE}`;
+  let doc;
+  try {
+    doc = await fetchJson(url, idleMs);
+  } catch (err) {
+    const status = err.status;
+    if (status === 404 || status === 403) throw new Error(`the engine remote ${base} has no engine ${version} (${errorMessage(err)})`);
+    throw err;
+  }
+  return engineListing(doc, url, version);
+}
+async function latestEngineVersions(base, timeoutMs = IDLE_TIMEOUT_MS) {
+  const root = base.replace(/\/+$/, "");
+  const url = `${root}/${LATEST_FILE}`;
+  let doc;
+  try {
+    doc = await fetchJson(url, timeoutMs);
+  } catch (err) {
+    const status = err.status;
+    if (status !== void 0) throw Object.assign(new Error(`the engine remote ${root} does not name its latest engines (${errorMessage(err)})`), { status });
+    throw new Error(`could not reach the engine remote ${root}: ${errorMessage(err).replace(`${url}: `, "")}`);
+  }
+  checkSchema(doc, url);
+  const listed = doc.latest;
+  if (!listed || typeof listed !== "object" || Array.isArray(listed)) throw new Error(`${url} has no "latest" object`);
+  const out = {};
+  for (const [key, version] of Object.entries(listed)) {
+    const ok = /^\d+$/.test(key) && typeof version === "string" && ENGINE_VERSION.test(version) && engineMajor(version) === Number(key);
+    if (!ok) throw new Error(`${url} lists ${JSON.stringify(version)} as the latest engine ${key}, which is not a version of that major`);
+    out[Number(key)] = version;
+  }
+  return out;
+}
+function remoteSetup(options) {
+  return {
+    base: options.base.replace(/\/+$/, ""),
+    cacheRoot: options.cacheDir ?? engineCacheDir(),
+    log: options.log ?? (() => void 0),
+    idleMs: options.idleTimeoutMs ?? IDLE_TIMEOUT_MS
+  };
+}
+function cachedEngine(cacheRoot, base, version) {
+  const id = readKnown(cacheRoot).remotes[base]?.[version];
+  return id !== void 0 && ENGINE_ID.test(id) && existsSync8(join8(cacheRoot, id, CACHED_LISTING)) ? { dir: join8(cacheRoot, id), engineId: id, version } : void 0;
+}
+function newestCached(cacheRoot, base, major) {
+  const versions = Object.keys(readKnown(cacheRoot).remotes[base] ?? {}).filter((v) => ENGINE_VERSION.test(v) && engineMajor(v) === major).sort(compareEngineVersions).reverse();
+  for (const v of versions) {
+    const hit = cachedEngine(cacheRoot, base, v);
+    if (hit) return hit;
+  }
+  return void 0;
+}
+function engineListing(doc, url, version) {
+  checkSchema(doc, url);
+  const listing = doc;
+  if (listing.engine_version !== version) throw new Error(`${url} is for engine ${JSON.stringify(listing.engine_version)}, not ${version}`);
+  if (typeof listing.engine_id !== "string" || !ENGINE_ID.test(listing.engine_id)) throw new Error(`${url} names an invalid engine_id ${JSON.stringify(listing.engine_id)}`);
+  if (!listing.files || typeof listing.files !== "object") throw new Error(`${url} lists no files`);
+  return listing;
+}
+async function downloadEngine(engineUrl, listing, dir, log, idleMs) {
+  const { engine_id: engineId, engine_version: version } = listing;
   const files = Object.entries(listing.files);
   const total = files.reduce((n, [, f]) => n + (f.size ?? 0), 0);
-  log(`Downloading wasm engine ${engineId} for LUNA ${lunaVersion} (${(total / 1e6).toFixed(1)} MB) from ${base}`);
+  log(`Downloading wasm engine ${version} (${engineId}, ${(total / 1e6).toFixed(1)} MB) from ${engineUrl}`);
   mkdirSync4(dirname2(dir), { recursive: true });
   const partial = `${dir}.partial-${process.pid}-${Date.now()}`;
   try {
     for (const [path, expected] of files) {
       const target = safeEnginePath(partial, path);
       mkdirSync4(dirname2(target), { recursive: true });
-      const got = await fetchToFile(`${engineUrl}/${path.split("/").map(encodeURIComponent).join("/")}`, target, expected.size, idleMs);
+      const got = await fetchToFile(`${engineUrl}/${encodePath(path)}`, target, expected.size, idleMs);
       if (got.size !== expected.size) throw new Error(`${path}: expected ${expected.size} bytes, got ${got.size}`);
       if (got.sha256 !== expected.sha256) throw new Error(`${path}: hash mismatch (expected ${expected.sha256}, got ${got.sha256})`);
     }
-    for (const required of ["luna-engine.js", "luna-engine.wasm"]) {
-      if (!existsSync7(join7(partial, required))) throw new Error(`files.json does not list ${required}`);
+    for (const required of REQUIRED_FILES) {
+      if (!existsSync8(join8(partial, required))) throw new Error(`${LISTING_FILE} does not list ${required}`);
     }
     const builtId = readEngineId(partial);
     if (builtId !== engineId) throw new Error(`its build.json says engine ${builtId ?? "(none)"}, not ${engineId}`);
-    writeFileSync5(join7(partial, "files.json"), JSON.stringify(listing, null, 2));
+    writeFileSync6(join8(partial, CACHED_LISTING), JSON.stringify(listing, null, 2));
     try {
       renameSync(partial, dir);
     } catch (err) {
-      if (!existsSync7(join7(dir, "files.json"))) throw err;
+      if (!existsSync8(join8(dir, CACHED_LISTING))) throw err;
       rmSync3(partial, { recursive: true, force: true });
     }
   } catch (err) {
     rmSync3(partial, { recursive: true, force: true });
-    throw new Error(`could not download wasm engine ${engineId} for LUNA ${lunaVersion}: ${errorMessage(err)}`);
+    throw new Error(`could not download wasm engine ${version} (${engineId}): ${errorMessage(err)}`);
   }
 }
 function readKnown(cacheRoot) {
   try {
-    const doc = JSON.parse(readFileSync6(join7(cacheRoot, KNOWN_FILE), "utf8"));
+    const doc = JSON.parse(readFileSync7(join8(cacheRoot, KNOWN_FILE), "utf8"));
     if (doc.schema === SCHEMA && doc.remotes && typeof doc.remotes === "object") return doc;
   } catch {
   }
   return { schema: SCHEMA, remotes: {} };
 }
-function remember(cacheRoot, base, lunaVersion, engineId) {
+function remember(cacheRoot, base, version, engineId) {
   const known = readKnown(cacheRoot);
-  if (known.remotes[base]?.[lunaVersion] === engineId) return;
-  known.remotes[base] = { ...known.remotes[base], [lunaVersion]: engineId };
+  if (known.remotes[base]?.[version] === engineId) return;
+  known.remotes[base] = { ...known.remotes[base], [version]: engineId };
   mkdirSync4(cacheRoot, { recursive: true });
-  const tmp = join7(cacheRoot, `${KNOWN_FILE}.${process.pid}`);
-  writeFileSync5(tmp, JSON.stringify(known, null, 2));
-  renameSync(tmp, join7(cacheRoot, KNOWN_FILE));
+  const tmp = join8(cacheRoot, `${KNOWN_FILE}.${process.pid}`);
+  writeFileSync6(tmp, JSON.stringify(known, null, 2));
+  renameSync(tmp, join8(cacheRoot, KNOWN_FILE));
 }
-function publishEngine(engineDir, remoteDir, lunaVersion) {
-  const version = normalizeLunaVersion(lunaVersion);
-  const dir = resolve4(engineDir);
+function publishEngine(engineDir, remoteDir, version) {
+  const v = checkEngineVersion(version);
+  const dir = resolve5(engineDir);
   const files = engineFiles(dir);
   const engineId = readEngineId(dir);
   if (engineId === void 0 || !ENGINE_ID.test(engineId)) throw new Error(`${engineDir} has no usable engine_id in its build.json, so it cannot be published`);
-  const indexPath = join7(remoteDir, "index.json");
-  const index = existsSync7(indexPath) ? JSON.parse(readFileSync6(indexPath, "utf8")) : { schema: SCHEMA, luna: {} };
-  checkSchema(index, indexPath);
-  const current = index.luna[version];
-  if (current === engineId) return { engineId, lunaVersion: version, added: false };
-  if (current !== void 0) throw new Error(`LUNA ${version} already maps to engine ${current}; a published mapping does not change`);
-  const engineOut = join7(remoteDir, "engines", engineId);
-  if (!existsSync7(join7(engineOut, "files.json"))) {
-    const listing = { schema: SCHEMA, engine_id: engineId, files: {} };
-    for (const f of files) {
-      const data = readFileSync6(f.file);
-      const target = safeEnginePath(engineOut, f.path);
-      mkdirSync4(dirname2(target), { recursive: true });
-      writeFileSync5(target, data);
-      listing.files[f.path] = { sha256: createHash("sha256").update(data).digest("hex"), size: data.length };
-    }
-    writeFileSync5(join7(engineOut, "files.json"), JSON.stringify(listing, null, 2));
+  const entries = {};
+  for (const f of files) {
+    const data = readFileSync7(f.file);
+    entries[f.path] = { sha256: createHash2("sha256").update(data).digest("hex"), size: data.length };
   }
-  index.luna[version] = engineId;
-  index.luna = Object.fromEntries(Object.entries(index.luna).sort(([a], [b]) => compareVersions(a, b)));
-  mkdirSync4(remoteDir, { recursive: true });
-  writeFileSync5(indexPath, JSON.stringify(index, null, 2));
-  return { engineId, lunaVersion: version, added: true };
+  if (listsFiles(dir)) {
+    const actual = engineIdOf(Object.fromEntries(Object.entries(entries).map(([path, e]) => [path, e.sha256])));
+    if (actual !== engineId) throw new Error(`${engineDir}'s build.json says engine ${engineId}, but its files are engine ${actual}; rebuild it`);
+  }
+  const engineOut = join8(remoteDir, v);
+  const listingPath = join8(engineOut, LISTING_FILE);
+  if (existsSync8(listingPath)) {
+    const current = JSON.parse(readFileSync7(listingPath, "utf8"));
+    checkSchema(current, listingPath);
+    if (current.engine_id === engineId) return { engineId, version: v, added: false, latest: markLatest(remoteDir, v) };
+    throw new Error(`engine ${v} is already published as ${String(current.engine_id)}; a published engine never changes`);
+  }
+  for (const f of files) {
+    const target = safeEnginePath(engineOut, f.path);
+    mkdirSync4(dirname2(target), { recursive: true });
+    copyFileSync(f.file, target);
+  }
+  const listing = { schema: SCHEMA, engine_version: v, engine_id: engineId, files: entries };
+  writeFileSync6(listingPath, JSON.stringify(listing, null, 2));
+  return { engineId, version: v, added: true, latest: markLatest(remoteDir, v) };
+}
+function markLatest(remoteDir, version) {
+  const path = join8(remoteDir, LATEST_FILE);
+  let doc = { schema: SCHEMA, latest: {} };
+  if (existsSync8(path)) {
+    const current = JSON.parse(readFileSync7(path, "utf8"));
+    checkSchema(current, path);
+    doc = { schema: SCHEMA, latest: { ...current.latest } };
+  }
+  const major = String(engineMajor(version));
+  const listed = doc.latest[major];
+  if (listed !== void 0 && compareEngineVersions(listed, version) >= 0) return listed === version;
+  doc.latest[major] = version;
+  const tmp = `${path}.${process.pid}`;
+  writeFileSync6(tmp, JSON.stringify(doc, null, 2));
+  renameSync(tmp, path);
+  return true;
 }
 async function publishEngineCommand(args) {
   const engineDir = args.positional[0];
   const to = flagString(args, "to");
-  const version = flagString(args, "luna-version");
+  const version = flagString(args, "engine-version");
   if (!engineDir || !to || !version) {
-    console.error("usage: ua-builder publish-engine <engine dir> --luna-version <x.y.z> --to <remote folder>");
+    console.error("usage: ua-builder publish-engine <engine dir> --engine-version <major_minor_patch_build> --to <remote folder>");
     return 2;
   }
   try {
-    const r = publishEngine(engineDir, resolve4(to), version);
-    console.log(`${r.added ? "Published" : "Already published:"} LUNA ${r.lunaVersion} -> wasm engine ${r.engineId} in ${resolve4(to)}`);
+    const r = publishEngine(engineDir, resolve5(to), version);
+    console.log(`${r.added ? "Published" : "Already published:"} wasm engine ${r.version} (${r.engineId}) in ${resolve5(to)}${r.latest ? `, the latest engine ${engineMajor(r.version)}` : ""}`);
     return 0;
   } catch (err) {
     console.error(`Not published: ${errorMessage(err)}`);
     return 1;
   }
 }
+function checkEnginePath(path) {
+  const plain = path && !isAbsolute3(path) && !path.includes("\\") && !path.split("/").some((p) => p === ".." || p === "" || p === ".");
+  if (!plain) throw new Error(`refusing engine file path "${path}"`);
+}
 function safeEnginePath(root, path) {
-  const plain = path && !isAbsolute3(path) && !path.includes("\\") && !path.split("/").some((p) => p === ".." || p === "");
-  const full = plain ? safeJoin(root, path) : void 0;
+  checkEnginePath(path);
+  const full = safeJoin(root, path);
   if (!full || full === normalize2(root)) throw new Error(`refusing engine file path "${path}"`);
   return full;
 }
-function compareVersions(a, b) {
-  return a.localeCompare(b, void 0, { numeric: true });
+function encodePath(path) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+async function remoteSize(url, timeoutMs) {
+  let res;
+  try {
+    res = await fetch(url, { method: "HEAD", headers: { "Accept-Encoding": "identity" }, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (err) {
+    throw new Error(`${url}: ${errorMessage(err)}`);
+  }
+  if (res.status === 404 || res.status === 403) return "missing";
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  const encoding = res.headers.get("content-encoding");
+  if (encoding && encoding.toLowerCase() !== "identity") return void 0;
+  const length = res.headers.get("content-length");
+  return length !== null && /^\d+$/.test(length) ? Number(length) : void 0;
 }
 async function fetchToFile(url, target, maxSize, idleMs) {
   const controller = new AbortController();
@@ -1455,7 +2124,7 @@ async function fetchToFile(url, target, maxSize, idleMs) {
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(new Error(`no data for ${idleMs / 1e3} s`)), idleMs);
   };
-  const hash = createHash("sha256");
+  const hash2 = createHash2("sha256");
   let size = 0;
   stillReceiving();
   try {
@@ -1466,12 +2135,12 @@ async function fetchToFile(url, target, maxSize, idleMs) {
         stillReceiving();
         size += chunk.length;
         if (size > maxSize) return done(new Error(`expected ${maxSize} bytes, got more`));
-        hash.update(chunk);
+        hash2.update(chunk);
         done(null, chunk);
       }
     });
     await pipeline(Readable.fromWeb(res.body), check, createWriteStream(target));
-    return { size, sha256: hash.digest("hex") };
+    return { size, sha256: hash2.digest("hex") };
   } catch (err) {
     const reason = controller.signal.aborted ? controller.signal.reason : err;
     throw new Error(`${url}: ${errorMessage(reason)}`);
@@ -1486,7 +2155,7 @@ async function fetchBytes(url, timeoutMs) {
   } catch (err) {
     throw new Error(`${url}: ${errorMessage(err)}`);
   }
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(`${url}: HTTP ${res.status}`), { status: res.status });
   return Buffer.from(await res.arrayBuffer());
 }
 async function fetchJson(url, timeoutMs) {
@@ -1499,38 +2168,92 @@ async function fetchJson(url, timeoutMs) {
 }
 
 // cli/engine.ts
+var WASM_ENGINE_MAJOR = 1;
+var DEFAULT_ENGINE_REMOTE = "https://universe-sites.stage.uaudio.com/apps/luna/wasm";
 var ENGINE_ENV = "UA_WASM_ENGINE";
-var ENGINE_BASE_ENV = "UA_WASM_ENGINE_BASE";
-var ENGINE_HINT = `pass --engine <folder holding luna-engine.js> or --luna-version <x.y.z>, or set ${ENGINE_ENV}`;
-async function resolveEngine(args) {
-  for (const key of ["engine", "luna-version", "engine-base"]) {
+var ENGINE_REMOTE_ENV = "UA_WASM_ENGINE_REMOTE";
+var ENGINE_HINT = `pass --engine <folder holding luna-engine.js> or --engine-version <version>, or set ${ENGINE_ENV}`;
+var FROM_LATEST = "the latest engine";
+var FROM_CACHED = "the newest cached engine (the engine remote could not be reached)";
+async function resolveEngine(args, options = {}) {
+  for (const key of ["engine", "engine-version", "engine-remote"]) {
     if (args.flags[key] === true) throw new Error(`--${key} needs a value`);
   }
+  const major = options.major ?? WASM_ENGINE_MAJOR;
   const local = flagString(args, "engine");
-  const lunaVersion = flagString(args, "luna-version");
-  if (local !== void 0 && lunaVersion !== void 0) throw new Error("pass --engine <dir> or --luna-version <x.y.z>, not both");
-  if (lunaVersion !== void 0) {
-    const base = flagString(args, "engine-base") ?? process.env[ENGINE_BASE_ENV];
-    if (!base) throw new Error(`--luna-version needs the engine remote: pass --engine-base <url> or set ${ENGINE_BASE_ENV}`);
-    const remote = await resolveRemoteEngine({ base, lunaVersion, log: console.log });
-    return { dir: remote.dir, lunaVersion: remote.lunaVersion };
+  const pinned = flagString(args, "engine-version");
+  if (local !== void 0 && pinned !== void 0) throw new Error("pass --engine <dir> or --engine-version <version>, not both");
+  const named = flagString(args, "engine-remote") ?? process.env[ENGINE_REMOTE_ENV];
+  const remoteOr = (fallback) => named === void 0 ? fallback : named || void 0;
+  const fromRemote = (r, from) => ({ dir: r.dir, version: r.version, from });
+  if (pinned !== void 0) {
+    const version = checkEngineVersion(pinned);
+    if (engineMajor(version) !== major) throw new Error(`--engine-version ${version} is a wasm engine ${engineMajor(version)}, and this LUNA Builder SDK supports only wasm engine ${major}`);
+    const base2 = remoteOr(DEFAULT_ENGINE_REMOTE);
+    if (!base2) throw new Error(`--engine-version needs the engine remote, and ${ENGINE_REMOTE_ENV} turns it off`);
+    return fromRemote(await resolveRemoteEngine({ base: base2, version, log: console.log }), "--engine-version");
   }
-  if (local !== void 0) {
-    const dir2 = engineIn(local);
-    if (!dir2) throw new Error(`--engine ${resolve5(local)} holds no luna-engine.js`);
-    return { dir: dir2 };
+  if (local !== void 0) return { dir: localEngine(local, "--engine"), from: "--engine" };
+  const env = process.env[ENGINE_ENV];
+  if (env) return { dir: localEngine(env, ENGINE_ENV), from: ENGINE_ENV };
+  const base = remoteOr(options.defaultRemote ? DEFAULT_ENGINE_REMOTE : void 0);
+  if (base) {
+    let latest;
+    try {
+      latest = await resolveLatestEngine({ base, major, log: console.log });
+    } catch (err) {
+      throw new Error(`${errorMessage(err)}. To use another engine, pass --engine-version <version> for a published one, or --engine <dir> for a local build`);
+    }
+    if (!latest.offline) return fromRemote(latest, FROM_LATEST);
+    console.warn(`warning: ${latest.offline.reason}; using the newest cached wasm engine, ${latest.version}, which may not be the latest`);
+    return fromRemote(latest, FROM_CACHED);
   }
   const dir = findLocalEngine();
-  return dir ? { dir } : void 0;
+  return dir ? { dir, from: "a local build" } : void 0;
+}
+async function resolveLinkedEngine(args, options = {}) {
+  for (const key of ["engine", "engine-version", "engine-remote"]) {
+    if (args.flags[key] === true) throw new Error(`--${key} needs a value`);
+  }
+  const major = options.major ?? WASM_ENGINE_MAJOR;
+  const local = flagString(args, "engine") !== void 0 ? "--engine" : process.env[ENGINE_ENV] ? ENGINE_ENV : void 0;
+  if (local) throw new Error(`a local build can't be linked: --link-engine links to an engine published on the engine remote, and ${local} names a local build`);
+  const flagged = flagString(args, "engine-remote");
+  const named = flagged ?? process.env[ENGINE_REMOTE_ENV];
+  const base = (named === void 0 ? DEFAULT_ENGINE_REMOTE : named).replace(/\/+$/, "");
+  if (!base) throw new Error(`--link-engine needs the engine remote, and ${flagged !== void 0 ? '--engine-remote ""' : `an empty ${ENGINE_REMOTE_ENV}`} turns it off`);
+  let root;
+  try {
+    root = new URL(`${base}/`);
+  } catch {
+    throw new Error(`the engine remote ${base} is not a URL`);
+  }
+  let version;
+  let from;
+  const pinned = flagString(args, "engine-version");
+  if (pinned !== void 0) {
+    version = checkEngineVersion(pinned);
+    if (engineMajor(version) !== major) throw new Error(`--engine-version ${version} is a wasm engine ${engineMajor(version)}, and this LUNA Builder SDK supports only wasm engine ${major}`);
+    from = "--engine-version";
+  } else {
+    version = pickLatest(await latestEngineVersions(base), major, base);
+    from = FROM_LATEST;
+  }
+  const folder = await checkRemoteEngine({ base, version });
+  return { ...folder, base, path: new URL(`${version}/`, root).pathname, from };
+}
+function localEngine(path, what) {
+  const dir = engineIn(path);
+  if (!dir) throw new Error(`${what} ${resolve6(path)} holds no luna-engine.js`);
+  return dir;
 }
 function findLocalEngine() {
   const root = packageRoot();
   const candidates = [
-    process.env[ENGINE_ENV],
-    join8(root, "engine"),
+    join9(root, "engine"),
     // builder lives at <tree>/packages/sdk/luna/builder/sdk; the engine at <tree>/packages/hbsystem/wasm_engine/dist
-    resolve5(root, "../../../../hbsystem/wasm_engine/dist/Release"),
-    resolve5(root, "../../../../hbsystem/wasm_engine/dist/Debug")
+    resolve6(root, "../../../../hbsystem/wasm_engine/dist/Release"),
+    resolve6(root, "../../../../hbsystem/wasm_engine/dist/Debug")
   ];
   for (const c of candidates) {
     const dir = c ? engineIn(c) : void 0;
@@ -1539,27 +2262,92 @@ function findLocalEngine() {
   return void 0;
 }
 function engineIn(path) {
-  const dir = resolve5(path);
-  if (existsSync8(join8(dir, "luna-engine.js"))) return dir;
-  if (existsSync8(join8(dir, "Release", "luna-engine.js"))) return join8(dir, "Release");
+  const dir = resolve6(path);
+  if (existsSync9(join9(dir, "luna-engine.js"))) return dir;
+  if (existsSync9(join9(dir, "Release", "luna-engine.js"))) return join9(dir, "Release");
   return void 0;
 }
 
 // cli/eject-wasm.ts
 var ENGINE_FOLDER = "__engine";
 var ENGINE_META = '<meta name="luna-engine" content="wasm">';
-function withEngineMeta(html) {
-  if (/<meta\s[^>]*name\s*=\s*["']?luna-engine\b/i.test(html)) return html;
-  for (const tag of [/<head\b[^>]*>/i, /<html\b[^>]*>/i]) {
-    const m = tag.exec(html);
+var DEVTOOLS_OFF_META = '<meta name="luna-devtools" content="off">';
+function withMeta(html, name, meta) {
+  if (new RegExp(`<meta\\s[^>]*name\\s*=\\s*["']?${name}(?![\\w-])`, "i").test(html)) return html;
+  return firstInHead(html, meta);
+}
+function firstInHead(html, element) {
+  for (const open2 of [/<head\b[^>]*>/i, /<html\b[^>]*>/i]) {
+    const m = open2.exec(html);
     if (!m) continue;
     const at = m.index + m[0].length;
     const indent = /^\r?\n([ \t]*)/.exec(html.slice(at))?.[1] ?? "";
     return `${html.slice(0, at)}
-${indent}${ENGINE_META}${html.slice(at)}`;
+${indent}${element}${html.slice(at)}`;
   }
-  return `${ENGINE_META}
+  return `${element}
 ${html}`;
+}
+function withEngineMeta(html) {
+  return withMeta(html, "luna-engine", ENGINE_META);
+}
+function engineUrlMeta(rel, linked) {
+  return `<meta name="luna-engine-url" content="${linked ?? `${"../".repeat(rel.split("/").length - 1)}${ENGINE_FOLDER}/`}">`;
+}
+function withEngineUrl(html, rel, linked) {
+  return withMeta(html, "luna-engine-url", engineUrlMeta(rel, linked));
+}
+function attr(text) {
+  return text.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function webSessionPackageUid(id) {
+  return createHash3("sha256").update(`luna-web-session:${id.toLowerCase()}`).digest("hex").slice(0, 32);
+}
+function webSessionMeta(entry, mode = "new") {
+  return `<meta name="luna-web-session" content="${mode}" data-package-uid="${webSessionPackageUid(entry.id)}" data-name="${attr(entry.name)}">`;
+}
+function pageWebSessions(manifest, addOns) {
+  const metas = /* @__PURE__ */ new Map();
+  for (const a of addOns) {
+    const session = a.web_session ?? (Array.isArray(manifest["add_ons"]) ? manifest["web_session"] : void 0);
+    if (!a.html || session !== "new" && session !== "fresh") continue;
+    const page = sitePath(a.html);
+    if (!metas.has(page)) metas.set(page, webSessionMeta(a, session));
+  }
+  return metas;
+}
+function withWebSession(html, meta) {
+  return withMeta(html, "luna-web-session", meta);
+}
+function engineStoreId(id) {
+  const name = id.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 128);
+  return name || webSessionPackageUid(id);
+}
+function siteStore(manifest, addOns) {
+  return manifest["web_store"] === "shared" ? "" : engineStoreId(addOns[0].id);
+}
+function engineStoreMeta(store) {
+  return `<meta name="luna-engine-store" content="${attr(store)}">`;
+}
+function withEngineStore(html, store) {
+  return withMeta(html, "luna-engine-store", engineStoreMeta(store));
+}
+function withDevToolsOff(html) {
+  return withMeta(html, "luna-devtools", DEVTOOLS_OFF_META);
+}
+function hasIconLink(html) {
+  for (const [link] of html.matchAll(/<link\b[^>]*>/gi)) {
+    const rel = /\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(link);
+    if ((rel?.[1] ?? rel?.[2] ?? rel?.[3] ?? "").toLowerCase().split(/\s+/).includes("icon")) return true;
+  }
+  return false;
+}
+function iconLink(rel, icon) {
+  const href = posix2.relative(posix2.dirname(rel), icon).split("/").map(encodeURIComponent).join("/");
+  return `<link rel="icon" href="${href}">`;
+}
+function withIconLink(html, rel, icon) {
+  return hasIconLink(html) ? html : firstInHead(html, iconLink(rel, icon));
 }
 function engineEntries(dir, top) {
   const files = engineFiles(dir);
@@ -1570,12 +2358,22 @@ function engineEntries(dir, top) {
   }
   const name = (path) => `${top}/${ENGINE_FOLDER}${path ? `/${path}` : ""}`;
   return [
-    ...[...folders].sort().map((path) => ({ name: `${name(path)}/`, mtime: statSync5(join9(dir, ...path.split("/"))).mtime, mode: 16877 })),
-    ...files.map((f) => ({ name: name(f.path), data: readFileSync7(f.file), mtime: f.mtime, mode: 32768 | f.mode }))
+    ...[...folders].sort().map((path) => ({ name: `${name(path)}/`, mtime: statSync5(join10(dir, ...path.split("/"))).mtime, mode: 16877 })),
+    ...files.map((f) => ({ name: name(f.path), data: readFileSync8(f.file), mtime: f.mtime, mode: 32768 | f.mode }))
   ];
 }
+function declaresWasm(e) {
+  return e.target === WASM_TARGET || Array.isArray(e.targets) && e.targets.includes(WASM_TARGET);
+}
+function pinnedManifest(text, version) {
+  const manifest = JSON.parse(text);
+  if (version === void 0) delete manifest["wasm_version"];
+  else manifest["wasm_version"] = version;
+  const indent = /^\{\r?\n([ \t]+)/.exec(text)?.[1] ?? "    ";
+  return `${JSON.stringify(manifest, null, indent)}${text.endsWith("\n") ? "\n" : ""}`;
+}
 function isInside(path, dir) {
-  const rel = relative2(dir, path);
+  const rel = relative(dir, path);
   return rel === "" || !rel.startsWith("..") && !rel.startsWith(sep4) && !/^[a-z]:/i.test(rel);
 }
 function ejectFolderName(packageName, dir) {
@@ -1584,35 +2382,47 @@ function ejectFolderName(packageName, dir) {
   return `${base.toLowerCase().replace(/\s+/g, "-")}-web`;
 }
 async function ejectWasm(args) {
-  const dir = resolve6(args.positional[0] ?? process.cwd());
-  const { manifest, entries: addOns } = readManifest(dir);
-  const out = resolve6(flagString(args, "out") ?? ejectFolderName(manifest["package_name"], dir));
+  for (const key of ["link-engine", "devtools", "allow-missing-plugins"]) {
+    if (typeof args.flags[key] === "string") {
+      console.error(`Not ejected: --${key} takes no value (got "${String(args.flags[key])}"); put the Add On folder before it.`);
+      return 1;
+    }
+  }
+  const link = args.flags["link-engine"] === true;
+  const allowMissing = args.flags["allow-missing-plugins"] === true;
+  if (link && args.flags["devtools"] === true) {
+    console.error("Not ejected: --link-engine and --devtools can't be combined. The dev tools panel loads from beside the engine, and a linked engine's folder on the remote does not carry it. Eject without --link-engine to get the dev tools.");
+    return 1;
+  }
+  const dir = resolve7(args.positional[0] ?? process.cwd());
+  let { manifest, entries: addOns } = readManifest(dir);
+  const out = resolve7(flagString(args, "out") ?? ejectFolderName(manifest["package_name"], dir));
   if (isInside(dir, out)) {
     console.error(`Not ejected: the output ${out} would replace the Add On folder ${dir}, or a folder holding it. Pass --out <folder>.`);
     return 1;
   }
-  if (existsSync9(out) && !isEjectOutput(out)) {
+  if (existsSync10(out) && !isEjectOutput(out)) {
     console.error(`Not ejected: ${out} already exists and is not an earlier eject-wasm output. Remove it or pass --out <folder>.`);
     return 1;
   }
   const top = basename2(out);
-  const { entries } = collect(dir, top, false);
-  const packed = new Set(entries.filter((e) => e.data).map((e) => e.name.slice(top.length + 1)));
-  const pages = [...new Set(addOns.flatMap((a) => a.html ? [a.html.split(/[?#]/)[0].split(sep4).join("/")] : []))];
-  if (!pages.length) {
-    console.error('Not ejected: no Add On in manifest.json has an "html" page to open.');
-    return 1;
-  }
-  const { errors, warnings } = checkPageReferences(dir, pages, packed);
-  for (const w of warnings.filter((w2) => !/module script/.test(w2))) console.warn(`warning: ${w}`);
-  if (errors.length) {
-    console.error(`Not ejected; the Add On would not load:
-  - ${errors.join("\n  - ")}`);
-    return 1;
+  const site = await prepareSite(dir, top, { command: "eject", keepMaps: false });
+  if (!site) return 1;
+  ({ manifest, addOns } = site);
+  if (link) {
+    let linked;
+    try {
+      linked = await resolveLinkedEngine(args);
+    } catch (err) {
+      console.error(`Not ejected: ${errorMessage(err)}.`);
+      return 1;
+    }
+    if (reportPlugins(manifest, addOns, linked.paths, { command: "eject", allowMissing }) === void 0) return 1;
+    return writeEject(out, site, { linked });
   }
   let resolved;
   try {
-    resolved = await resolveEngine(args);
+    resolved = await resolveEngine(args, { defaultRemote: true });
   } catch (err) {
     console.error(`Not ejected: ${errorMessage(err)}.`);
     return 1;
@@ -1621,48 +2431,282 @@ async function ejectWasm(args) {
     console.error(`Not ejected: no wasm engine found; ${ENGINE_HINT}.`);
     return 1;
   }
-  const engineDir = resolved.dir;
-  let engine;
+  let paths;
   try {
-    engine = engineEntries(engineDir, top);
+    paths = engineFiles(resolved.dir).map((f) => f.path);
   } catch (err) {
     console.error(`Not ejected: ${errorMessage(err)}.`);
     return 1;
   }
-  const engineId = readEngineId(engineDir);
-  const sdkBundle = bundlePath();
-  for (const e of entries) {
-    const rel = e.name.slice(top.length + 1);
-    if (pages.includes(rel) && e.data) e.data = Buffer.from(withEngineMeta(e.data.toString("utf8")), "utf8");
-    if (rel === "vendor/luna.global.js" && sdkBundle) e.data = readFileSync7(sdkBundle);
+  if (reportPlugins(manifest, addOns, paths, { command: "eject", allowMissing }) === void 0) return 1;
+  return writeEject(out, site, { carried: resolved, devtools: args.flags["devtools"] === true });
+}
+function notDone(command) {
+  return command === "eject" ? "Not ejected" : "Not packed";
+}
+async function prepareSite(dir, top, { command, keepMaps }) {
+  const not = notDone(command);
+  let { manifest, entries: addOns } = readManifest(dir, { quiet: true });
+  let collected = collect(dir, top, keepMaps);
+  let packed = new Set(collected.entries.filter((e) => e.data).map((e) => e.name.slice(top.length + 1)));
+  const pages = [...new Set(addOns.flatMap((a) => a.html ? [sitePath(a.html)] : []))];
+  if (!pages.length) {
+    console.error(`${not}: no Add On in manifest.json has an "html" page to open.`);
+    return void 0;
   }
+  for (const a of addOns.filter((a2) => a2.html && !declaresWasm(a2))) {
+    console.warn(`warning: ${a.name} (${a.id}) does not list "${WASM_TARGET}" in its "targets"; add it to say it runs on the web.`);
+  }
+  const { errors, warnings } = checkPageReferences(dir, pages, packed);
+  for (const w of warnings.filter((w2) => command === "pack" || !/module script/.test(w2))) console.warn(`warning: ${w}`);
+  if (errors.length) {
+    console.error(`${not}; the Add On would not load:
+  - ${errors.join("\n  - ")}`);
+    return void 0;
+  }
+  const images = await ensureIconsAndScreenshots(dir, addOns);
+  if (images.errors.length) {
+    console.error(`${not}; manifest.json is wrong:
+  - ${images.errors.join("\n  - ")}`);
+    return void 0;
+  }
+  for (const w of images.warnings) console.warn(`warning: ${w}`);
+  for (const line2 of images.made) console.log(line2);
+  if (images.changed) {
+    ({ manifest, entries: addOns } = readManifest(dir, { quiet: true }));
+    collected = collect(dir, top, keepMaps);
+    packed = new Set(collected.entries.filter((e) => e.data).map((e) => e.name.slice(top.length + 1)));
+  }
+  const bundles = sdkBundles(dir, pages);
+  for (const page of pages.filter((p) => !bundles.pages.has(p))) {
+    console.warn(`warning: ${page} loads no luna.global.js, so the ${command === "eject" ? "ejected" : "packed"} page keeps whatever SDK it carries. It runs on the web only if that SDK supports the wasm engine; vendor the SDK (vendor/luna.global.js) to have it replaced.`);
+  }
+  if (bundles.files.size) {
+    const upgrade = sdkUpgradeWarning(manifest, addOns, sdkVersion(), command);
+    if (upgrade) console.warn(`warning: ${upgrade}`);
+  }
+  return {
+    manifest,
+    addOns,
+    entries: collected.entries,
+    top,
+    pages,
+    icons: pageIcons(addOns, packed),
+    sessions: pageWebSessions(manifest, addOns),
+    bundles: bundles.files,
+    skipped: collected.skipped,
+    buildOnly: collected.buildOnly
+  };
+}
+var NOT_FOR_PACK = {
+  engine: "it links the engine published on the engine remote, and --engine names a local build (eject-wasm --engine carries one)",
+  devtools: "what it makes is published, so it never carries the dev tools (eject-wasm --devtools does)",
+  "allow-missing-plugins": "an Add On that requires a plug-in the wasm engine lacks is not packed for the web (eject-wasm --allow-missing-plugins ejects it anyway)",
+  "link-engine": "it always links the engine"
+};
+async function packWeb(args, dir, top, out) {
+  for (const [key, why] of Object.entries(NOT_FOR_PACK)) {
+    if (args.flags[key] !== void 0) {
+      console.error(`Not packed: pack --web takes no --${key}: ${why}.`);
+      return 1;
+    }
+  }
+  const site = await prepareSite(dir, top, { command: "pack", keepMaps: !!args.flags["source-maps"] });
+  if (!site) return 1;
+  let linked;
+  try {
+    linked = await resolveLinkedEngine(args);
+  } catch (err) {
+    console.error(`Not packed: ${errorMessage(err)}.`);
+    return 1;
+  }
+  const plugins = reportPlugins(site.manifest, site.addOns, linked.paths, { command: "pack", allowMissing: false });
+  if (plugins === void 0) return 1;
+  const files = siteFiles(site, { linked });
+  rmSync4(out, { recursive: true, force: true });
+  writeFileSync7(out, createZip(files));
+  const first = site.addOns.find((a) => a.html);
+  const version = first.version ?? (typeof site.manifest["version"] === "string" ? site.manifest["version"] : "");
+  const origin = new URL(linked.base).origin;
+  console.log(`Packed ${first.name}${version ? ` ${version}` : ""} for LUNA and the web -> ${out}`);
+  console.log(`  Manifest id: ${site.addOns.map((a) => a.id).join(", ")}`);
+  console.log(`  SDK:         ${sdkVersion()}`);
+  console.log(`  Wasm engine: ${linked.version} (${linked.engineId}), ${linked.from === FROM_LATEST ? "the latest on the remote" : `pinned by --engine-version`}; linked, not included`);
+  console.log(`  Plug-ins:    ${plugins}`);
+  const store = siteStore(site.manifest, site.addOns);
+  console.log(`  Web storage: ${store ? `its own (${store})` : 'shared with every page on the origin that has none of its own ("web_store": "shared")'}`);
+  if (site.skipped) console.log(`Left out ${site.skipped} dotfile(s) and OS metadata file(s)`);
+  if (site.buildOnly.length) {
+    const shown = site.buildOnly.slice(0, 6).join(", ") + (site.buildOnly.length > 6 ? `, and ${site.buildOnly.length - 6} more` : "");
+    console.log(`Left out sources, source maps and build configs: ${shown}${args.flags["source-maps"] ? "" : " (--source-maps keeps the maps)"}`);
+  }
+  console.log(`Ready. Install it by opening it in LUNA (double-click it). For the web, Universal Audio hosts it: it runs only on ${origin}, where its engine is. This command makes the file only; it uploads nothing.`);
+  return 0;
+}
+function sitePath(path) {
+  return posix2.normalize(path.split(/[?#]/)[0].split(sep4).join("/"));
+}
+function pageIcons(addOns, packed) {
+  const icons = /* @__PURE__ */ new Map();
+  for (const a of addOns) {
+    const icon = typeof a["icon"] === "string" && a["icon"] ? sitePath(a["icon"]) : void 0;
+    if (!a.html || !icon || !packed.has(icon)) continue;
+    const page = sitePath(a.html);
+    if (!icons.has(page)) icons.set(page, icon);
+  }
+  return icons;
+}
+function versionParts(v) {
+  const m = typeof v === "string" ? /^\s*v?(\d+)\.(\d+)(?:\.(\d+)(?:\.(\d+))?)?(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*$/.exec(v) : null;
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0), m[5] ? 0 : 1, Number(m[4] ?? 0)] : void 0;
+}
+function compareVersions(a, b) {
+  for (let i = 0; i < 5; i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d) return d;
+  }
+  return 0;
+}
+function sdkUpgradeWarning(manifest, addOns, current, command = "eject") {
+  const now = versionParts(current);
+  if (!now) return void 0;
+  const declared = addOns.map((a) => a.sdk_version ?? manifest["sdk_version"]);
+  const test2 = `Test the ${command === "eject" ? "ejected folder" : "packed Add On"} in LUNA as well as on the web, and read the CHANGELOG entries`;
+  const bad = declared.findIndex((v) => !versionParts(v));
+  if (bad >= 0 || !declared.length) {
+    const v = declared[bad];
+    const said = v === void 0 || v === null ? 'names no "sdk_version"' : `has "sdk_version": ${JSON.stringify(v)}, which is not a version`;
+    return `manifest.json ${said}, so the SDK the Add On was built against is unknown. The ${command} upgrades it to ${current}: its SDK bundle is replaced, which may change how it behaves. ${test2} up to ${current}.`;
+  }
+  const oldest = declared.reduce((a, b) => compareVersions(versionParts(b), versionParts(a)) < 0 ? b : a);
+  if (compareVersions(versionParts(oldest), now) >= 0) return void 0;
+  return `the Add On was built against SDK ${oldest}, and the ${command} upgrades it to ${current}: its SDK bundle is replaced, and changes since ${oldest} may change how it behaves. ${test2} from ${oldest} to ${current}.`;
+}
+function pluginCheck(manifest, addOns, engineIds) {
+  const unmet = /* @__PURE__ */ new Map();
+  let declared = false;
+  for (const a of addOns) {
+    const list = Object.prototype.hasOwnProperty.call(a, "requires_plugins") ? a.requires_plugins : manifest["requires_plugins"];
+    if (!Array.isArray(list)) continue;
+    for (const r of list) {
+      const ids = (Array.isArray(r.plugin_id) ? r.plugin_id : [r.plugin_id]).filter((id) => typeof id === "string" && id !== "");
+      if (!ids.length) continue;
+      declared = true;
+      if (!engineIds || ids.some((id) => engineIds.includes(id))) continue;
+      const label = typeof r.name === "string" && r.name ? `${r.name} (${ids.join(" or ")})` : ids.join(" or ");
+      const seen = unmet.get(label) ?? { ids, optional: true, by: [] };
+      seen.optional &&= r.optional === true;
+      if (!seen.by.includes(a.name)) seen.by.push(a.name);
+      unmet.set(label, seen);
+    }
+  }
+  const lines = (optional) => [...unmet].filter(([, u]) => u.optional === optional).map(([label, u]) => `${label}, ${optional ? "optional for" : "required by"} ${u.by.join(", ")}`);
+  return { missing: lines(false), optional: lines(true), unchecked: declared && !engineIds, declared };
+}
+function reportPlugins(manifest, addOns, paths, { command, allowMissing }) {
+  const engineIds = enginePluginIds(paths);
+  const { missing, optional, unchecked, declared } = pluginCheck(manifest, addOns, engineIds);
+  if (unchecked) console.warn(`warning: the wasm engine lists no plug-ins, so the Add On's "requires_plugins" was not checked against it.`);
+  for (const line2 of optional) console.warn(`warning: the wasm engine does not have ${line2}; on the web it runs without it.`);
+  const optionalNote = optional.length ? `; it lacks ${optional.length} optional one(s)` : "";
+  if (!missing.length) {
+    if (!declared) return "none required";
+    if (unchecked) return "not checked: the wasm engine lists no plug-ins";
+    return `the wasm engine has every required one${optionalNote}`;
+  }
+  const has = `The wasm engine has: ${engineIds.join(", ")}.`;
+  if (allowMissing) {
+    for (const line2 of missing) console.warn(`warning: the wasm engine does not have ${line2}; ejected anyway (--allow-missing-plugins).`);
+    return `the wasm engine lacks ${missing.length} required one(s), ejected anyway${optionalNote}`;
+  }
+  const escape = command === "eject" ? " Pass --allow-missing-plugins to eject anyway, if the Add On works on the web without them." : ' Take "wasm" out of "targets" (or leave out --web) to pack it for LUNA only.';
+  console.error(`${notDone(command)}; the wasm engine does not have plug-ins the Add On requires:
+  - ${missing.join("\n  - ")}
+${has}${escape}`);
+  return void 0;
+}
+function sdkBundles(dir, pages) {
+  const files = /* @__PURE__ */ new Set();
+  const loading2 = /* @__PURE__ */ new Set();
+  for (const { html, tag, rel } of pageReferences(dir, pages)) {
+    if (!rel || !/^<script/i.test(tag) || rel.split("/").pop() !== "luna.global.js") continue;
+    files.add(rel);
+    loading2.add(html.split(sep4).join("/"));
+  }
+  return { files, pages: loading2 };
+}
+function siteFiles(site, how) {
+  const { carried, linked } = how;
+  const { top } = site;
+  const engine = carried ? engineEntries(carried.dir, top) : [];
+  const engineVersion = linked ? linked.version : carried.version;
+  const wantTools = carried !== void 0 && how.devtools;
+  const toolsPath = wantTools ? devToolsPath() : void 0;
+  if (wantTools && !toolsPath) console.warn('warning: this SDK has no luna-devtools.js (run "npm run build" in the SDK), so the ejected folder has no dev tools.');
+  const sdkBundle = bundlePath();
+  const store = siteStore(site.manifest, site.addOns);
+  for (const e of site.entries) {
+    const rel = e.name.slice(top.length + 1);
+    if (site.pages.includes(rel) && e.data) {
+      const icon = site.icons.get(rel);
+      const page = icon ? withIconLink(e.data.toString("utf8"), rel, icon) : e.data.toString("utf8");
+      const session = site.sessions.get(rel);
+      const html = withEngineUrl(withEngineMeta(withEngineStore(session ? withWebSession(page, session) : page, store)), rel, linked?.path);
+      e.data = Buffer.from(toolsPath ? html : withDevToolsOff(html), "utf8");
+    }
+    if (site.bundles.has(rel) && e.data && sdkBundle) e.data = readFileSync8(sdkBundle);
+    if (rel === "manifest.json" && e.data) e.data = Buffer.from(pinnedManifest(e.data.toString("utf8"), engineVersion), "utf8");
+  }
+  return [
+    ...site.entries,
+    ...engine.filter((e) => e.name !== `${top}/${ENGINE_FOLDER}/luna-devtools.js`),
+    ...toolsPath ? [{ name: `${top}/${ENGINE_FOLDER}/luna-devtools.js`, data: readFileSync8(toolsPath), mtime: statSync5(toolsPath).mtime, mode: 33188 }] : []
+  ];
+}
+function writeEject(out, site, how) {
+  const { carried, linked } = how;
+  const { top, addOns, manifest, pages } = site;
+  let files;
+  try {
+    files = siteFiles(site, how);
+  } catch (err) {
+    console.error(`Not ejected: ${errorMessage(err)}.`);
+    return 1;
+  }
+  const engineDir = carried?.dir;
+  const engineId = linked ? linked.engineId : readEngineId(carried.dir);
+  const engineVersion = linked ? linked.version : carried.version;
   const first = addOns.find((a) => a.html);
   const name = first.name;
   const version = first.version ?? (typeof manifest["version"] === "string" ? manifest["version"] : "");
   const now = /* @__PURE__ */ new Date();
   const file = (rel, text, mode = 420) => ({ name: `${top}/${rel}`, data: Buffer.from(text, "utf8"), mtime: now, mode: 32768 | mode });
-  const all = [
-    ...entries,
-    ...engine,
-    file("serve.py", servePy(pages[0]), 493),
-    file("README.txt", readme(name, pages[0]))
-  ];
+  const all = linked ? [...files, file("README.txt", linkedReadme(name, linked))] : [...files, file("serve.py", servePy(pages[0]), 493), file("README.txt", readme(name, pages[0]))];
   rmSync4(out, { recursive: true, force: true });
   for (const e of all) {
-    const path = join9(dirname3(out), ...e.name.split("/"));
+    const path = join10(dirname3(out), ...e.name.split("/"));
     if (!e.data) mkdirSync5(path, { recursive: true });
     else {
       mkdirSync5(dirname3(path), { recursive: true });
-      writeFileSync6(path, e.data, { mode: e.mode & 511 });
+      writeFileSync7(path, e.data, { mode: e.mode & 511 });
     }
   }
   const zip = `${out}.zip`;
-  writeFileSync6(zip, createZip(all));
+  writeFileSync7(zip, createZip(all));
+  const label = `${name}${version ? ` ${version}` : ""}`;
+  if (linked) {
+    const origin = new URL(linked.base).origin;
+    console.log(`Ejected ${label}, linked to wasm engine ${linked.engineId} (version ${linked.version}) at ${linked.path}, chosen by ${linked.from}; the engine is not included`);
+    console.log(`  ${out}`);
+    console.log(`  ${zip}`);
+    console.log(`Host it on ${origin}, the engine remote's origin: its pages load the engine from ${linked.url}`);
+    return 0;
+  }
   if (engineId === void 0) console.warn(`warning: ${engineDir} has no engine_id in its build.json, so the ejected folder cannot say which engine build it carries.`);
-  console.log(`Ejected ${name}${version ? ` ${version}` : ""} with wasm engine ${engineId ?? "?"}${resolved.lunaVersion ? ` (LUNA ${resolved.lunaVersion})` : ""}`);
+  console.log(`Ejected ${label} with wasm engine ${engineId ?? "?"}${engineVersion ? ` (version ${engineVersion})` : ""}, chosen by ${carried.from}`);
   console.log(`  ${out}`);
   console.log(`  ${zip}`);
-  console.log(`Run it: python3 "${join9(realpathSync3(out), "serve.py")}"`);
+  console.log(`Run it: python3 "${join10(realpathSync3(out), "serve.py")}"`);
   return 0;
 }
 function servePy(page) {
@@ -1795,10 +2839,42 @@ not in this folder. If serve.py reports a different port, earlier sessions
 are not visible there.
 `;
 }
+function linkedReadme(name, linked) {
+  const title = `${name} in the browser (LUNA wasm engine)`;
+  return `${title}
+${"=".repeat(title.length)}
+
+${name} is a LUNA Add On. This folder runs it in a web browser on the LUNA
+engine compiled to WebAssembly, with no LUNA install needed.
+
+The engine is not included. The pages load wasm engine ${linked.version} from
+${linked.path} on the server that hosts them, so this folder runs only when it
+is hosted on the same origin as the engine remote:
+
+    ${new URL(linked.base).origin}
+
+(${linked.url} must stay there.) Opening it from disk or serving it on any
+other host does not work. To try the Add On on your own computer, eject it
+again without --link-engine, which includes the engine and a local server.
+
+Hosting it
+- Upload the whole folder, for example to ${new URL(linked.base).origin}/sites/<site id>/.
+- The server must send the cross-origin isolation headers the engine needs
+  (Cross-Origin-Opener-Policy: same-origin and
+  Cross-Origin-Embedder-Policy: require-corp) with every page.
+- Send these files with Cache-Control: no-cache, so a browser never runs a
+  stale copy after an update.
+
+Using it
+- Click anywhere on the page once: browsers keep audio off until you do.
+- The engine starts with no session. Create or open one in the Add On.
+- Recording asks to use the microphone when a track is armed; allow it.
+`;
+}
 
 // cli/feedback.ts
 import { spawn as spawn2 } from "child_process";
-import { readFileSync as readFileSync8 } from "fs";
+import { readFileSync as readFileSync9 } from "fs";
 import { arch, release, type } from "os";
 
 // cli/feedback-github.ts
@@ -1866,7 +2942,7 @@ function environmentLines(lunaVersion) {
   if (lunaVersion) lines.push(`LUNA: ${lunaVersion}`);
   return lines.join("\n");
 }
-function issueFromArgs(args, readStdin = () => readFileSync8(0, "utf8")) {
+function issueFromArgs(args, readStdin = () => readFileSync9(0, "utf8")) {
   const raw = (args.positional[0] ?? "").toLowerCase();
   const kind = isIssueKind(raw) ? raw : ALIASES[raw];
   if (!kind) throw new Error(raw ? `unknown feedback kind: ${raw}
@@ -1877,7 +2953,7 @@ ${FEEDBACK_USAGE}` : FEEDBACK_USAGE);
 
 ${FEEDBACK_USAGE}`);
   const file = flagString(args, "body-file");
-  const body = file === "-" ? readStdin() : file ? readFileSync8(file, "utf8") : flagString(args, "body") ?? "";
+  const body = file === "-" ? readStdin() : file ? readFileSync9(file, "utf8") : flagString(args, "body") ?? "";
   if (!body.trim()) throw new Error(`say what happened with --body or --body-file
 
 ${FEEDBACK_USAGE}`);
@@ -1894,7 +2970,7 @@ function openInBrowser(url) {
     return false;
   }
 }
-async function feedback(args, backend = feedbackBackend(), open = openInBrowser) {
+async function feedback(args, backend = feedbackBackend(), open2 = openInBrowser) {
   let issue;
   try {
     issue = issueFromArgs(args);
@@ -1905,7 +2981,7 @@ async function feedback(args, backend = feedbackBackend(), open = openInBrowser)
   const prepared = backend.prepare(issue);
   const print = args.flags["print"] === true;
   if (prepared.url) {
-    if (print || !open(prepared.url)) console.log(prepared.url);
+    if (print || !open2(prepared.url)) console.log(prepared.url);
     else console.log(`Opened a ${issue.kind} issue on ${backend.name} in your browser.`);
   }
   console.log(prepared.note);
@@ -1917,16 +2993,16 @@ async function feedback(args, backend = feedbackBackend(), open = openInBrowser)
 }
 
 // cli/install.ts
-import { cpSync as cpSync2, existsSync as existsSync10, lstatSync, readdirSync as readdirSync5, readlinkSync, realpathSync as realpathSync4, rmSync as rmSync5, symlinkSync } from "fs";
-import { basename as basename3, join as join10, resolve as resolve7 } from "path";
+import { cpSync as cpSync2, existsSync as existsSync11, lstatSync, readdirSync as readdirSync5, readlinkSync, realpathSync as realpathSync4, rmSync as rmSync5, symlinkSync } from "fs";
+import { basename as basename3, join as join11, resolve as resolve8 } from "path";
 async function install(args) {
-  const dir = resolve7(args.positional[0] ?? process.cwd());
+  const dir = resolve8(args.positional[0] ?? process.cwd());
   const { manifest, entries } = readManifest(dir);
   const name = flagString(args, "name") ?? (typeof manifest.package_name === "string" && manifest.package_name.trim() ? manifest.package_name.trim() : basename3(dir));
   if (/[\\/]/.test(name) || name === "." || name === "..") throw new Error(`invalid link name "${name}"`);
   const folder = addOnsFolder();
   prepareAddOnsFolder(folder);
-  const target = join10(folder, name);
+  const target = join11(folder, name);
   const installed = installedAddOns(folder);
   const own = installed.filter((a) => a.entry === target || sameFolder(a.entry, dir)).map((a) => a.entry);
   const clashes = addOnClashes(entries, installed, own);
@@ -1934,23 +3010,25 @@ async function install(args) {
   - ${clashes.join("\n  - ")}
 Change "id" or "name" in manifest.json, or remove the other Add On.`);
   let update = false;
-  if (existsSync10(target) || isDanglingLink(target)) {
+  if (existsSync11(target) || isDanglingLink(target)) {
     const st = lstatSync(target);
     if (st.isSymbolicLink()) {
       const current = readlinkSync(target);
-      if (resolve7(current) === dir) {
+      if (resolve8(current) === dir) {
         console.log(`Already installed: ${target} -> ${dir}`);
         return report(entries);
       }
       rmSync5(target);
-    } else if (process.platform === "win32" && args.flags["force"] && st.isDirectory()) {
+    } else if (process.platform === "win32" && st.isDirectory() && (args.flags["force"] || isOwnCopy(installed, target, entries))) {
       update = true;
+    } else if (process.platform === "win32" && st.isDirectory()) {
+      throw new Error(`${target} holds a different Add On (no id in common with this one); remove it, or pass --force to replace it`);
     } else {
-      throw new Error(`${target} exists and is not a symlink; remove it or pass --force (Windows copy)`);
+      throw new Error(`${target} exists and is not a symlink; remove it`);
     }
   }
   if (process.platform === "win32") {
-    const copied = (src) => !src.includes(`${join10("node_modules")}`);
+    const copied = (src) => !src.includes(`${join11("node_modules")}`);
     if (update) prune(dir, target, copied);
     cpSync2(dir, target, { recursive: true, force: true, filter: copied });
     console.log(`${update ? "Updated" : "Copied"} ${dir} -> ${target}`);
@@ -1962,12 +3040,16 @@ Change "id" or "name" in manifest.json, or remove the other Add On.`);
 }
 function prune(dir, target, copied) {
   for (const entry of readdirSync5(target, { withFileTypes: true })) {
-    const src = join10(dir, entry.name);
-    const dest = join10(target, entry.name);
-    const there = copied(src) && (existsSync10(src) || isDanglingLink(src));
+    const src = join11(dir, entry.name);
+    const dest = join11(target, entry.name);
+    const there = copied(src) && (existsSync11(src) || isDanglingLink(src));
     if (there && entry.isDirectory() && lstatSync(src).isDirectory()) prune(src, dest, copied);
     else if (!there || entry.isDirectory() !== lstatSync(src).isDirectory()) rmSync5(dest, { recursive: true, force: true });
   }
+}
+function isOwnCopy(installed, target, entries) {
+  const ids = new Set(entries.map((e) => e.id.toLowerCase()));
+  return installed.some((a) => a.entry === target && ids.has(a.id.toLowerCase()));
 }
 function sameFolder(a, b) {
   try {
@@ -1985,13 +3067,16 @@ function isDanglingLink(path) {
 }
 function report(entries) {
   console.log(`LUNA will list:`);
-  for (const e of entries) console.log(`  ${e.name}  (${e.id})  under ${menuFor(entryTargets(e)[0])}`);
+  for (const e of entries) {
+    const host = entryTargets(e)[0];
+    console.log(`  ${e.name}  (${e.id})  ${host ? `under ${menuFor(host)}` : 'not listed by LUNA (its only target is "wasm")'}`);
+  }
   return 0;
 }
 
 // cli/selftest.ts
-import { writeFileSync as writeFileSync8 } from "fs";
-import { resolve as resolve8 } from "path";
+import { writeFileSync as writeFileSync9 } from "fs";
+import { resolve as resolve9 } from "path";
 
 // src/wire/errors.ts
 var UAError = class extends Error {
@@ -2046,6 +3131,130 @@ var Disposed = class extends UAError {
   }
 };
 
+// src/client/devtools.ts
+var DEVTOOLS_FILE = "luna-devtools.js";
+var DEVTOOLS_HOST_VERSION = 1;
+var OUTPUT_LIMIT = 2e3;
+var EngineOutput = class {
+  buffer = [];
+  listeners = /* @__PURE__ */ new Set();
+  /** Every line kept, oldest first. The same objects each call, so a reader can find its place. */
+  lines() {
+    return this.buffer.slice();
+  }
+  /** Call `listener` with each new line; returns the unsubscribe. */
+  listen(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  /** @internal */
+  push(kind, text) {
+    const line2 = { kind, text, time: Date.now() };
+    this.buffer.push(line2);
+    if (this.buffer.length > OUTPUT_LIMIT) this.buffer.splice(0, this.buffer.length - OUTPUT_LIMIT);
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(line2);
+      } catch (err) {
+        console.warn("Luna dev tools: an output listener failed", err);
+      }
+    }
+  }
+};
+function devToolsRequested(search2) {
+  const s = search2 ?? globalThis.location?.search;
+  const debug = new URLSearchParams(s ?? "").get("debug");
+  if (debug !== "1" && debug !== "true") return false;
+  const doc = globalThis.document;
+  return doc?.querySelector?.('meta[name="luna-devtools"]')?.getAttribute("content") !== "off";
+}
+var hosts = /* @__PURE__ */ new WeakMap();
+function hostFor(engine) {
+  let host = hosts.get(engine);
+  if (!host) {
+    const output = engine.keepOutput();
+    host = {
+      version: DEVTOOLS_HOST_VERSION,
+      sdkVersion: "3.1.3",
+      engineUrl: engine.engineUrl,
+      module: engine.module,
+      state: () => engine.state,
+      audio: () => engine.audio(),
+      persistStatus: () => engine.persistStatus(),
+      raw: (method, path, body) => engine.rawRequest(method, path, body),
+      output: { lines: () => output.lines(), listen: (l) => output.listen(l) }
+    };
+    hosts.set(engine, host);
+  }
+  return host;
+}
+var loading;
+function loadScript(engineUrl) {
+  const g = globalThis;
+  if (g.LunaDevTools) return Promise.resolve(g.LunaDevTools);
+  loading ??= new Promise((resolve12, reject) => {
+    const doc = g.document;
+    if (!doc) {
+      reject(new Unsupported("the dev tools need a browser page"));
+      return;
+    }
+    const script = doc.createElement("script");
+    script.src = `${engineUrl}${DEVTOOLS_FILE}`;
+    script.onload = () => {
+      if (g.LunaDevTools) resolve12(g.LunaDevTools);
+      else reject(new UAError("devtools", `${script.src} loaded but defined no LunaDevTools`));
+    };
+    script.onerror = () => reject(new UAError("devtools", `could not load ${script.src}: is ${DEVTOOLS_FILE} served beside the engine?`));
+    doc.head.appendChild(script);
+  }).catch((err) => {
+    loading = void 0;
+    throw err;
+  });
+  return loading;
+}
+async function showDevTools(engine) {
+  const script = await loadScript(engine.engineUrl);
+  if (script.version !== DEVTOOLS_HOST_VERSION) {
+    throw new UAError("devtools", `${DEVTOOLS_FILE} expects dev tools host ${script.version}, this SDK gives ${DEVTOOLS_HOST_VERSION}: serve the one from the same SDK build`);
+  }
+  script.show(hostFor(engine));
+}
+var BUTTON_ID = "luna-devtools-button";
+function addDevToolsButton(engine) {
+  const doc = globalThis.document;
+  if (!doc?.body || doc.getElementById(BUTTON_ID)) return;
+  const button = doc.createElement("button");
+  button.id = BUTTON_ID;
+  button.type = "button";
+  button.textContent = "Dev tools";
+  button.title = "Dev tools (?debug=1)";
+  button.setAttribute(
+    "style",
+    [
+      "position:fixed",
+      "left:8px",
+      "bottom:8px",
+      "z-index:2147483646",
+      "padding:3px 8px",
+      "font:500 11px/1.4 system-ui,-apple-system,sans-serif",
+      "color:#fff",
+      "background:rgba(30,30,34,0.85)",
+      "border:1px solid rgba(255,255,255,0.25)",
+      "border-radius:999px",
+      "cursor:pointer",
+      "opacity:0.55"
+    ].join(";")
+  );
+  button.addEventListener("mouseenter", () => button.style.opacity = "1");
+  button.addEventListener("mouseleave", () => button.style.opacity = "0.55");
+  button.addEventListener("click", () => {
+    showDevTools(engine).catch((err) => console.error("Luna dev tools:", err));
+  });
+  doc.body.appendChild(button);
+}
+
 // src/engine/loader.ts
 var WasmEngine = class {
   /** @internal */
@@ -2065,6 +3274,10 @@ var WasmEngine = class {
   inputWanted = false;
   /** @internal Ask for the microphone when a track or the session is record-armed. */
   audioInputOnRecord = true;
+  /** @internal The engine's output, once something has asked to keep it (see {@link keepOutput}). */
+  output;
+  /** Requests sent with {@link rawRequest}: their replies go back to them, not to the port. */
+  rawReplies = /* @__PURE__ */ new Map();
   get state() {
     return this.currentState;
   }
@@ -2086,10 +3299,45 @@ var WasmEngine = class {
   send(method, path, bodyJson) {
     return Number(this.module.ccall("wasmd_send_export", "number", ["number", "string", "string"], [method, path, bodyJson]));
   }
+  /**
+   * @internal Keep the engine's output from now on (from boot when the loader was asked to),
+   * and return it.
+   */
+  keepOutput() {
+    this.output ??= new EngineOutput();
+    return this.output;
+  }
+  /**
+   * @internal Send one request straight to the engine, past the port, for the dev tools.
+   * Resolves with the reply's data (parsed when it is JSON); rejects with an `Error` when the
+   * engine is not running, or with `{ error, data }` when the server answers with an error.
+   */
+  rawRequest(method, path, body) {
+    if (this.currentState !== "running") return Promise.reject(new Error("the engine is not running"));
+    const id = this.send(method, path, body);
+    if (!id) return Promise.reject(new Error("the engine refused the request"));
+    return new Promise((resolve12, reject) => {
+      this.rawReplies.set(id, (error, json) => {
+        let data = json;
+        try {
+          data = json ? JSON.parse(json) : null;
+        } catch {
+        }
+        if (error) reject({ error, data });
+        else resolve12(data);
+      });
+    });
+  }
   /** @internal The hooks object installed on the page. */
   hooks() {
     return {
-      onReply: (id, error, json) => this.replyHandler?.(id, error, json),
+      onReply: (id, error, json) => {
+        const raw = this.rawReplies.get(id);
+        if (raw) {
+          this.rawReplies.delete(id);
+          raw(error, json);
+        } else this.replyHandler?.(id, error, json);
+      },
       onUpdate: (path, json) => this.updateHandler?.(path, json),
       onState: (state, detail) => this.setState(state, detail)
     };
@@ -2163,6 +3411,14 @@ var WasmEngine = class {
   persistStatus() {
     return this.module.UAPersist?.status();
   }
+  /**
+   * The Web Lock the tab that saves this page's store holds (fact 279): the site's own, or on an
+   * engine from before site stores the shared one. Undefined without persistence.
+   */
+  storeLock() {
+    const persist = this.module.UAPersist;
+    return persist?.STORE_LOCK ?? persist?.LOCK_NAME;
+  }
   /** Stop the engine. Terminal: reload the page to boot again. */
   shutdown() {
     this.setState("stopping");
@@ -2179,7 +3435,13 @@ function bootWasmEngine(options = {}) {
 }
 async function doBoot(options) {
   const engineUrl = (options.engineUrl ?? "/__engine/").replace(/\/?$/, "/");
-  const log = options.log ?? ((line, level) => level === "err" ? console.warn("[wasm]", line) : console.debug("[wasm]", line));
+  const userLog = options.log ?? ((line2, level) => level === "err" ? console.warn("[wasm]", line2) : console.debug("[wasm]", line2));
+  const bootOutput = options.keepOutput ? new EngineOutput() : void 0;
+  const output = () => engine?.output ?? bootOutput;
+  const log = (line2, level) => {
+    output()?.push(level === "err" ? "error" : "print", line2);
+    userLog(line2, level);
+  };
   const factory = options.factory_ ?? await loadFactory(engineUrl);
   const target = options.hooksTarget_ ?? globalThis;
   let engine;
@@ -2192,8 +3454,12 @@ async function doBoot(options) {
   const pending3 = [];
   target.WasmDeviced = {
     onReply: (id, error, json) => engine?.hooks().onReply(id, error, json),
-    onUpdate: (path, json) => engine?.hooks().onUpdate(path, json),
+    onUpdate: (path, json) => {
+      output()?.push("update", `${path}  ${json}`);
+      engine?.hooks().onUpdate(path, json);
+    },
     onState: (state, detail) => {
+      output()?.push("state", state + (detail ? `: ${detail}` : ""));
       if (engine) engine.hooks().onState(state, detail);
       else pending3.push({ state, detail });
       if (state === "running") resolveRunning();
@@ -2219,9 +3485,11 @@ async function doBoot(options) {
       },
       locateFile: (path, prefix) => `${prefix || engineUrl}${path}${options.strip && path.endsWith(".wasm") ? "?strip=1" : ""}`,
       UAPersistDisabled: options.persist === false,
+      ...options.store !== void 0 ? { UAPersistStore: options.store } : {},
       UAPersistLog: (t) => log(`persist ${t}`, "out")
     });
     engine = new WasmEngine(module, engineUrl);
+    engine.output = bootOutput;
     engine.audioInputOnRecord = options.audioInputOnRecord !== false;
     for (const p of pending3) engine.setState(p.state, p.detail);
     await running;
@@ -2245,10 +3513,10 @@ async function loadFactory(engineUrl) {
   const g = globalThis;
   if (typeof g.createLunaEngineModule === "function") return g.createLunaEngineModule;
   if (!g.document) throw new UAError("engine_boot", "the wasm engine needs a browser page");
-  await new Promise((resolve11, reject) => {
+  await new Promise((resolve12, reject) => {
     const script = g.document.createElement("script");
     script.src = `${engineUrl}luna-engine.js`;
-    script.onload = () => resolve11();
+    script.onload = () => resolve12();
     script.onerror = () => reject(new UAError("engine_boot", `could not load ${script.src}; is the engine served at ${engineUrl}?`));
     g.document.head.appendChild(script);
   });
@@ -3028,6 +4296,21 @@ function getOptionsToParams(options) {
   }
   return params;
 }
+function sharedExclusions(lists) {
+  let shared;
+  for (const list of lists) {
+    const names = new Set(list.filter((n) => n.length > 0));
+    shared = shared === void 0 ? names : new Set([...shared].filter((n) => names.has(n)));
+    if (shared.size === 0) return "";
+  }
+  return shared === void 0 ? "" : [...shared].sort().join(",");
+}
+function excludedBelow(subPath, eventPath, excluded) {
+  if (excluded === "") return false;
+  const names = excluded.split(",");
+  const rest = subPath === "/" || subPath === "" ? eventPath : eventPath.slice(subPath.length);
+  return rest.split("/").some((segment) => segment !== "" && names.includes(segment));
+}
 function stripValueSuffix(path) {
   return path.endsWith("/value") ? path.slice(0, -"/value".length) : path;
 }
@@ -3063,6 +4346,10 @@ var consoleLog = (level, message, detail) => {
 var LUNA_DEVICE_UID = "d37e009d693549a0b6ab1da3fad05443";
 var SESSION_TYPES = ["default", "multi", "history", "template", "track_preset", "device_mixer", "volt", "standalone"];
 var WORKSPACE_SESSION_TYPES = ["default", "multi", "history", "session_template", "track_preset", "device_mixer", "volt", "standalone"];
+var STAND_IN_SOURCE_NS = 1e9;
+var CLIP_GAIN_MIN_DB = -144;
+var CLIP_GAIN_MAX_DB = 48;
+var clampClipGain = (dB) => Math.min(CLIP_GAIN_MAX_DB, Math.max(CLIP_GAIN_MIN_DB, dB));
 function analysisCount(kind, payload) {
   if (typeof payload["count"] === "number") return payload["count"];
   const data = payload["data"];
@@ -3090,6 +4377,49 @@ function decodeMidiTable(value) {
   });
 }
 var normalizeChordName = (name) => name.replace(/\u266D/g, "b").replace(/\u266F/g, "#");
+var MOCK_CHORD_QUALITIES = {
+  "": [0, 4, 7],
+  m: [0, 3, 7],
+  min: [0, 3, 7],
+  "7": [0, 4, 7, 10],
+  maj7: [0, 4, 7, 11],
+  m7: [0, 3, 7, 10],
+  dim: [0, 3, 6],
+  dim7: [0, 3, 6, 9],
+  m7b5: [0, 3, 6, 10],
+  aug: [0, 4, 8],
+  "+": [0, 4, 8],
+  sus2: [0, 2, 7],
+  sus4: [0, 5, 7],
+  sus: [0, 5, 7],
+  "7sus4": [0, 5, 7, 10],
+  "6": [0, 4, 7, 9],
+  m6: [0, 3, 7, 9],
+  add9: [0, 4, 7, 14],
+  "9": [0, 4, 7, 10, 14],
+  maj9: [0, 4, 7, 11, 14],
+  m9: [0, 3, 7, 10, 14]
+};
+var LETTER_FIFTHS = { F: -1, C: 0, G: 1, D: 2, A: 3, E: 4, B: 5 };
+var MOCK_NOTE = "([A-Ga-g])(#|b)?";
+var MOCK_CHORD = new RegExp(`^${MOCK_NOTE}([^/]*?)\\s*(?:/\\s*${MOCK_NOTE})?$`);
+var noteFifths = (letter, accidental) => LETTER_FIFTHS[letter.toUpperCase()] + (accidental === "#" ? 7 : accidental === "b" ? -7 : 0);
+var fifthsPitchClass = (fifths) => (fifths * 7 % 12 + 12) % 12;
+function mockChordJson(name) {
+  const trimmed = name.trim();
+  if (["n.c.", "n.c", "nc", "n/c", "tacet"].includes(trimmed.toLowerCase())) return JSON.stringify({ name, no_chord: true });
+  const m = MOCK_CHORD.exec(trimmed);
+  if (!m) return JSON.stringify({ name });
+  const quality = m[3];
+  const intervals = MOCK_CHORD_QUALITIES[quality];
+  if (!intervals) return /^(?:maj|min|m|dim|aug|sus|add|[0-9+\-(^#b])/i.test(quality) ? void 0 : JSON.stringify({ name });
+  const rootFifths = noteFifths(m[1], m[2]);
+  const bassFifths = m[4] === void 0 ? void 0 : noteFifths(m[4], m[5]);
+  const root = fifthsPitchClass(rootFifths);
+  const json = { name, root, bass: bassFifths === void 0 ? root : fifthsPitchClass(bassFifths), intervals, root_fifths: rootFifths };
+  if (bassFifths !== void 0) json["bass_fifths"] = bassFifths;
+  return JSON.stringify(json);
+}
 function groupByClip(rows) {
   const out = /* @__PURE__ */ new Map();
   for (const row of rows) {
@@ -3142,7 +4472,53 @@ function parsePan(text) {
   return text === "C" ? 0 : Number(text) || 0;
 }
 var CONTROL_VIEWS = /* @__PURE__ */ new Set(["value", "real_value", "normalized_value", "string_value"]);
-var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists"]);
+var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists", "selection_notes"]);
+var MOCK_CLOCK_MS = 100;
+var MOCK_GRIDS = /* @__PURE__ */ new Set(["bar", "beat", "ruler", "1_2", "1_4", "1_8", "1_16", "1_32", "1_64"]);
+var MOCK_GRID_MODIFIERS = /* @__PURE__ */ new Set(["normal", "dotted", "triplet", "swing"]);
+var WAV_HEAD_BYTES = 1 << 20;
+function decodeBase64(encoded) {
+  const text = atob(encoded);
+  const out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+  return out;
+}
+function concatBytes(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+function wavInfo(bytes) {
+  if (bytes.length < 12) return void 0;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (at) => String.fromCharCode(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]);
+  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") return void 0;
+  let fmt;
+  for (let at = 12; at + 8 <= bytes.length; ) {
+    const id = tag(at);
+    const size = view.getUint32(at + 4, true);
+    if (id === "fmt " && at + 8 + 16 <= bytes.length) {
+      fmt = { channels: view.getUint16(at + 10, true), sampleRate: view.getUint32(at + 12, true), blockAlign: view.getUint16(at + 20, true) };
+    } else if (id === "data") {
+      if (!fmt || !fmt.sampleRate || !fmt.blockAlign) return void 0;
+      const frames = Math.floor(size / fmt.blockAlign);
+      return { sampleRate: fmt.sampleRate, channels: fmt.channels, lengthNs: Math.round(frames / fmt.sampleRate * 1e9) };
+    }
+    at += 8 + size + size % 2;
+  }
+  return void 0;
+}
+var MOCK_UNDO_LIMIT = 64;
+var UNDO_ORIGIN = "00000000000000000000000000000000";
+function undoEntryName(controlPath) {
+  const name = controlPath.slice(controlPath.lastIndexOf("/") + 1);
+  const label = name === "gain" ? "Volume" : name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return `${label} Change`;
+}
 var MockEngine = class _MockEngine {
   nodes = /* @__PURE__ */ new Map();
   ports = /* @__PURE__ */ new Set();
@@ -3162,10 +4538,21 @@ var MockEngine = class _MockEngine {
   /** Every route `set_page` handed to a page, in order (fact 243). The mock only records them. */
   pageRoutes = [];
   compiledClipFades;
+  chordStructure;
+  clockEnabled;
+  /** Running transport clocks by session path: the tick at `since` (ms, `Date.now()`). */
+  clocks = /* @__PURE__ */ new Map();
+  /** True while a clock writes `location`, so its own write does not re-anchor it. */
+  clockWriting = false;
   holdBatchPushes;
   undoEntryDelayMs;
+  stopSettleMs;
+  /** Per session uid: when its record pass punched in (`Date.now()`), so a take lasts as long as the pass. */
+  punchedAt = /* @__PURE__ */ new Map();
   /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
-  undoStacks = /* @__PURE__ */ new Map();
+  undoHistories = /* @__PURE__ */ new Map();
+  /** The last rowid handed out in `undo_queues`: one table for every session, never reused. */
+  undoRowid = 1;
   /** Control values when a touch began, by control path. */
   touchStarts = /* @__PURE__ */ new Map();
   undoSerial = 0;
@@ -3176,9 +4563,12 @@ var MockEngine = class _MockEngine {
   /** Per playlist path: published compiled-clip node names by start tick, and the next name. */
   compiled = /* @__PURE__ */ new Map();
   constructor(options = {}) {
+    this.clockEnabled = options.clock ?? true;
     this.compiledClipFades = options.compiledClipFades ?? true;
+    this.chordStructure = options.chordStructure ?? true;
     this.holdBatchPushes = options.holdBatchPushes ?? false;
     this.undoEntryDelayMs = options.undoEntryDelayMs ?? 0;
+    this.stopSettleMs = options.stopSettleMs ?? 0;
     this.nodes.set("/", { properties: /* @__PURE__ */ new Map(), readOnly: /* @__PURE__ */ new Set(), commands: /* @__PURE__ */ new Map(), children: [] });
     this.addNode("/status", { properties: { timeout_ms: 0, version: "mock", name: "LUNA" } });
     this.addNode("/sessions", {
@@ -3197,7 +4587,7 @@ var MockEngine = class _MockEngine {
           const directory = type2 === "standalone" && body.standalone_id !== void 0 ? `/tmp/standalone/${body.standalone_id}` : body.directory_path ?? "/tmp/Sessions";
           if (engine.has(`/workspace/sessions/${pkg}`)) engine.removeNode(`/workspace/sessions/${pkg}`);
           engine.offlinePackages.delete(pkg);
-          const rowType = type2 === "template" ? "session_template" : type2 === "standalone" ? "default" : type2;
+          const rowType = type2 === "template" ? "session_template" : type2;
           engine.addPackage(pkg, { name, directoryPath: `${directory}/${name}`, sessionType: rowType, lastOpened: Date.now() });
           engine.addSession(uid, { name, focused: false, packageUid: pkg });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
@@ -3212,6 +4602,7 @@ var MockEngine = class _MockEngine {
           engine.addSession(uid, { name, focused: false, ...body.session_package_uid ? { packageUid: body.session_package_uid } : {} });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
           if (row && engine.has(row)) engine.setValue(row, "last_opened", Date.now());
+          if (row && engine.has(row) && engine.value(row, "session_type") === "standalone") engine.setValue(row, "session_type", "default");
           return { session_uid: uid };
         },
         load_session: (data, engine) => {
@@ -3244,6 +4635,19 @@ var MockEngine = class _MockEngine {
           engine.addSession(uid, { name: body.name ?? String(engine.value(template, "file_name") ?? "Untitled").replace(/\.lunatemplate$/, ""), focused: false, ...tracks ? { tracks } : {} });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
           return { session_uid: uid };
+        },
+        // Fact 278, after deviced's Sesn_Service::DeleteSession: closes the package's open
+        // sessions, moves its folder to the trash and drops its workspace row. LUNA refuses a
+        // package that is playing; the mock does not model playback here.
+        delete_session: (data, engine) => {
+          const body = data ?? {};
+          const pkg = (body.session_package_uid ?? "").replaceAll("-", "");
+          if (!pkg) throw new UAError("uasrv.invalid_property", "post /sessions/delete_session: uasrv.invalid_property", { cmd: "post", path: "/sessions/delete_session" });
+          for (const uid of engine.children("/sessions")) {
+            if (String(engine.value(`/sessions/${uid}`, "session_package_uid") ?? "").replaceAll("-", "") === pkg) engine.removeNode(`/sessions/${uid}`);
+          }
+          if (engine.has(`/workspace/sessions/${pkg}`)) engine.removeNode(`/workspace/sessions/${pkg}`);
+          return null;
         },
         close_session: (data, engine) => {
           const body = data ?? {};
@@ -3365,7 +4769,7 @@ var MockEngine = class _MockEngine {
           switch (body.phase) {
             case "begin": {
               const uid = `src${engine.imports.size + engine.children(`/workspace/sessions/${pkg}/audio`).length + 1}`;
-              engine.imports.set(uid, { pkg, name: body.name ?? uid, bytes: 0, content: "" });
+              engine.imports.set(uid, { pkg, name: body.name ?? uid, bytes: 0, content: "", head: [], headBytes: 0 });
               return { uid };
             }
             case "transfer": {
@@ -3375,6 +4779,11 @@ var MockEngine = class _MockEngine {
               const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
               pending3.bytes += Math.max(0, encoded.length / 4 * 3 - padding);
               pending3.content += encoded;
+              if (pending3.headBytes < WAV_HEAD_BYTES) {
+                const bytes = decodeBase64(encoded);
+                pending3.head.push(bytes);
+                pending3.headBytes += bytes.length;
+              }
               return null;
             }
             case "end": {
@@ -3385,8 +4794,17 @@ var MockEngine = class _MockEngine {
               const same = engine.uploaded.get(`${pending3.pkg}:${pending3.content}`);
               if (same && engine.has(`/workspace/sessions/${pending3.pkg}/audio/${same}`)) return { uid: same };
               engine.uploaded.set(`${pending3.pkg}:${pending3.content}`, uid);
+              const wav = wavInfo(concatBytes(pending3.head));
               engine.addNode(`/workspace/sessions/${pending3.pkg}/audio/${uid}`, {
-                properties: { uid, name: body.name ?? pending3.name, stem_format: "stereo", length: 0, sample_rate: 48e3, created: 0, size: pending3.bytes }
+                properties: {
+                  uid,
+                  name: body.name ?? pending3.name,
+                  stem_format: wav ? wav.channels === 1 ? "mono" : "stereo" : "stereo",
+                  length: wav?.lengthNs ?? STAND_IN_SOURCE_NS,
+                  sample_rate: wav?.sampleRate ?? 48e3,
+                  created: 0,
+                  size: pending3.bytes
+                }
               });
               return { uid };
             }
@@ -3404,7 +4822,7 @@ var MockEngine = class _MockEngine {
               if (body.type !== void 0 && body.type !== "audio") throw new UAError("uasrv.invalid_property", "import_file: unknown type", { cmd: "post", path: "/workspace/import_file" });
               const uid = `src${engine.children(`/workspace/sessions/${pkg}/audio`).length + 1}`;
               engine.addNode(`/workspace/sessions/${pkg}/audio/${uid}`, {
-                properties: { uid, name: body.name ?? uid, stem_format: "stereo", length: 0, sample_rate: 48e3, created: 0, size: 0 }
+                properties: { uid, name: body.name ?? uid, stem_format: "stereo", length: STAND_IN_SOURCE_NS, sample_rate: 48e3, created: 0, size: 0 }
               });
               return { uid };
             }
@@ -3457,6 +4875,9 @@ var MockEngine = class _MockEngine {
         new: (data, engine) => {
           const body = data ?? {};
           const uid = body.uid ?? `r${engine.children("/renders").length + 1}`;
+          if (body.add_to_session === true && body.session_uid) {
+            engine.renderPlans.set(uid, { sessionUid: body.session_uid, name: body.name ?? "Bounce", fileUids: [...Object.values(body.tracks ?? {}), ...Object.values(body.buses ?? {})] });
+          }
           engine.addNode(`/renders/${uid}`, {
             properties: {
               uid,
@@ -3477,6 +4898,13 @@ var MockEngine = class _MockEngine {
           const body = data ?? {};
           const path = `/renders/${body.uid}`;
           if (!engine.has(path)) throw new UAError("uasrv.invalid_object", "start: no such render", { cmd: "post", path: "/renders/start" });
+          const plan = engine.renderPlans.get(String(body.uid));
+          if (plan) {
+            const base = `/sessions/${plan.sessionUid}`;
+            const a = engine.value(`${base}/contexts/main`, "selection_start");
+            const b = engine.value(`${base}/contexts/main`, "selection_stop");
+            if (typeof a === "number" && typeof b === "number" && b > a) plan.lengthNs = Math.round((engine.secondsAt(base, b) - engine.secondsAt(base, a)) * 1e9);
+          }
           engine.setValue(path, "state", "running");
           return null;
         },
@@ -3528,7 +4956,24 @@ var MockEngine = class _MockEngine {
         open_plugin_manager: () => null,
         show_feedback: () => null,
         show_session_in_finder: () => null,
-        show_add_on: () => null,
+        // Fact 270: LUNA checks the id, answers, then shows the Add On on its main thread. A
+        // 'window' toggles (its instance goes when it closes); any other host shows it,
+        // keeping the instance a page already has there.
+        show_add_on: (data, engine) => {
+          const fail = (code, why) => new UAError(code, `show_add_on: ${why}`, { cmd: "post", path: "/gui/show_add_on" });
+          const id = typeof data?.id === "string" ? data.id.toLowerCase() : void 0;
+          if (!id) throw fail("uasrv.missing_field", "id is required");
+          const addOn = `/gui/add_ons/${id}`;
+          if (!engine.has(addOn)) throw fail("uasrv.invalid_value", `no Add On ${id}`);
+          setTimeout(() => {
+            if (!engine.has(addOn)) return;
+            const target = (engine.value(addOn, "targets") ?? ["window"])[0] ?? "window";
+            const open2 = engine.has(`${addOn}/instances`) ? engine.children(`${addOn}/instances`).filter((i) => engine.value(`${addOn}/instances/${i}`, "target") === target) : [];
+            if (open2.length === 0) engine.openAddOnInstance(id, { target, width: 400, height: 300 });
+            else if (target === "window") for (const i of open2) engine.closeAddOnInstance(id, i);
+          }, 5);
+          return null;
+        },
         // Fact 128: install_add_on's checks and codes as LUNA's. It records the request
         // instead of downloading and installing anything.
         install_add_on: (data, engine) => {
@@ -3580,14 +5025,14 @@ var MockEngine = class _MockEngine {
         // only for a slot with a plugin, and lists it in /gui/plugin_windows by uid.
         show_plugin: (data, engine) => {
           const { slot, key } = engine.pluginWindowTarget(data, "show_plugin");
-          const open = engine.pluginWindowsOpen();
-          if (engine.value(slot, "plugin_id") && !open.some((w) => sameWindow(w, key))) engine.setValue("/gui/plugin_windows", "open", [...open, key]);
+          const open2 = engine.pluginWindowsOpen();
+          if (engine.value(slot, "plugin_id") && !open2.some((w) => sameWindow(w, key))) engine.setValue("/gui/plugin_windows", "open", [...open2, key]);
           return null;
         },
         hide_plugin: (data, engine) => {
           const { key } = engine.pluginWindowTarget(data, "hide_plugin");
-          const open = engine.pluginWindowsOpen();
-          if (open.some((w) => sameWindow(w, key))) engine.setValue("/gui/plugin_windows", "open", open.filter((w) => !sameWindow(w, key)));
+          const open2 = engine.pluginWindowsOpen();
+          if (open2.some((w) => sameWindow(w, key))) engine.setValue("/gui/plugin_windows", "open", open2.filter((w) => !sameWindow(w, key)));
           return null;
         },
         execute: () => null,
@@ -3638,12 +5083,12 @@ var MockEngine = class _MockEngine {
           }
           if (!engine.folders[dir]) {
             const cut = dir.lastIndexOf("/");
-            const isFile = engine.folders[cut > 0 ? dir.slice(0, cut) : "/"]?.includes(dir.slice(cut + 1));
-            throw fail(isFile ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile ? "path is a file" : "no folder at path");
+            const isFile2 = engine.folders[cut > 0 ? dir.slice(0, cut) : "/"]?.includes(dir.slice(cut + 1));
+            throw fail(isFile2 ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile2 ? "path is a file" : "no folder at path");
           }
           const files = [];
           let truncated = false;
-          const walk2 = (folder, relative3) => {
+          const walk2 = (folder, relative2) => {
             const entries = (engine.folders[folder] ?? []).map((raw) => ({ name: raw.replace(/\/$/, ""), is_directory: raw.endsWith("/") })).filter((e) => !e.name.startsWith(".")).sort((a, b) => naturalCompare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
             for (const e of entries) {
               if (recursive && files.length === engine.listLimit) {
@@ -3651,7 +5096,7 @@ var MockEngine = class _MockEngine {
                 return;
               }
               const entryPath = `${folder === "/" ? "" : folder}/${e.name}`;
-              const rel = relative3 ? `${relative3}/${e.name}` : e.name;
+              const rel = relative2 ? `${relative2}/${e.name}` : e.name;
               files.push(recursive ? { name: e.name, path: entryPath, is_directory: e.is_directory, relative_path: rel } : { name: e.name, path: entryPath, is_directory: e.is_directory });
               if (recursive && e.is_directory) {
                 walk2(entryPath, rel);
@@ -3673,8 +5118,8 @@ var MockEngine = class _MockEngine {
           const dir = normalizeFolder(path);
           if (!engine.folders[dir]) {
             const cut = dir.lastIndexOf("/");
-            const isFile = engine.folders[cut > 0 ? dir.slice(0, cut) : "/"]?.includes(dir.slice(cut + 1));
-            throw fail(isFile ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile ? "path is a file" : "no folder at path");
+            const isFile2 = engine.folders[cut > 0 ? dir.slice(0, cut) : "/"]?.includes(dir.slice(cut + 1));
+            throw fail(isFile2 ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile2 ? "path is a file" : "no folder at path");
           }
           if (engine.blessedRootOf(dir) !== void 0) return null;
           engine.blessRequests.push(dir);
@@ -3768,10 +5213,10 @@ var MockEngine = class _MockEngine {
   closeAddOnInstance(addOnId, instanceId) {
     this.removeNode(`/gui/add_ons/${addOnId.toLowerCase()}/instances/${instanceId}`);
   }
-  resizeAddOnInstance(nodePath, name, data, path) {
+  resizeAddOnInstance(nodePath2, name, data, path) {
     if (typeof data !== "number" || !Number.isFinite(data)) throw new UAError("uasrv.invalid_type", `set ${path}: uasrv.invalid_type`, { cmd: "set", path });
     if (data <= 0) throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
-    const addOn = nodePath.slice(0, nodePath.lastIndexOf("/instances/"));
+    const addOn = nodePath2.slice(0, nodePath2.lastIndexOf("/instances/"));
     const limit = (field) => {
       const v = this.value(addOn, field);
       return typeof v === "number" && v > 0 ? v : void 0;
@@ -3781,12 +5226,12 @@ var MockEngine = class _MockEngine {
     const min = limit(`min_${name}`);
     if (max !== void 0 && size > max) size = max;
     if (min !== void 0 && size < min) size = min;
-    this.setValue(nodePath, name, size);
+    this.setValue(nodePath2, name, size);
   }
   /** @internal The windows listed in `/gui/plugin_windows`. */
   pluginWindowsOpen() {
-    const open = this.value("/gui/plugin_windows", "open");
-    return Array.isArray(open) ? open : [];
+    const open2 = this.value("/gui/plugin_windows", "open");
+    return Array.isArray(open2) ? open2 : [];
   }
   /** @internal Validate a show_plugin / hide_plugin payload as LUNA does (fact 126). */
   pluginWindowTarget(data, command) {
@@ -4695,20 +6140,20 @@ var MockEngine = class _MockEngine {
    * transcribed from that source, at nanoseconds into it. `words` is stored as LUNA sends it, a
    * JSON string. Answers the line's rowid.
    */
-  addLyric(session, line) {
+  addLyric(session, line2) {
     const base = `/sessions/${session}/lyrics`;
-    const rowid = line.rowid ?? this.children(base).length + 1;
+    const rowid = line2.rowid ?? this.children(base).length + 1;
     this.addNode(`${base}/${rowid}`, {
       properties: {
         type: "lyric",
         rowid,
-        source_uid: line.sourceUid ?? "00000000000000000000000000000000",
+        source_uid: line2.sourceUid ?? "00000000000000000000000000000000",
         // LUNA's units: 0 ticks (a ruler line), 1 time (a transcribed line).
-        units: line.sourceUid ? 1 : 0,
-        length: line.length ?? 0,
-        location: line.location,
-        text: line.text,
-        words: JSON.stringify({ words: line.words ?? [] })
+        units: line2.sourceUid ? 1 : 0,
+        length: line2.length ?? 0,
+        location: line2.location,
+        text: line2.text,
+        words: JSON.stringify({ words: line2.words ?? [] })
       },
       readOnly: ["rowid"]
     });
@@ -4816,8 +6261,8 @@ var MockEngine = class _MockEngine {
    * `<nodePath>/<command>/enabled` (fact 234), and push changes. Posting the command is not
    * affected: LUNA's own handlers decide what a disabled command does.
    */
-  setCommandEnabled(nodePath, command, enabled) {
-    const path = `${nodePath}/${command}`;
+  setCommandEnabled(nodePath2, command, enabled) {
+    const path = `${nodePath2}/${command}`;
     if (this.has(path)) this.setValue(path, "enabled", enabled);
     else this.addNode(path, { properties: { enabled } });
   }
@@ -4934,17 +6379,21 @@ var MockEngine = class _MockEngine {
     this.nodes.get("/sessions").properties.set("focused_session", uid);
   }
   /** @internal Drop a property; LUNA pushes nothing for it (fact 110). */
-  deleteValue(nodePath, property) {
-    this.nodes.get(normalize3(nodePath))?.properties.delete(property);
+  deleteValue(nodePath2, property) {
+    this.nodes.get(normalize3(nodePath2))?.properties.delete(property);
   }
   /** Engine-side property change: updates the tree and pushes to every subscribed port. */
-  setValue(nodePath, property, value) {
-    const clean = normalize3(nodePath);
+  setValue(nodePath2, property, value) {
+    const clean = normalize3(nodePath2);
     const node = this.nodes.get(clean);
-    if (!node) throw new Error(`MockEngine: no node ${nodePath}`);
+    if (!node) throw new Error(`MockEngine: no node ${nodePath2}`);
+    const stopping = property === "playing" && value !== true && node.properties.get("playing") === true && /^\/sessions\/[^/]+$/.test(clean);
+    const stopTick = stopping ? this.stopTickOf(node) : 0;
     node.properties.set(property, value);
     this.push({ path: `${clean === "/" ? "" : clean}/${property}/value`, data: value }, void 0);
+    if (stopping) this.afterStop(clean, stopTick);
     this.clipChanged(clean);
+    this.transportChanged(clean, property);
     if (property === "play_start" && /^\/sessions\/[^/]+$/.test(clean) && node.properties.get("playing") !== true) {
       this.setValue(clean, "location", this.locationAt(clean, Number(value)));
     }
@@ -5077,15 +6526,16 @@ var MockEngine = class _MockEngine {
   }
   fadeCounter = 0;
   /**
-   * @internal A clip uid free in the whole session, as LUNA's are: `clip<n>`, counting on from
-   * the clips on the playlist and skipping any uid another playlist already uses.
+   * @internal A clip uid free in the whole session, as LUNA's are: `<prefix><n>` (`clip`,
+   * `midi` or `take`), counting on from the clips on the playlist and skipping any uid any
+   * playlist already uses, so two tracks never share a clip uid.
    */
-  nextClipId(base, playlist) {
+  nextClipId(base, playlist, prefix = "clip") {
     const here = this.children(`${base}/playlists/${playlist}/clips`);
     const taken = new Set(this.children(`${base}/playlists`).flatMap((pl) => this.children(`${base}/playlists/${pl}/clips`)));
     let n = here.length + 1;
-    while (taken.has(`clip${n}`)) n++;
-    return `clip${n}`;
+    while (taken.has(`${prefix}${n}`)) n++;
+    return `${prefix}${n}`;
   }
   /** A clip's stored fade rows (`<clip>/fades/<uid>`), offsets relative to the clip edge. */
   fadeRows(clipPath) {
@@ -5162,6 +6612,8 @@ var MockEngine = class _MockEngine {
   }
   /** @internal What the last timeline copy or cut put on the clipboard: its length and each track's clips, offset from the range start. */
   timelineClipboard;
+  /** @internal Bounces that add their audio to the session: the sources {@link finishRender} files when one completes (fact 274). */
+  renderPlans = /* @__PURE__ */ new Map();
   /**
    * @internal The edit context's clip commands with focus `timeline` (fact 150), as LUNA does
    * them: on the clips of the selected tracks' active playlists inside the selected range.
@@ -5465,6 +6917,28 @@ var MockEngine = class _MockEngine {
         }
         return null;
       }
+      case "separate_and_edit_clips": {
+        if (body["property"] !== "gain") return null;
+        const isDelta = body["delta"] !== void 0;
+        const amount = wireFloat(isDelta ? body["delta"] : body["value"]);
+        const selStart = Number(this.value(ctx, "selection_start"));
+        const selStop = Number(this.value(ctx, "selection_stop"));
+        const playlists = this.value(ctx, "selection_playlists") ?? [];
+        for (const pl of Array.isArray(playlists) ? playlists : []) {
+          for (const c of clipsOf(pl).filter((c2) => c2.start >= selStart && c2.stop <= selStop)) {
+            const ctl = `${c.path}/controls/gain`;
+            const lane = this.has(ctl) ? this.children(`${ctl}/automation`) : [];
+            if (!isDelta || lane.length <= 1) for (const id of lane) this.removeNode(`${ctl}/automation/${id}`);
+            const gain = clampClipGain((isDelta ? Number(this.value(c.path, "gain") ?? 0) : 0) + amount);
+            if (this.value(c.path, "gain") !== gain) this.setValue(c.path, "gain", gain);
+            if (this.has(ctl)) {
+              for (const [prop, v] of Object.entries({ value: gain, real_value: gain, normalized_value: Taper.named(Taper.DEFAULT_NAME).toNormalized(gain), string_value: gain.toFixed(1) })) if (this.value(ctl, prop) !== v) this.setValue(ctl, prop, v);
+            }
+            this.clipChanged(c.path);
+          }
+        }
+        return null;
+      }
       case "nudge": {
         if (body["nudge_settings"] === void 0) return null;
         const settings = JSON.parse(String(body["nudge_settings"]));
@@ -5489,6 +6963,64 @@ var MockEngine = class _MockEngine {
     return null;
   }
   /** Seconds at `tick`, integrating the session's tempo map (constant tempo between events). */
+  /**
+   * @internal Start, stop or re-anchor a session's transport clock (fact 260) after a write
+   * to `property` on `nodePath`. A `location` written by anything but the clock (a test, a
+   * `sync_playback`) becomes the place the clock carries on from.
+   */
+  transportChanged(nodePath2, property) {
+    if (!this.clockEnabled || !/^\/sessions\/[^/]+$/.test(nodePath2)) return;
+    const clock = this.clocks.get(nodePath2);
+    if (property === "playing") {
+      const playing = this.value(nodePath2, "playing") === true;
+      if (playing && !clock) this.startClock(nodePath2);
+      if (!playing && clock) this.stopClock(nodePath2, true);
+    } else if (property === "location" && clock && !this.clockWriting) {
+      clock.tick = Number(this.value(nodePath2, "location")?.tick ?? clock.tick);
+      clock.since = Date.now();
+    }
+  }
+  startClock(sessionPath) {
+    const tick = Number(this.value(sessionPath, "play_start") ?? 0);
+    const timer = setInterval(() => this.clockFrame(sessionPath), MOCK_CLOCK_MS);
+    timer.unref?.();
+    this.clocks.set(sessionPath, { timer, tick, since: Date.now() });
+    this.writeClockLocation(sessionPath, tick);
+  }
+  stopClock(sessionPath, toPlayStart) {
+    const clock = this.clocks.get(sessionPath);
+    if (!clock) return;
+    clearInterval(clock.timer);
+    this.clocks.delete(sessionPath);
+    if (toPlayStart && this.has(sessionPath)) this.writeClockLocation(sessionPath, Number(this.value(sessionPath, "play_start") ?? 0));
+  }
+  clockFrame(sessionPath) {
+    const clock = this.clocks.get(sessionPath);
+    if (!clock) return;
+    if (!this.has(sessionPath) || this.value(sessionPath, "playing") !== true) {
+      this.stopClock(sessionPath, false);
+      return;
+    }
+    const now = Date.now();
+    let tick = this.tickAfter(sessionPath, clock.tick, (now - clock.since) / 1e3);
+    const loopStart = Number(this.value(sessionPath, "loop_start") ?? 0);
+    const loopStop = Number(this.value(sessionPath, "loop_stop") ?? 0);
+    if (this.value(sessionPath, "looping") === true && loopStop > loopStart && clock.tick < loopStop && tick >= loopStop) {
+      tick = loopStart + (tick - loopStop) % (loopStop - loopStart);
+      clock.tick = tick;
+      clock.since = now;
+    }
+    this.writeClockLocation(sessionPath, tick);
+  }
+  writeClockLocation(sessionPath, tick) {
+    this.clockWriting = true;
+    try {
+      this.setValue(sessionPath, "location", this.locationAt(sessionPath, tick));
+    } finally {
+      this.clockWriting = false;
+    }
+  }
+  /** @internal */
   secondsAt(sessionPath, tick) {
     const beatTicks = 96e9;
     const tempos = this.children(`${sessionPath}/tempo_map`).map((id) => this.nodes.get(`${sessionPath}/tempo_map/${id}`).properties).map((p) => ({ tick: Number(p.get("tick") ?? 0), tempo: Number(p.get("tempo") ?? 120) })).sort((a, b) => a.tick - b.tick);
@@ -5556,6 +7088,12 @@ var MockEngine = class _MockEngine {
     if (options.error !== void 0) this.setValue(path, "error_message", options.error);
     if (options.state) {
       if (options.state === "completed") this.setValue(path, "percent_complete", 100);
+      const plan = this.renderPlans.get(uid);
+      this.renderPlans.delete(uid);
+      if (plan && options.state === "completed") {
+        const pkg = String(this.value(`/sessions/${plan.sessionUid}`, "session_package_uid"));
+        for (const fileUid of plan.fileUids) this.addSource(pkg, fileUid, { name: plan.name, ...plan.lengthNs !== void 0 ? { lengthNs: plan.lengthNs } : {} });
+      }
       this.setValue(path, "state", options.state);
     }
     if (options.remove) this.removeNode(path);
@@ -5580,13 +7118,13 @@ var MockEngine = class _MockEngine {
     const refuse = () => new UAError("uasrv.invalid_property", "midi_operation: uasrv.invalid_property", where);
     const op = (data ?? {}).midi_operation;
     if (!op || typeof op !== "object" || typeof op.operation !== "string") throw refuse();
-    const isInt = (v2) => typeof v2 === "number" && Number.isInteger(v2);
+    const isInt2 = (v2) => typeof v2 === "number" && Number.isInteger(v2);
     const name = op.operation;
     const value = op.value;
     const needsValue = ["velocity", "velocity_percent", "transpose", "duration_percent"];
     const known = [...needsValue, "duration", "legato", "staccato", "reverse_time", "invert_notes", "invert_notes_first", "invert_notes_root"];
     if (!known.includes(name)) throw refuse();
-    if (needsValue.includes(name) && !isInt(value)) throw refuse();
+    if (needsValue.includes(name) && !isInt2(value)) throw refuse();
     const v = value;
     if (name === "velocity" && (v < 1 || v > 127)) throw refuse();
     if (name === "velocity_percent" && (v < 1 || v > 200)) throw refuse();
@@ -5596,7 +7134,7 @@ var MockEngine = class _MockEngine {
     if (name.startsWith("invert")) {
       const hasRoot = op.scale_root !== void 0;
       if (hasRoot !== (op.scale_mask !== void 0)) throw refuse();
-      if (hasRoot && (!isInt(op.scale_root) || !isInt(op.scale_mask) || op.scale_root < 0 || op.scale_root > 11 || op.scale_mask < 1 || op.scale_mask > 4095 || (op.scale_mask & 1 << op.scale_root) === 0)) throw refuse();
+      if (hasRoot && (!isInt2(op.scale_root) || !isInt2(op.scale_mask) || op.scale_root < 0 || op.scale_root > 11 || op.scale_mask < 1 || op.scale_mask > 4095 || (op.scale_mask & 1 << op.scale_root) === 0)) throw refuse();
     }
     const ctx = `${sessionBase}/contexts/main`;
     if (this.value(ctx, "focus") !== "notes") return null;
@@ -5734,22 +7272,22 @@ var MockEngine = class _MockEngine {
     return void 0;
   }
   /** Read a property directly (no port involved). */
-  value(nodePath, property) {
-    return this.nodes.get(normalize3(nodePath))?.properties.get(property);
+  value(nodePath2, property) {
+    return this.nodes.get(normalize3(nodePath2))?.properties.get(property);
   }
   has(path) {
     return this.nodes.has(normalize3(path));
   }
   /** @internal Every property of a node, copied (no port involved). */
-  properties(nodePath) {
-    return Object.fromEntries(this.nodes.get(normalize3(nodePath))?.properties ?? []);
+  properties(nodePath2) {
+    return Object.fromEntries(this.nodes.get(normalize3(nodePath2))?.properties ?? []);
   }
-  children(nodePath) {
-    return [...this.nodes.get(normalize3(nodePath))?.children ?? []];
+  children(nodePath2) {
+    return [...this.nodes.get(normalize3(nodePath2))?.children ?? []];
   }
   /** Names of a node's properties. */
-  propertyNames(nodePath) {
-    return [...this.nodes.get(normalize3(nodePath))?.properties.keys() ?? []];
+  propertyNames(nodePath2) {
+    return [...this.nodes.get(normalize3(nodePath2))?.properties.keys() ?? []];
   }
   /** @internal Uploads between `begin` and `end` (fact 42). */
   imports = /* @__PURE__ */ new Map();
@@ -5766,9 +7304,9 @@ var MockEngine = class _MockEngine {
    * engine.overrideCommand('/workspace/some_new_command', (data) => ({ ok: true }));
    */
   overrideCommand(path, handler) {
-    const { node: nodePath, name } = splitPath(normalize3(path));
-    const node = this.nodes.get(nodePath);
-    if (!node) throw new UAError("uasrv.invalid_object", `overrideCommand: no node at ${nodePath}`, { path });
+    const { node: nodePath2, name } = splitPath(normalize3(path));
+    const node = this.nodes.get(nodePath2);
+    if (!node) throw new UAError("uasrv.invalid_object", `overrideCommand: no node at ${nodePath2}`, { path });
     node.commands.set(name, handler);
   }
   /** Make the next `times` requests on `path` fail with `code`. */
@@ -5839,6 +7377,12 @@ var MockEngine = class _MockEngine {
         body.track_uid.forEach((id, i) => {
           if (engine.value(`${base}/buses/${id}`, "bus_type") === "master") return;
           const copy = body.destination_track_uid?.[i] || `${id}_copy`;
+          const bus = `${base}/buses/${id}`;
+          if (engine.has(bus)) {
+            engine.addBus(uid, copy, { name: `${String(engine.value(bus, "name"))} copy `, busType: String(engine.value(bus, "bus_type") ?? "aux"), stemFormat: String(engine.value(bus, "stem_format") ?? "stereo") });
+            out.push(copy);
+            return;
+          }
           const src = `${base}/tracks/${id}`;
           engine.addTrack(uid, copy, { name: `${String(engine.value(src, "name"))} copy`, trackType: String(engine.value(src, "track_type") ?? "audio"), stemFormat: String(engine.value(src, "stem_format") ?? "mono") });
           out.push(copy);
@@ -5888,8 +7432,8 @@ var MockEngine = class _MockEngine {
         return null;
       },
       // Fact 251: undo_uid moves first, then the restored values are pushed.
-      undo: (_d, engine) => engine.undoRedo(uid, "undo"),
-      redo: (_d, engine) => engine.undoRedo(uid, "redo"),
+      undo: (d, engine) => engine.undoRedo(uid, "undo", d?.count),
+      redo: (d, engine) => engine.undoRedo(uid, "redo", d?.count),
       save_session: () => null,
       // While playing, 'now' restarts from the play start; next_bar and loop_end defer, and
       // stopped it does nothing (fact 90). The mock applies 'now' only.
@@ -5961,6 +7505,20 @@ var MockEngine = class _MockEngine {
             ...body.alg_type !== void 0 ? { alg_type: body.alg_type } : {}
           }
         });
+        if (copyPath) {
+          const newPath = `${base}/playlists/${playlist}/clips/${id}`;
+          for (const f of engine.children(`${copyPath}/fades`)) {
+            const props = engine.properties(`${copyPath}/fades/${f}`);
+            if (props["contributor_clip_uid"]) continue;
+            const uid2 = `fade${++engine.fadeCounter}`;
+            engine.addNode(`${newPath}/fades/${uid2}`, { properties: { ...props, uid: uid2, clip_uid: id }, readOnly: ["uid", "clip_uid", "contributor_clip_uid"] });
+          }
+          const moved = start - Number(copied["start"] ?? 0);
+          for (const w of engine.children(`${copyPath}/warps`)) {
+            const props = engine.properties(`${copyPath}/warps/${w}`);
+            engine.addNode(`${newPath}/warps/${engine.nextRow()}`, { properties: { ...props, start: Number(props["start"]) - moved } });
+          }
+        }
         if (clipType === 2) {
           const rows = copyPath && engine.has(`${copyPath}/midi/table`) ? structuredClone(engine.value(`${copyPath}/midi/table`, "row_data")) : EMPTY_MIDI_TABLE();
           engine.addNode(`${base}/playlists/${playlist}/clips/${id}/midi/table`, { properties: { row_data: rows } });
@@ -5969,9 +7527,8 @@ var MockEngine = class _MockEngine {
       },
       delete_clip: (data, engine) => {
         const body = data ?? {};
-        for (const pl of engine.children(`${base}/playlists`)) {
-          if (engine.has(`${base}/playlists/${pl}/clips/${body.uid}`)) engine.removeNode(`${base}/playlists/${pl}/clips/${body.uid}`);
-        }
+        const path = engine.findClip(base, String(body.uid ?? ""));
+        if (path) engine.removeNode(path);
         return null;
       },
       bring_to_front: () => null,
@@ -5995,33 +7552,43 @@ var MockEngine = class _MockEngine {
           if (!engine.has(path)) throw new UAError("uasrv.invalid_object", `set_inserts: no slot ${slot}`, { cmd: "post", path: `${base}/set_inserts` });
           const empty = !ins.plugin_id;
           const known = !empty && engine.has(`/plugins/${ins.plugin_id}`);
-          if (empty || engine.value(path, "plugin_id") !== ins.plugin_id) {
+          const swap = empty || engine.value(path, "plugin_id") !== ins.plugin_id;
+          if (swap) {
             engine.setValue(path, "plugin_power", true);
             engine.setValue(path, "preset_name", null);
             engine.setValue(path, "preset_uid", null);
           }
           engine.setValue(path, "plugin_id", empty ? null : ins.plugin_id);
-          engine.setValue(path, "plugin_name", null);
+          if (empty) engine.setValue(path, "plugin_name", null);
+          else if (ins.plugin_name !== void 0) engine.setValue(path, "plugin_name", ins.plugin_name);
           if (!empty && ins.preset_name !== void 0) engine.setValue(path, "preset_name", ins.preset_name);
           if (!empty && ins.preset_uid !== void 0) {
             engine.setValue(path, "preset_uid", ins.preset_uid);
             const preset = `/presets/plugins/${ins.plugin_id}/presets/${ins.preset_uid}`;
             if (engine.has(preset)) engine.setValue(path, "preset_name", engine.value(preset, "preset_name"));
           }
-          engine.setValue(path, "plugin_error", empty || known ? null : "mixer.missing_plug-in");
-          engine.setValue(path, "external_sdk_instance_id", known ? engine.nextRow() : null);
-          if (empty || !known) {
-            engine.setValue(path, "bypass_control", null);
-            for (const c of engine.children(`${path}/controls`)) {
-              engine.setValue(`${path}/controls/${c}`, "initialized", null);
-              engine.setValue(`${path}/controls/${c}`, "normalized_value", null);
+          const formats = known ? (engine.value(`/plugins/${ins.plugin_id}`, "manifest") ?? {}).supported_stream_formats?.primary : void 0;
+          const channelFormat = String(engine.value(channel, "stem_format") ?? "");
+          const fits = !formats || !channelFormat || formats.some(([i, o]) => (i === channelFormat || i === "any") && (o === channelFormat || o === "any"));
+          const error = empty ? null : !known ? "mixer.missing_plug-in" : !fits ? "mixer.audio_unit_channel_format_mismatch" : null;
+          const outcome = () => {
+            engine.setValue(path, "plugin_error", error);
+            engine.setValue(path, "external_sdk_instance_id", !empty && !error ? engine.nextRow() : null);
+            if (empty || error) {
+              engine.setValue(path, "bypass_control", null);
+              for (const c of engine.children(`${path}/controls`)) {
+                engine.setValue(`${path}/controls/${c}`, "initialized", null);
+                engine.setValue(`${path}/controls/${c}`, "normalized_value", null);
+              }
+            } else {
+              engine.setValue(path, "bypass_control", "bypass");
+              engine.setValue(path, "bypass_control_active_low", false);
+              engine.addControl(`${path}/controls/bypass`, "parameter", { discrete: true, value: 0, real: false, str: "in", automatable: true });
+              engine.addControl(`${path}/controls/input`, "parameter", { discrete: false, value: 0.5, real: 0, str: "0.0", automatable: true, normalized: 0.5 });
             }
-          } else {
-            engine.setValue(path, "bypass_control", "bypass");
-            engine.setValue(path, "bypass_control_active_low", false);
-            engine.addControl(`${path}/controls/bypass`, "parameter", { discrete: true, value: 0, real: false, str: "in", automatable: true });
-            engine.addControl(`${path}/controls/input`, "parameter", { discrete: false, value: 0.5, real: 0, str: "0.0", automatable: true, normalized: 0.5 });
-          }
+          };
+          if (empty) outcome();
+          else if (swap) engine.afterReply(outcome);
         }
         return null;
       },
@@ -6241,11 +7808,13 @@ var MockEngine = class _MockEngine {
       },
       move_clips: (data, engine) => engine.clipEdit(base, "move_clips", data),
       get_clip_info: (data, engine) => {
-        const uid2 = String(data?.clip_uid ?? "");
-        if (!engine.findClip(base, uid2)) throw new UAError("uasrv.invalid_object", "get_clip_info: no such clip", { cmd: "post", path: `${base}/get_clip_info` });
-        const clipPath = engine.findClip(base, uid2);
+        const clipUid = String(data?.clip_uid ?? "");
+        if (!engine.findClip(base, clipUid)) throw new UAError("uasrv.invalid_object", "get_clip_info: no such clip", { cmd: "post", path: `${base}/get_clip_info` });
+        const clipPath = engine.findClip(base, clipUid);
         const playlistUid = clipPath.split("/")[4] ?? "";
-        return { sample_rate: 48e3, compiled_clips: [], playlist_uid: playlistUid, track_uid: String(engine.value(`${base}/playlists/${playlistUid}`, "track_uid") ?? "") };
+        const info = { sample_rate: 48e3, playlist_uid: playlistUid, track_uid: String(engine.value(`${base}/playlists/${playlistUid}`, "track_uid") ?? "") };
+        if (!engine.batchOpen(uid)) info["compiled_clips"] = [];
+        return info;
       },
       set_bar_one: () => null,
       set_marker: (data, engine) => {
@@ -6278,7 +7847,7 @@ var MockEngine = class _MockEngine {
             if (occupant !== void 0) engine.removeNode(`${base}/chords/${occupant}`);
             if (engine.has(path)) engine.setValue(path, "location", body.location);
           }
-          if (body.name) engine.setValue(path, "name", normalizeChordName(body.name));
+          if (body.name) engine.renameChord(path, body.name);
           return null;
         }
         if (body.location === void 0) throw new UAError("uasrv.missing_field", "set_chord: location is required to add a chord", { cmd: "post", path: `${base}/set_chord` });
@@ -6399,8 +7968,10 @@ var MockEngine = class _MockEngine {
     this.addNode(`${base}/tracks`);
     this.addNode(`${base}/playlists`);
     this.addNode(`${base}/buses`);
+    this.addNode(`${base}/undo_queues`, { properties: { type: "undo_queues" } });
+    this.addNode(`${base}/undo_queues/${UNDO_ORIGIN}`, { properties: { type: "undo_queue", rowid: 1, uid: UNDO_ORIGIN, name: "origin" }, readOnly: ["rowid", "uid"] });
     this.addNode(`${base}/contexts/main`, {
-      properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", settings: "{}" }
+      properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", grid_modifier: "normal", settings: "{}" }
     });
     this.addNode(`${base}/contexts/main/commands`, {
       commands: {
@@ -6589,6 +8160,7 @@ var MockEngine = class _MockEngine {
         },
         nudge: (data, engine) => engine.clipEdit(base, "nudge", data),
         separate_clips: (data, engine) => engine.clipEdit(base, "separate_clips", data),
+        separate_and_edit_clips: (data, engine) => engine.clipEdit(base, "separate_and_edit_clips", data),
         heal_separation: (data, engine) => engine.clipEdit(base, "heal_separation", data),
         move_clips: (data, engine) => engine.clipEdit(base, "move_clips", data),
         set_fade: (data, engine) => engine.clipEdit(base, "set_fade", data),
@@ -6705,6 +8277,23 @@ var MockEngine = class _MockEngine {
     }
     return made.length === 1 ? { uid: made[0] } : made.map((uid) => ({ uid }));
   }
+  /**
+   * Do what clicking a track or bus in LUNA does: select only it in the main context
+   * (`selection_tracks`) and make it the focused channel (`last_selected_track`), so
+   * `session.focusedChannel` and `session.focusedTrack` follow. Writing `selection_tracks`
+   * alone, as `context.select({ trackUids })` does, leaves `last_selected_track` where it was,
+   * in LUNA too: its timeline and mixer write both on a click (fact 282).
+   *
+   * @example
+   * engine.selectTrack('abc', 't1');
+   * await engine.settled();
+   * expect(session.focusedChannel.value?.id).toBe('t1');
+   */
+  selectTrack(sessionUid, trackUid) {
+    const ctx = `/sessions/${sessionUid}/contexts/main`;
+    this.setValue(ctx, "selection_tracks", [trackUid]);
+    this.setValue(ctx, "last_selected_track", trackUid);
+  }
   addTrack(sessionUid, id, options = {}) {
     const base = `/sessions/${sessionUid}`;
     const order = this.channelIds(sessionUid).length + 1;
@@ -6746,6 +8335,11 @@ var MockEngine = class _MockEngine {
       },
       options.stemFormat === "stereo"
     );
+    const trackType = options.trackType ?? "audio";
+    if (["audio", "instrument", "multi_output", "click", "count_in"].includes(trackType)) {
+      const on = trackType === "click" || trackType === "count_in";
+      this.addControl(`${base}/tracks/${id}/controls/solo_safe`, "solo_safe", { discrete: true, value: on ? 1 : 0, real: on, str: on ? "true" : "false", automatable: false });
+    }
     this.routeCues(sessionUid, `${base}/tracks/${id}`);
     this.addNode(`${base}/playlists/${playlist}`, { properties: { uid: playlist, name: "V1", track_uid: id, version: 1, stem_format: options.stemFormat ?? "mono", frozen: false, enable_compiled_clips: false } });
     this.addNode(`${base}/playlists/${playlist}/clips`);
@@ -7088,7 +8682,7 @@ var MockEngine = class _MockEngine {
     const playlist = String(this.value(`${base}/tracks/${trackUid}`, "playlist_uid"));
     const pkg = String(this.value(base, "session_package_uid"));
     const n = this.children(`${base}/playlists/${playlist}/clips`).length + 1;
-    const clipUid = `take${n}`;
+    const clipUid = this.nextClipId(base, playlist, "take");
     const sourceUid = `src_${trackUid}_${clipUid}`;
     const startTick = options.startTick ?? 0;
     const stopTick = options.stopTick ?? startTick + 96e9 * 4;
@@ -7127,9 +8721,7 @@ var MockEngine = class _MockEngine {
   /** @internal */
   addMidiClipToPlaylist(sessionPath, playlistUid, options) {
     const clips = `${sessionPath}/playlists/${playlistUid}/clips`;
-    let n = this.children(clips).length + 1;
-    while (this.has(`${clips}/midi${n}`)) n++;
-    const clipUid = `midi${n}`;
+    const clipUid = this.nextClipId(sessionPath, playlistUid, "midi");
     const start = options.startTick ?? 0;
     const stop = options.stopTick ?? start + 96e9 * 4;
     this.addNode(`${clips}/${clipUid}`, {
@@ -7161,8 +8753,24 @@ var MockEngine = class _MockEngine {
     const existing = this.chordAt(sessionUid, tick);
     if (existing !== void 0) this.removeNode(`${base}/${existing}`);
     const rowid = this.nextRow();
-    this.addNode(`${base}/${rowid}`, { properties: { rowid, location: tick, name: normalizeChordName(name) } });
+    const stored = normalizeChordName(name);
+    const chord = this.chordStructure ? mockChordJson(stored) : void 0;
+    this.addNode(`${base}/${rowid}`, { properties: { rowid, location: tick, name: stored, ...chord === void 0 ? {} : { chord } }, readOnly: ["chord"] });
     return rowid;
+  }
+  /**
+   * @internal Rename a chord as `set_chord` and a `set` of its `name` do: `♭`/`♯` stored as
+   * `b`/`#` (fact 100), and from 3.1.3 its `chord` rewritten with it (fact 263).
+   */
+  renameChord(path, name) {
+    const stored = normalizeChordName(name);
+    if (this.chordStructure) {
+      const chord = mockChordJson(stored);
+      if (chord === void 0) this.nodes.get(path)?.properties.delete("chord");
+      else this.setValue(path, "chord", chord);
+    }
+    this.setValue(path, "name", stored);
+    return stored;
   }
   /** @internal The rowid of the chord at `tick`, if any. */
   chordAt(sessionUid, tick) {
@@ -7180,10 +8788,11 @@ var MockEngine = class _MockEngine {
     const order = this.channelIds(sessionUid).length + 1;
     this.addChannel(
       `${base}/buses/${id}`,
-      { uid: id, name: options.name ?? id, bus_type: busType, order, stem_format: options.stemFormat ?? "stereo", color: options.color ?? 4282400832, folder_mode: "none", folder_uid: null, automation_mode: "read", frozen: false, enabled: true, comments: "", preset_uid: null, preset_name: null },
+      { uid: id, name: options.name ?? id, bus_type: busType, order, stem_format: options.stemFormat ?? "stereo", color: options.color ?? 4282400832, folder_mode: "none", folder_uid: null, automation_mode: "read", frozen: false, enabled: true, comments: "", preset_uid: null, preset_name: null, name_modified: false },
       stereo,
       !busType.startsWith("cue_")
     );
+    this.addControl(`${base}/buses/${id}/controls/solo_safe`, "solo_safe", { discrete: true, value: 0, real: false, str: "false", automatable: false });
     if (!busType.startsWith("cue_")) this.routeCues(sessionUid, `${base}/buses/${id}`);
   }
   /** @internal True when `id` is a bus of the session whose folder_mode is not none (fact 136). */
@@ -7350,7 +8959,10 @@ var MockEngine = class _MockEngine {
       this.addNode(`${path}/outputs/${out}/meters/level`, { properties: { type: "meter", name: "Level", enabled: true, num_streams: stereo ? 2 : 1, level: stereo ? [0, 0] : [0], peak: stereo ? [0, 0] : [0], clip: stereo ? [0, 0] : [0] } });
     }
     this.addNode(`${path}/effects`);
-    for (const slot of ["tape", "console", "reserved_0", ...Array.from({ length: 8 }, (_, i) => `effect_${i}`), "sidechain_filter", ...Array.from({ length: 4 }, (_, i) => `record_fx_${i}`)]) {
+    const effects = Array.from({ length: 8 }, (_, i) => `effect_${i}`);
+    const midi = properties["track_type"] === "instrument" || properties["track_type"] === "multi_output";
+    const slotNames = midi ? ["midi_0", "instrument", "tape", "console", "reserved_0", ...effects, "sidechain_filter"] : ["tape", "console", "reserved_0", ...effects, "sidechain_filter", ...Array.from({ length: 4 }, (_, i) => `record_fx_${i}`)];
+    for (const slot of slotNames) {
       this.addNode(`${path}/effects/${slot}`, {
         properties: { uid: `${path}_${slot}`, insert_type: slot, plugin_id: null, plugin_name: null, external_sdk_instance_id: null, bypass_control: null, bypass_control_active_low: null, enabled: true, plugin_power: true, preset_name: null, preset_uid: null, preset_uid_dirty: false, frozen: false, sidechain_allowed: false, sidechain_in_use: false, plugin_error: null, plugin_license_error: null },
         readOnly: ["uid", "insert_type", "plugin_id", "plugin_name"]
@@ -7381,21 +8993,21 @@ var MockEngine = class _MockEngine {
       },
       readOnly: ["uid", "control_type", "automatable", "discrete", "num_steps"],
       commands: {
-        set_touch: (data, engine, nodePath) => {
+        set_touch: (data, engine, nodePath2) => {
           const touching = Boolean(data?.touch);
-          engine.touches.push(`${nodePath}:${touching ? "on" : "off"}`);
-          const count = Number(engine.value(nodePath, "touch_count") ?? 0) + (touching ? 1 : -1);
-          if (count < 0) throw new UAError("uasrv.invalid_value", "set_touch: control is not touched", { cmd: "post", path: `${nodePath}/set_touch` });
-          engine.setValue(nodePath, "touch_count", count);
-          if (touching && count === 1) engine.touchBegan(nodePath);
-          if (!touching && count === 0) engine.touchReleased(nodePath);
+          engine.touches.push(`${nodePath2}:${touching ? "on" : "off"}`);
+          const count = Number(engine.value(nodePath2, "touch_count") ?? 0) + (touching ? 1 : -1);
+          if (count < 0) throw new UAError("uasrv.invalid_value", "set_touch: control is not touched", { cmd: "post", path: `${nodePath2}/set_touch` });
+          engine.setValue(nodePath2, "touch_count", count);
+          if (touching && count === 1) engine.touchBegan(nodePath2);
+          if (!touching && count === 0) engine.touchReleased(nodePath2);
           return null;
         },
         // The control's default is the value it was created with; LUNA answers the default
         // real value (fact 92).
-        set_control_default_value: (_data, engine, nodePath) => {
+        set_control_default_value: (_data, engine, nodePath2) => {
           const defaults = { value: o.value, real_value: o.real, normalized_value: o.normalized ?? o.value, string_value: o.str };
-          for (const [prop, v] of Object.entries(defaults)) if (engine.value(nodePath, prop) !== v) engine.setValue(nodePath, prop, v);
+          for (const [prop, v] of Object.entries(defaults)) if (engine.value(nodePath2, prop) !== v) engine.setValue(nodePath2, prop, v);
           return o.real;
         }
       }
@@ -7415,10 +9027,28 @@ var MockEngine = class _MockEngine {
     engine.addSession("demo", { name: "Demo", tracks: ["Vocal", "Guitar", "Bass", "Drums"] });
     return engine;
   }
+  /**
+   * @internal Run an engine-side change after the reply and the pushes already queued, the
+   * way LUNA's mixer reports a plugin load after `set_inserts` answers. {@link settled}
+   * waits for it.
+   */
+  afterReply(change) {
+    this.pendingDeliveries++;
+    setTimeout(() => {
+      setTimeout(() => {
+        try {
+          change();
+        } finally {
+          this.pendingDeliveries--;
+          this.maybeSettled();
+        }
+      }, 0);
+    }, 0);
+  }
   /** Resolves once every queued push has been delivered. */
   settled() {
     if (this.pendingDeliveries === 0) return Promise.resolve();
-    return new Promise((resolve11) => this.settleWaiters.push(resolve11));
+    return new Promise((resolve12) => this.settleWaiters.push(resolve12));
   }
   // ---------------------------------------------------------------------------------------
   // Request handling (called by MockPort)
@@ -7428,7 +9058,7 @@ var MockEngine = class _MockEngine {
     this.requests.push({ verb, path: rawPath, data });
     const path = normalize3(rawPath);
     const params = parseQuery(rawPath);
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       setTimeout(() => {
         const fault = this.faults.get(path);
         if (fault && fault.remaining > 0) {
@@ -7438,7 +9068,7 @@ var MockEngine = class _MockEngine {
           return;
         }
         try {
-          resolve11(this.execute(from, verb, path, params, data));
+          resolve12(this.execute(from, verb, path, params, data));
         } catch (err) {
           reject(err);
         }
@@ -7468,14 +9098,14 @@ var MockEngine = class _MockEngine {
     }
     const node = this.nodes.get(path);
     if (node) return this.describe(path, node, params, params["recursive"] === "1" ? Infinity : Number(params["levels"] ?? 1));
-    const { node: nodePath, name } = splitPath(path);
-    const owner = this.nodes.get(nodePath);
+    const { node: nodePath2, name } = splitPath(path);
+    const owner = this.nodes.get(nodePath2);
     if (owner && owner.properties.has(name)) {
       const value = owner.properties.get(name);
       return params["flatvalue"] === "1" ? value : { value };
     }
     if (name === "value") {
-      const inner = splitPath(nodePath);
+      const inner = splitPath(nodePath2);
       const holder = this.nodes.get(inner.node);
       if (holder && holder.properties.has(inner.name)) return holder.properties.get(inner.name);
     }
@@ -7541,10 +9171,10 @@ var MockEngine = class _MockEngine {
    */
   ignoresBareWhole(path, data) {
     if (typeof data !== "number" || !Number.isInteger(data)) return false;
-    const { node: nodePath, name } = splitPath(path);
+    const { node: nodePath2, name } = splitPath(path);
     if (name !== "real_value") return false;
-    if (!/\/effects\/[^/]+\/controls\/[^/]+$/.test(nodePath)) return false;
-    const node = this.nodes.get(nodePath);
+    if (!/\/effects\/[^/]+\/controls\/[^/]+$/.test(nodePath2)) return false;
+    const node = this.nodes.get(nodePath2);
     if (node?.properties.get("control_type") !== "parameter" || node.properties.get("discrete") !== false) return false;
     throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
   }
@@ -7552,56 +9182,64 @@ var MockEngine = class _MockEngine {
     if (this.nodes.has(path)) {
       throw new UAError("uasrv.invalid_property", `set ${path}: uasrv.invalid_property`, { cmd: "set", path });
     }
-    let { node: nodePath, name } = splitPath(path);
-    if (name === "value" && !this.nodes.get(nodePath)?.properties.has("value")) ({ node: nodePath, name } = splitPath(nodePath));
-    const pref = /^\/preferences\/([^/]+)$/.exec(nodePath);
-    if (pref && this.nodes.has(nodePath)) {
+    let { node: nodePath2, name } = splitPath(path);
+    if (name === "value" && !this.nodes.get(nodePath2)?.properties.has("value")) ({ node: nodePath2, name } = splitPath(nodePath2));
+    const pref = /^\/preferences\/([^/]+)$/.exec(nodePath2);
+    if (pref && this.nodes.has(nodePath2)) {
       const file = this.preferenceFiles.get(pref[1]) ?? {};
       file[name] = data;
       this.preferenceFiles.set(pref[1], file);
     }
-    const node = this.nodes.get(nodePath);
+    const node = this.nodes.get(nodePath2);
     if (!node || !node.properties.has(name)) {
       throw new UAError("uasrv.invalid_object", `set ${path}: uasrv.invalid_object`, { cmd: "set", path });
     }
     if (node.readOnly.has(name)) throw new UAError("uasrv.read_only", `set ${path}: uasrv.read_only`, { cmd: "set", path });
-    if ((name === "width" || name === "height") && /^\/gui\/add_ons\/[^/]+\/instances\/[^/]+$/.test(nodePath)) {
-      this.resizeAddOnInstance(nodePath, name, data, path);
+    if ((name === "width" || name === "height") && /^\/gui\/add_ons\/[^/]+\/instances\/[^/]+$/.test(nodePath2)) {
+      this.resizeAddOnInstance(nodePath2, name, data, path);
       return null;
     }
-    if (name === "solo_mode" && /^\/sessions\/[^/]+$/.test(nodePath) && data !== "latching" && data !== "exclusive") {
+    if (name === "solo_mode" && /^\/sessions\/[^/]+$/.test(nodePath2) && data !== "latching" && data !== "exclusive") {
       throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
     }
-    const isTrack = /^\/sessions\/[^/]+\/tracks\/[^/]+$/.test(nodePath);
+    if (/^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath2) && (name === "grid" && !MOCK_GRIDS.has(String(data)) || name === "grid_modifier" && !MOCK_GRID_MODIFIERS.has(String(data)))) {
+      throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
+    }
+    const isTrack = /^\/sessions\/[^/]+\/tracks\/[^/]+$/.test(nodePath2);
     if (isTrack && name === "input_monitor" && data === true && this.value("/preferences", "record_mute") === true) {
       throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
     }
     if (node.properties.get("control_type") !== void 0 && CONTROL_VIEWS.has(name)) {
-      this.writeControl(nodePath, node, name, data, from);
+      this.writeControl(nodePath2, node, name, data, from);
       return null;
     }
-    if (isTrack && name === "name" && params["name_modified"] === "true") this.setValue(nodePath, "name_modified", true);
-    if (data === null && NULL_STRING_SELECTION.has(name) && /^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath)) data = "null";
+    if (isTrack && name === "name" && params["name_modified"] === "true") this.setValue(nodePath2, "name_modified", true);
+    if (name === "name" && typeof data === "string" && /^\/sessions\/[^/]+\/chords\/[^/]+$/.test(nodePath2)) {
+      this.renameChord(nodePath2, data);
+      return null;
+    }
+    if (name === "gain" && typeof data === "number" && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath2)) data = clampClipGain(data);
+    if (data === null && NULL_STRING_SELECTION.has(name) && /^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath2)) data = "null";
+    const stopping = name === "playing" && data !== true && node.properties.get("playing") === true && /^\/sessions\/[^/]+$/.test(nodePath2);
+    const stopTick = stopping ? this.stopTickOf(node) : 0;
     node.properties.set(name, data);
-    this.push({ path: `${nodePath}/${name}/value`, data }, from);
-    const ctxOf = /^(\/sessions\/[^/]+)\/contexts\/[^/]+$/.exec(nodePath);
+    this.push({ path: `${nodePath2}/${name}/value`, data }, from);
+    if (stopping) this.afterStop(nodePath2, stopTick);
+    const ctxOf = /^(\/sessions\/[^/]+)\/contexts\/[^/]+$/.exec(nodePath2);
     if (name === "selection_grouping" && ctxOf) {
       for (const c of this.children(`${ctxOf[1]}/contexts`)) {
         const other = `${ctxOf[1]}/contexts/${c}`;
-        if (other !== nodePath && this.nodes.get(other)?.properties.has(name) && this.value(other, name) !== data) this.setValue(other, name, data);
+        if (other !== nodePath2 && this.nodes.get(other)?.properties.has(name) && this.value(other, name) !== data) this.setValue(other, name, data);
       }
     }
-    if (name === "gain" && typeof data === "number" && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath) && this.has(`${nodePath}/controls/gain`)) {
-      const ctl = `${nodePath}/controls/gain`;
-      for (const [prop, v] of Object.entries({ value: data, real_value: data, normalized_value: Taper.named(Taper.DEFAULT_NAME).toNormalized(data), string_value: data.toFixed(1) })) if (this.value(ctl, prop) !== v) this.setValue(ctl, prop, v);
-    }
-    this.clipChanged(nodePath);
-    if (name === "enable_compiled_clips" && /^\/sessions\/[^/]+\/playlists\/[^/]+$/.test(nodePath)) this.compilePlaylist(nodePath);
-    if (name === "record_enabled" && /^\/sessions\/[^/]+$/.test(nodePath)) this.runRecord(nodePath, data === true || data === 1);
-    if (name === "play_start" && /^\/sessions\/[^/]+$/.test(nodePath) && node.properties.get("playing") !== true) this.setValue(nodePath, "location", this.locationAt(nodePath, Number(data)));
-    if (isTrack && name === "input_monitor") this.setValue(nodePath, "input_monitor_state", data === true);
-    if (isTrack && name === "input_node_uid") this.routingChanged(nodePath);
-    if (name.endsWith("_analysis_enabled") && /^\/devices\/[^/]+\/inputs\/[^/]+$/.test(nodePath)) this.analysisSwitched(nodePath, name);
+    this.clipChanged(nodePath2);
+    if (name === "enable_compiled_clips" && /^\/sessions\/[^/]+\/playlists\/[^/]+$/.test(nodePath2)) this.compilePlaylist(nodePath2);
+    if (name === "record_enabled" && /^\/sessions\/[^/]+$/.test(nodePath2)) this.runRecord(nodePath2, data === true || data === 1);
+    this.transportChanged(nodePath2, name);
+    if (name === "play_start" && /^\/sessions\/[^/]+$/.test(nodePath2) && node.properties.get("playing") !== true) this.setValue(nodePath2, "location", this.locationAt(nodePath2, Number(data)));
+    if (isTrack && name === "input_monitor") this.setValue(nodePath2, "input_monitor_state", data === true);
+    if (isTrack && name === "input_node_uid") this.routingChanged(nodePath2);
+    if (name.endsWith("_analysis_enabled") && /^\/devices\/[^/]+\/inputs\/[^/]+$/.test(nodePath2)) this.analysisSwitched(nodePath2, name);
     return null;
   }
   /**
@@ -7612,7 +9250,7 @@ var MockEngine = class _MockEngine {
    * fader taper (see {@link faderTaper}); a plugin `parameter`'s `value` tracks its
    * normalized view, since plugin units are plugin-specific (fact 85).
    */
-  writeControl(nodePath, node, written, data, from) {
+  writeControl(nodePath2, node, written, data, from) {
     const p = node.properties;
     const views = {};
     if (p.get("discrete") === true) {
@@ -7643,8 +9281,45 @@ var MockEngine = class _MockEngine {
     views[written] = data;
     for (const [prop, value] of Object.entries(views)) {
       p.set(prop, value);
-      this.push({ path: `${nodePath}/${prop}/value`, data: value }, prop === written ? from : void 0);
+      this.push({ path: `${nodePath2}/${prop}/value`, data: value }, prop === written ? from : void 0);
     }
+  }
+  /**
+   * LUNA's stop bookkeeping (`Sesn_Session::CheckPlayFromStopLocation`, fact 272), run
+   * `stopSettleMs` after a stop: with `play_from_stop_location` on, the play start moves to
+   * where playback stopped (and the loop marks with it when they are equal, or to the loop start
+   * when it stopped at the loop end); off, the current play start is written again. Either way
+   * `play_start` is pushed. {@link settled} waits for it.
+   */
+  /** Where a playing session's node is about to stop: its live location. */
+  stopTickOf(node) {
+    return Number(node.properties.get("location")?.tick ?? node.properties.get("play_start") ?? 0);
+  }
+  afterStop(sessionPath, stopTick) {
+    this.pendingDeliveries++;
+    const timer = setTimeout(() => {
+      try {
+        if (!this.has(sessionPath) || this.value(sessionPath, "playing") === true) return;
+        const playStart = Number(this.value(sessionPath, "play_start") ?? 0);
+        if (this.value("/preferences", "play_from_stop_location") !== true) {
+          this.setValue(sessionPath, "play_start", playStart);
+          return;
+        }
+        const loopStart = Number(this.value(sessionPath, "loop_start") ?? 0);
+        const loopStop = Number(this.value(sessionPath, "loop_stop") ?? 0);
+        if (loopStart === loopStop) {
+          this.setValue(sessionPath, "play_start", stopTick);
+          this.setValue(sessionPath, "loop_start", stopTick);
+          this.setValue(sessionPath, "loop_stop", stopTick);
+        } else {
+          this.setValue(sessionPath, "play_start", stopTick >= loopStop - 1 ? loopStart : stopTick);
+        }
+      } finally {
+        this.pendingDeliveries--;
+        this.maybeSettled();
+      }
+    }, this.stopSettleMs);
+    timer.unref?.();
   }
   /**
    * Model LUNA's record pass (fact 75): arming the session rolls the transport and punches in
@@ -7658,12 +9333,16 @@ var MockEngine = class _MockEngine {
       this.setValue(sessionPath, "punched_in", true);
       const armedTracks2 = this.children(`${sessionPath}/tracks`).filter((t) => this.value(`${sessionPath}/tracks/${t}`, "record_enabled") === true);
       this.recording.set(uid, armedTracks2);
+      this.punchedAt.set(uid, Date.now());
       const punchAt2 = Number(this.value(sessionPath, "play_start") ?? 0);
       for (const track of armedTracks2) this.startRecordTake(sessionPath, track, punchAt2);
       return;
     }
     const armedTracks = this.recording.get(uid) ?? [];
     this.recording.delete(uid);
+    const punchedAt = this.punchedAt.get(uid) ?? Date.now();
+    this.punchedAt.delete(uid);
+    const progress = new Map(armedTracks.map((t) => [t, Number(this.value(`${sessionPath}/record/clips/${t}/rec_${t}`, "stop") ?? 0)]));
     for (const track of armedTracks) {
       const sourceUid = this.value(`${sessionPath}/record/clips/${track}/rec_${track}`, "source_uid");
       this.removeNode(`${sessionPath}/record/clips/${track}`);
@@ -7675,7 +9354,12 @@ var MockEngine = class _MockEngine {
     this.setValue(sessionPath, "punched_in", false);
     this.setValue(sessionPath, "playing", false);
     if (!(punchAt >= loopStart && punchAt < loopStop)) return;
-    for (const track of armedTracks) this.finishTake(uid, track, { startTick: punchAt, stopTick: punchAt + 96e9 * 4 });
+    const elapsed = Math.max(0, (Date.now() - punchedAt) / 1e3);
+    const end = Math.min(this.tickAfter(sessionPath, punchAt, elapsed), loopStop);
+    for (const track of armedTracks) {
+      const stopTick = Math.max(Math.min(progress.get(track) ?? 0, loopStop), end, punchAt + 1);
+      this.finishTake(uid, track, { startTick: punchAt, stopTick: Math.round(stopTick) });
+    }
   }
   /** @internal Tracks armed when each session's record pass began. */
   recording = /* @__PURE__ */ new Map();
@@ -7774,11 +9458,11 @@ var MockEngine = class _MockEngine {
   }
   recordRowId = 0;
   post(path, data) {
-    const { node: nodePath, name } = splitPath(path);
-    const node = this.nodes.get(nodePath);
+    const { node: nodePath2, name } = splitPath(path);
+    const node = this.nodes.get(nodePath2);
     const handler = node?.commands.get(name);
     if (!node || !handler) throw new UAError("uasrv.invalid_object", `post ${path}: uasrv.invalid_object`, { cmd: "post", path });
-    const result = handler(data, this, nodePath);
+    const result = handler(data, this, nodePath2);
     return result === void 0 ? null : result;
   }
   static CONTROL_VIEWS = ["value", "real_value", "normalized_value", "string_value"];
@@ -7801,7 +9485,7 @@ var MockEngine = class _MockEngine {
     const sessionUid = /^\/sessions\/([^/]+)\//.exec(controlPath)?.[1];
     if (!before || sessionUid === void 0 || this.transactionsOpen(sessionUid) > 0) return;
     if (_MockEngine.CONTROL_VIEWS.every((v) => before[v] === after[v])) return;
-    const entry = { uid: `undo${++this.undoSerial}`, restore: [{ path: controlPath, before, after }] };
+    const entry = { uid: `undo${++this.undoSerial}`, name: undoEntryName(controlPath), restore: [{ path: controlPath, before, after }] };
     const record = () => this.recordUndo(sessionUid, entry);
     if (this.undoEntryDelayMs > 0) {
       this.pendingDeliveries++;
@@ -7812,60 +9496,97 @@ var MockEngine = class _MockEngine {
       }, this.undoEntryDelayMs);
     } else record();
   }
+  /**
+   * Record an undo entry named `name` on a session as a new action would, with nothing for an
+   * undo to restore: it becomes the current entry in `undo_queues`, and the entries an undo
+   * left to redo are removed (fact 281). For testing an undo history without driving edits.
+   *
+   * @example
+   * engine.addUndoEntry('abc', 'Set Marker');
+   * await engine.settled();
+   */
+  addUndoEntry(sessionUid, name) {
+    const uid = `undo${++this.undoSerial}`;
+    this.recordUndo(sessionUid, { uid, name, restore: [] });
+    return uid;
+  }
+  undoHistory(sessionUid) {
+    let history = this.undoHistories.get(sessionUid);
+    if (!history) {
+      history = { entries: [], pos: 0 };
+      this.undoHistories.set(sessionUid, history);
+    }
+    return history;
+  }
   recordUndo(sessionUid, entry) {
-    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
-    stacks.undo.push(entry);
-    stacks.redo = [];
-    this.undoStacks.set(sessionUid, stacks);
+    const history = this.undoHistory(sessionUid);
+    const queues = `/sessions/${sessionUid}/undo_queues`;
+    for (const gone of history.entries.splice(history.pos)) this.removeNode(`${queues}/${gone.uid}`);
+    const recorded = { ...entry, rowid: ++this.undoRowid };
+    history.entries.push(recorded);
+    for (const gone of history.entries.splice(0, Math.max(0, history.entries.length - MOCK_UNDO_LIMIT))) this.removeNode(`${queues}/${gone.uid}`);
+    history.pos = history.entries.length;
+    if (this.has(queues)) {
+      this.addNode(`${queues}/${recorded.uid}`, { properties: { type: "undo_queue", rowid: recorded.rowid, uid: recorded.uid, name: recorded.name }, readOnly: ["rowid", "uid"] });
+    }
     this.publishUndo(sessionUid);
   }
   publishUndo(sessionUid) {
-    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+    const history = this.undoHistory(sessionUid);
     const path = `/sessions/${sessionUid}`;
-    this.setValue(path, "undo_uid", stacks.undo.at(-1)?.uid ?? null);
-    this.setValue(path, "can_undo", stacks.undo.length > 0);
-    this.setValue(path, "can_redo", stacks.redo.length > 0);
+    this.setValue(path, "undo_uid", history.entries[history.pos - 1]?.uid ?? null);
+    this.setValue(path, "can_undo", history.pos > 0);
+    this.setValue(path, "can_redo", history.pos < history.entries.length);
   }
   /**
-   * @internal `undo`/`redo`: moves `undo_uid`, then pushes the restored values, and answers
-   * `{ uid }`, or `null` with nothing to undo or redo (fact 251). A redone entry gets a new uid.
+   * @internal `undo`/`redo` of `count` steps (default 1), one at a time: each moves `undo_uid`,
+   * then pushes the values it restored (fact 251). Answers `{ uid }` of the entry it ended on
+   * (the origin's after undoing everything), or `null` with nothing to undo or redo. An entry
+   * keeps its uid when redone (fact 281).
    */
-  undoRedo(sessionUid, which) {
-    const stacks = this.undoStacks.get(sessionUid);
-    const from = which === "undo" ? stacks?.undo : stacks?.redo;
-    const entry = from?.pop();
-    if (stacks && entry) {
-      if (which === "redo") entry.uid = `undo${++this.undoSerial}`;
-      (which === "undo" ? stacks.redo : stacks.undo).push(entry);
+  undoRedo(sessionUid, which, count = 1) {
+    const history = this.undoHistories.get(sessionUid);
+    let steps = 0;
+    while (history && steps < Math.max(1, count)) {
+      const entry = which === "undo" ? history.entries[history.pos - 1] : history.entries[history.pos];
+      if (!entry) break;
+      history.pos += which === "undo" ? -1 : 1;
+      steps++;
       this.publishUndo(sessionUid);
       for (const r of entry.restore) {
         const values = which === "undo" ? r.before : r.after;
         for (const [prop, v] of Object.entries(values)) if (this.has(r.path)) this.setValue(r.path, prop, v);
       }
     }
-    return entry ? { uid: entry.uid } : null;
+    if (!history || steps === 0) return null;
+    return { uid: history.entries[history.pos - 1]?.uid ?? UNDO_ORIGIN };
   }
-  /** The undo entries of a session, oldest first, as uids. */
+  /** The applied undo entries of a session, oldest first, as uids (not those left to redo). */
   undoEntries(sessionUid) {
-    return (this.undoStacks.get(sessionUid)?.undo ?? []).map((e) => e.uid);
+    const history = this.undoHistories.get(sessionUid);
+    return history ? history.entries.slice(0, history.pos).map((e) => e.uid) : [];
   }
   /** @internal Open a transaction on a session (`begin_transaction`). */
   openTransaction(sessionUid, continuous) {
-    const open = this.openTransactions.get(sessionUid) ?? [];
-    open.push(continuous);
-    this.openTransactions.set(sessionUid, open);
+    const open2 = this.openTransactions.get(sessionUid) ?? [];
+    open2.push(continuous);
+    this.openTransactions.set(sessionUid, open2);
   }
   /** @internal Close a session's newest transaction; false when none is open. Releases held pushes. */
   closeTransaction(sessionUid) {
-    const open = this.openTransactions.get(sessionUid);
-    if (!open?.length) return false;
-    open.pop();
-    if (!open.includes(false)) {
+    const open2 = this.openTransactions.get(sessionUid);
+    if (!open2?.length) return false;
+    open2.pop();
+    if (!open2.includes(false)) {
       const held = this.heldPushes.get(sessionUid) ?? [];
       this.heldPushes.delete(sessionUid);
       for (const h of held) this.push(h.message, h.except);
     }
     return true;
+  }
+  /** @internal True while a batch (not a continuous) transaction is open on a session (fact 258). */
+  batchOpen(sessionUid) {
+    return this.openTransactions.get(sessionUid)?.includes(false) ?? false;
   }
   /** The number of transactions open on a session: one a client left open stays (fact 249). */
   transactionsOpen(sessionUid) {
@@ -7912,6 +9633,15 @@ function parseQuery(path) {
   }
   return params;
 }
+function subscriptionWants(sub, eventPath) {
+  if (!eventMatches(sub.path, eventPath)) return false;
+  if (excludedBelow(sub.path, eventPath, sub.wireExcluded)) return false;
+  if (sub.recursive.size === 0 && excludedBelow(sub.path, eventPath, "meters")) {
+    const rest = eventPath.slice(sub.path.length).split("/").filter((s) => s !== "");
+    return rest.length <= 1;
+  }
+  return true;
+}
 var MockPort = class {
   /** @internal */
   constructor(engine) {
@@ -7935,14 +9665,24 @@ var MockPort = class {
   post(path, data) {
     return this.request("post", path, data);
   }
-  subscribe(path, handler, _options) {
+  subscribe(path, handler, options) {
     let sub = this.subscriptions.get(path);
     if (!sub) {
-      sub = { path, handlers: /* @__PURE__ */ new Set() };
+      sub = { path, handlers: /* @__PURE__ */ new Set(), excluded: /* @__PURE__ */ new Map(), wireExcluded: "", recursive: /* @__PURE__ */ new Set() };
       this.subscriptions.set(path, sub);
-      void this.request("subscribe", path, void 0).catch(() => void 0);
     }
+    const created = sub.handlers.size === 0;
     sub.handlers.add(handler);
+    sub.excluded.set(handler, options?.recursive === true ? options.excludedNames ?? [] : []);
+    if (options?.recursive === true) sub.recursive.add(handler);
+    else sub.recursive.delete(handler);
+    const excluded = sub.recursive.size === 0 ? "" : sharedExclusions([...sub.recursive].map((h) => sub.excluded.get(h) ?? []));
+    if (created || excluded !== sub.wireExcluded) {
+      sub.wireExcluded = excluded;
+      const params = options?.recursive === true ? { recursive: "1" } : {};
+      if (excluded !== "") params["excluded_names"] = excluded;
+      void this.request("subscribe", appendParams(path, params), void 0).catch(() => void 0);
+    }
     let active = true;
     return () => {
       if (!active) return;
@@ -7950,6 +9690,9 @@ var MockPort = class {
       const current = this.subscriptions.get(path);
       if (!current) return;
       current.handlers.delete(handler);
+      current.excluded.delete(handler);
+      current.recursive.delete(handler);
+      current.wireExcluded = current.recursive.size === 0 ? "" : sharedExclusions([...current.recursive].map((h) => current.excluded.get(h) ?? []));
       if (current.handlers.size === 0) {
         this.subscriptions.delete(path);
         void this.request("unsubscribe", path, void 0).catch(() => void 0);
@@ -7986,7 +9729,7 @@ var MockPort = class {
   wantsEvent(path) {
     if (this.status !== "connected") return false;
     for (const sub of this.subscriptions.values()) {
-      if (eventMatches(sub.path, path)) return true;
+      if (subscriptionWants(sub, path)) return true;
     }
     return false;
   }
@@ -7994,7 +9737,7 @@ var MockPort = class {
   deliver(event) {
     if (this.status !== "connected") return;
     for (const sub of this.subscriptions.values()) {
-      if (!eventMatches(sub.path, event.path)) continue;
+      if (!subscriptionWants(sub, event.path)) continue;
       for (const handler of sub.handlers) handler(event);
     }
   }
@@ -8280,12 +10023,14 @@ var WasmPort = class {
     const recursive = options?.recursive === true;
     const key = `${path}|${recursive ? 1 : 0}`;
     let sub = this.subscriptions.get(key);
+    const created = !sub;
     if (!sub) {
-      sub = { path, recursive, handlers: /* @__PURE__ */ new Set() };
+      sub = { path, recursive, handlers: /* @__PURE__ */ new Set(), excluded: /* @__PURE__ */ new Map(), wireExcluded: "" };
       this.subscriptions.set(key, sub);
-      if (this.connected) void this.request("subscribe", recursive ? appendParams(path, { recursive: "1" }) : path, "").catch(() => void 0);
     }
     sub.handlers.add(handler);
+    sub.excluded.set(handler, recursive ? options?.excludedNames ?? [] : []);
+    if (this.updateExclusions(sub) || created) this.sendSubscribe(sub);
     let active = true;
     return () => {
       if (!active) return;
@@ -8293,11 +10038,27 @@ var WasmPort = class {
       const current = this.subscriptions.get(key);
       if (!current) return;
       current.handlers.delete(handler);
+      current.excluded.delete(handler);
       if (current.handlers.size === 0) {
         this.subscriptions.delete(key);
         if (this.connected) void this.request("unsubscribe", current.path, "").catch(() => void 0);
+      } else if (this.updateExclusions(current)) {
+        this.sendSubscribe(current);
       }
     };
+  }
+  sendSubscribe(sub) {
+    if (!this.connected) return;
+    const params = sub.recursive ? { recursive: "1" } : {};
+    if (sub.wireExcluded !== "") params["excluded_names"] = sub.wireExcluded;
+    void this.request("subscribe", appendParams(sub.path, params), "").catch(() => void 0);
+  }
+  /** Recompute what `sub` leaves out; true when it changed. */
+  updateExclusions(sub) {
+    const next = sub.recursive ? sharedExclusions(sub.excluded.values()) : "";
+    if (next === sub.wireExcluded) return false;
+    sub.wireExcluded = next;
+    return true;
   }
   onStatus(listener) {
     this.statusListeners.add(listener);
@@ -8318,12 +10079,12 @@ var WasmPort = class {
     if (!this.connected) return Promise.reject(new ConnectionLost(verb, path));
     const id = this.engine.send(METHOD[verb], path, body);
     if (!id) return Promise.reject(new ConnectionLost(verb, path));
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new RequestTimeout(verb, path, this.requestTimeoutMs));
       }, this.requestTimeoutMs);
-      this.pending.set(id, { verb, path, resolve: resolve11, reject, timer });
+      this.pending.set(id, { verb, path, resolve: resolve12, reject, timer });
     });
   }
   handleReply(id, error, json) {
@@ -8486,7 +10247,7 @@ var WebSocketPort = class {
   open() {
     if (this.closed) return Promise.reject(new ConnectionLost());
     if (this.status === "connected") return Promise.resolve();
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       let settled = false;
       const socket = new this.Socket(this.url);
       this.socket = socket;
@@ -8528,7 +10289,7 @@ var WebSocketPort = class {
         this.setStatus("connected");
         this.resubscribeAll();
         this.startHeartbeat();
-        resolve11();
+        resolve12();
       };
       socket.onmessage = (ev) => this.handleFrame(ev.data);
       socket.onerror = dropped;
@@ -8548,12 +10309,16 @@ var WebSocketPort = class {
     const recursive = options?.recursive === true;
     const key = `${path}|${recursive ? 1 : 0}`;
     let sub = this.subscriptions.get(key);
+    const created = !sub;
     if (!sub) {
-      sub = { path, recursive, handlers: /* @__PURE__ */ new Set() };
+      sub = { path, recursive, handlers: /* @__PURE__ */ new Set(), excluded: /* @__PURE__ */ new Map(), wireExcluded: "" };
       this.subscriptions.set(key, sub);
-      if (this.connected) this.sendSubscribe(sub);
     }
     sub.handlers.add(handler);
+    sub.excluded.set(handler, recursive ? options?.excludedNames ?? [] : []);
+    if (this.updateExclusions(sub) || created) {
+      if (this.connected) this.sendSubscribe(sub);
+    }
     let active = true;
     return () => {
       if (!active) return;
@@ -8561,9 +10326,12 @@ var WebSocketPort = class {
       const current = this.subscriptions.get(key);
       if (!current) return;
       current.handlers.delete(handler);
+      current.excluded.delete(handler);
       if (current.handlers.size === 0) {
         this.subscriptions.delete(key);
         if (this.connected) this.fireAndForget("unsubscribe", current.path, {});
+      } else if (this.updateExclusions(current) && this.connected) {
+        this.sendSubscribe(current);
       }
     };
   }
@@ -8584,18 +10352,18 @@ var WebSocketPort = class {
     this.failPending();
     this.setStatus("closed");
     if (socket) {
-      await new Promise((resolve11) => {
-        const timer = setTimeout(resolve11, 300);
+      await new Promise((resolve12) => {
+        const timer = setTimeout(resolve12, 300);
         unref(timer);
         socket.onclose = () => {
           clearTimeout(timer);
-          resolve11();
+          resolve12();
         };
         try {
           socket.close();
         } catch {
           clearTimeout(timer);
-          resolve11();
+          resolve12();
         }
       });
     }
@@ -8616,14 +10384,14 @@ var WebSocketPort = class {
       return Promise.resolve(void 0);
     }
     const id = `r${this.nextId++}`;
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.log("warn", `${verb} ${path} timed out`, { verb, path, ms: this.requestTimeoutMs });
         reject(new RequestTimeout(verb, path, this.requestTimeoutMs));
       }, this.requestTimeoutMs);
       unref(timer);
-      this.pending.set(id, { verb, path, resolve: resolve11, reject, timer });
+      this.pending.set(id, { verb, path, resolve: resolve12, reject, timer });
       socket.send(encodeRequest(verb, path, { ...params, [this.idKey]: id }, data));
     });
   }
@@ -8633,7 +10401,16 @@ var WebSocketPort = class {
     socket.send(encodeRequest(verb, appendParams(path, { ignore_response: "1" }), params));
   }
   sendSubscribe(sub) {
-    this.fireAndForget("subscribe", sub.path, sub.recursive ? { recursive: "1" } : {});
+    const params = sub.recursive ? { recursive: "1" } : {};
+    if (sub.wireExcluded !== "") params["excluded_names"] = sub.wireExcluded;
+    this.fireAndForget("subscribe", sub.path, params);
+  }
+  /** Recompute what `sub` leaves out; true when it changed. */
+  updateExclusions(sub) {
+    const next = sub.recursive ? sharedExclusions(sub.excluded.values()) : "";
+    if (next === sub.wireExcluded) return false;
+    sub.wireExcluded = next;
+    return true;
   }
   resubscribeAll() {
     for (const sub of this.subscriptions.values()) this.sendSubscribe(sub);
@@ -8771,7 +10548,7 @@ var Scheduler = class {
   /** Resolves after the next flush (or immediately if nothing is queued). */
   settled() {
     if (!this.scheduled) return Promise.resolve();
-    return new Promise((resolve11) => this.waiters.push(resolve11));
+    return new Promise((resolve12) => this.waiters.push(resolve12));
   }
 };
 var versionCounter = 0;
@@ -8932,32 +10709,32 @@ var Store = class {
   wasDisconnected = false;
   closed = false;
   /** The cell for `<node>/<property>`. Created on demand, `undefined` until loaded or pushed. */
-  cell(nodePath, property) {
-    const key = `${nodePath}/${property}`;
+  cell(nodePath2, property) {
+    const key = `${nodePath2}/${property}`;
     let cell = this.cells.get(key);
     if (!cell) {
       cell = new Cell(this.scheduler);
       this.cells.set(key, cell);
-      this.track(nodePath);
-      let keys = this.cellKeys.get(nodePath);
-      if (!keys) this.cellKeys.set(nodePath, keys = /* @__PURE__ */ new Set());
+      this.track(nodePath2);
+      let keys = this.cellKeys.get(nodePath2);
+      if (!keys) this.cellKeys.set(nodePath2, keys = /* @__PURE__ */ new Set());
       keys.add(key);
     }
     return cell;
   }
   /** The cell holding a node's child names, in engine order. */
-  children(nodePath) {
-    let cell = this.childCells.get(nodePath);
+  children(nodePath2) {
+    let cell = this.childCells.get(nodePath2);
     if (!cell) {
       cell = new Cell(this.scheduler);
-      this.childCells.set(nodePath, cell);
-      this.track(nodePath);
+      this.childCells.set(nodePath2, cell);
+      this.track(nodePath2);
     }
     return cell;
   }
   /** True once `load` or a push has given this node a child list. */
-  knowsNode(nodePath) {
-    return this.childCells.has(nodePath);
+  knowsNode(nodePath2) {
+    return this.childCells.has(nodePath2);
   }
   /**
    * `get` a path and apply the reply to cells. Resolves to the raw reply. A property path fills
@@ -8991,15 +10768,15 @@ var Store = class {
     return this.inflight.size;
   }
   /** True once any property of `nodePath` has been written by a read or a push. */
-  hasProperties(nodePath) {
-    return this.propertied.has(nodePath);
+  hasProperties(nodePath2) {
+    return this.propertied.has(nodePath2);
   }
   /**
    * True once a read reply (of the node or of a folder above it) carried `nodePath`'s
    * properties: all of them are known, unlike after a push of one.
    */
-  wasRead(nodePath) {
-    return this.read_.has(nodePath);
+  wasRead(nodePath2) {
+    return this.read_.has(nodePath2);
   }
   async read(path, options) {
     const opts = { flatvalue: true, commands: false, ...options };
@@ -9013,16 +10790,18 @@ var Store = class {
   }
   /**
    * Subscribe to `path` and load it. Refcounted: the wire subscription is shared and released
-   * when the last watcher calls `release`.
+   * when the last watcher calls `release`. `excludedNames` (recursive only) leaves changes
+   * below those names out of the subscription (fact 262); what was loaded still includes them.
    */
   watch(path, options = {}) {
     if (this.closed) return { ready: Promise.resolve(), release: () => {
     } };
     const recursive = options.recursive === true;
-    const key = `${path}|${recursive ? 1 : 0}`;
+    const excludedNames = recursive ? [...new Set(options.excludedNames ?? [])].sort() : [];
+    const key = `${path}|${recursive ? 1 : 0}|${excludedNames.join(",")}`;
     let watch = this.watches.get(key);
     if (!watch) {
-      const subOptions = recursive ? { recursive: true } : {};
+      const subOptions = recursive ? excludedNames.length > 0 ? { recursive: true, excludedNames } : { recursive: true } : {};
       const off = this.port.subscribe(path, (e) => this.onEvent(e), subOptions);
       let subscribed = true;
       const unsubscribe = () => {
@@ -9068,9 +10847,9 @@ var Store = class {
    * Write a property: the cell takes `value` at once, and `wire` (default `value`) is what is
    * sent, for a value whose wire form differs, such as a number that must go as a float literal.
    */
-  async set(nodePath, property, value, wire = value, params) {
-    const key = `${nodePath}/${property}`;
-    const cell = this.cell(nodePath, property);
+  async set(nodePath2, property, value, wire = value, params) {
+    const key = `${nodePath2}/${property}`;
+    const cell = this.cell(nodePath2, property);
     const fallback = this.confirmed.has(key) ? this.confirmed.get(key) : cell.value;
     const ours = nextVersion();
     cell.update(value, ours);
@@ -9096,8 +10875,8 @@ var Store = class {
    * Drop a subtree from the mirror (after a `removed`, or when a view is disposed). Costs the
    * size of the subtree, not of the mirror.
    */
-  forget(nodePath) {
-    const stack = [nodePath];
+  forget(nodePath2) {
+    const stack = [nodePath2];
     while (stack.length > 0) {
       const path = stack.pop();
       const below = this.kids.get(path);
@@ -9116,7 +10895,7 @@ var Store = class {
       this.propertied.delete(path);
       this.read_.delete(path);
     }
-    if (nodePath !== "/") this.kids.get(splitPath(nodePath).node)?.delete(nodePath);
+    if (nodePath2 !== "/") this.kids.get(splitPath(nodePath2).node)?.delete(nodePath2);
   }
   /** Record `path` and its ancestors in {@link kids}. */
   track(path) {
@@ -9211,6 +10990,12 @@ var Store = class {
   }
 };
 
+// src/model/once.ts
+function forgetOnFailure(promise, clear) {
+  promise.catch(() => clear(promise));
+  return promise;
+}
+
 // src/model/collection.ts
 var Collection = class {
   /** @internal */
@@ -9276,7 +11061,7 @@ var Collection = class {
    * once when nothing is being fetched.
    *
    * @example
-   * await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+   * await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
    * await Luna.settle(() => lane.clips.items.length > before, 'insert clip');
    * await lane.clips.membersReady();
    * lane.clips.items.at(-1).start.value;   // loaded, not undefined
@@ -9287,10 +11072,23 @@ var Collection = class {
   }
   /** Fetch the member list (and, with the default `levels: 2`, each member's properties). */
   load() {
-    if (!this.loading) {
-      this.loading = this.client.store.load(this.path, this.loadOptions).then(() => void 0);
-    }
+    if (!this.loading) this.cacheLoad(this.client.store.load(this.path, this.loadOptions).then(() => void 0));
     return this.loading;
+  }
+  /** Keep `load` as what {@link load} returns, until it rejects: a call after a failed read reads again. */
+  cacheLoad(load) {
+    this.loading = forgetOnFailure(load, (failed) => {
+      if (this.loading === failed) this.loading = void 0;
+    });
+    return load;
+  }
+  /**
+   * @internal Treat the folder as loaded by a read of a node above it (a recursive watch), so
+   * members the engine adds later are fetched and announced as they would be after {@link load}.
+   */
+  markLoaded() {
+    this.loading ??= Promise.resolve();
+    this.sync();
   }
   /**
    * Fetch the member list again, ignoring the once-only cache of {@link load}, and re-sync
@@ -9300,8 +11098,7 @@ var Collection = class {
    * await session.tracks.reload();
    */
   async reload() {
-    this.loading = this.client.store.load(this.path, this.loadOptions).then(() => void 0);
-    await this.loading;
+    await this.cacheLoad(this.client.store.load(this.path, this.loadOptions).then(() => void 0));
     this.sync();
   }
   /**
@@ -9320,7 +11117,7 @@ var Collection = class {
       ...options.recursive !== void 0 ? { recursive: options.recursive } : {},
       load: this.loadOptions
     });
-    this.loading ??= w.ready;
+    if (!this.loading) this.cacheLoad(w.ready);
     return { ready: w.ready.then(() => {
       this.sync();
     }), release: w.release };
@@ -9488,19 +11285,24 @@ var Node = class {
     return this.path.slice(this.path.lastIndexOf("/") + 1);
   }
   /**
-   * Fetch this node's properties (and child names) once. Later calls return the same promise.
+   * Fetch this node's properties (and child names) once. Later calls return the same promise,
+   * until it rejects: a call after a failed fetch fetches again.
    * Pushes keep the cells current afterwards as long as an ancestor is watched.
    */
   load(options) {
-    if (!this.loading) {
-      this.loading = this.client.store.load(this.path, options).then(() => void 0);
-    }
+    if (!this.loading) this.cacheLoad(this.client.store.load(this.path, options).then(() => void 0));
     return this.loading;
   }
   /** Fetch again, ignoring the once-only cache of {@link load}. */
   reload(options) {
-    this.loading = this.client.store.load(this.path, options).then(() => void 0);
-    return this.loading;
+    return this.cacheLoad(this.client.store.load(this.path, options).then(() => void 0));
+  }
+  /** Keep `load` as what {@link load} returns, until it rejects. */
+  cacheLoad(load) {
+    this.loading = forgetOnFailure(load, (failed) => {
+      if (this.loading === failed) this.loading = void 0;
+    });
+    return load;
   }
   /**
    * Subscribe to this node so its props follow engine pushes, and load it. Nodes under a
@@ -9509,7 +11311,7 @@ var Node = class {
    */
   watch(options = {}) {
     const w = this.client.store.watch(this.path, { ...options.recursive !== void 0 ? { recursive: options.recursive } : {}, load: { flatvalue: true, commands: false } });
-    this.loading ??= w.ready;
+    if (!this.loading) this.cacheLoad(w.ready);
     return w;
   }
   /**
@@ -10365,7 +12167,7 @@ var RecentSessions = class {
     const sessions = this.workspace.client.sessions;
     await sessions.ready();
     const again = () => this.schedule();
-    this.releases.push(sessions.items.onChange(again), sessions.focusedUid.onChange(again));
+    this.releases.push(sessions.onChange(again), sessions.focusedUid.onChange(again));
     await this.refresh();
   }
   get items() {
@@ -10390,7 +12192,7 @@ var RecentSessions = class {
     const rows = await this.workspace.recent(this.limit);
     if (this.disposed || generation !== this.generation) return;
     const sessions = this.workspace.client.sessions;
-    await Promise.all(sessions.items.items.map((s) => s.sessionPackageUid.value === void 0 ? this.workspace.client.store.load(s.path, { children: false, commands: false, flatvalue: true }).catch(() => void 0) : void 0));
+    await Promise.all(sessions.items.map((s) => s.sessionPackageUid.value === void 0 ? this.workspace.client.store.load(s.path, { children: false, commands: false, flatvalue: true }).catch(() => void 0) : void 0));
     if (this.disposed || generation !== this.generation) return;
     const next = rows.map((r) => Object.freeze({ ...r, openSessionUid: sessions.byPackageUid(r.uid)?.uid }));
     if (JSON.stringify(next) === JSON.stringify(this.rows)) return;
@@ -10448,15 +12250,15 @@ var EDIT_TIMEOUT_MS = 4e3;
 var REFRESH_AFTER_MS = 120;
 var REFRESH_EVERY_MS = 300;
 function yieldTask() {
-  return new Promise((resolve11) => {
+  return new Promise((resolve12) => {
     if (typeof MessageChannel === "function") {
       const channel = new MessageChannel();
       channel.port1.onmessage = () => {
         channel.port1.close();
-        resolve11();
+        resolve12();
       };
       channel.port2.postMessage(0);
-    } else setTimeout(resolve11, 0);
+    } else setTimeout(resolve12, 0);
   });
 }
 async function settle(done, what, options = {}) {
@@ -10478,7 +12280,7 @@ async function settle(done, what, options = {}) {
       for (let i = 0; i < 8 && !done(); i++) await yieldTask();
       if (done()) return;
     }
-    await new Promise((resolve11) => setTimeout(resolve11, 25));
+    await new Promise((resolve12) => setTimeout(resolve12, 25));
   }
 }
 function requireTick(value, what) {
@@ -10671,12 +12473,12 @@ var pending = /* @__PURE__ */ new WeakMap();
 function expectUndoEntry(client, sessionUid, before) {
   if (before === void 0) return;
   const cell = client.store.cell(`/sessions/${sessionUid}`, "undo_uid");
-  const entry = new Promise((resolve11) => {
-    if (cell.value !== before) return resolve11();
+  const entry = new Promise((resolve12) => {
+    if (cell.value !== before) return resolve12();
     const done = () => {
       clearTimeout(timer);
       off();
-      resolve11();
+      resolve12();
     };
     const timer = setTimeout(done, UNDO_WAIT_MS);
     timer.unref?.();
@@ -10703,11 +12505,11 @@ function followUndo(store, sessionPath) {
     last = Date.now();
     if (e.path === `${sessionPath}/undo_uid`) moved = true;
   });
-  const settled = () => new Promise((resolve11) => {
+  const settled = () => new Promise((resolve12) => {
     const deadline = Date.now() + UNDO_WAIT_MS;
     const check = () => {
       const now = Date.now();
-      if (now >= deadline || moved && now - last >= UNDO_QUIET_MS) resolve11();
+      if (now >= deadline || moved && now - last >= UNDO_QUIET_MS) resolve12();
       else setTimeout(check, 10);
     };
     check();
@@ -10726,6 +12528,11 @@ var Control = class extends Node {
     this.normalized = this.gated(this.writableProp("normalized_value", wire));
     this.real = this.gated(this.writableProp("real_value", wire));
     this.display = this.prop("string_value");
+    this.displayOrValue = derived([this.display, this.real], () => {
+      const text = this.display.value;
+      if (typeof text === "string" && text.trim() !== "") return text;
+      return formatReal(this.real.value);
+    });
     this.uid = this.prop("uid");
     this.name = this.prop("name");
     this.controlType = this.prop("control_type");
@@ -10746,8 +12553,19 @@ var Control = class extends Node {
   normalized;
   /** Value in units (dB, pan position) or boolean for switches. */
   real;
-  /** Formatted for display, as the engine formats it. */
+  /** Formatted for display, as the engine formats it. Some plugins (Apple AUs) leave it empty (fact 256). */
   display;
+  /**
+   * Something to show for the value: {@link display} when the engine formats one, and
+   * otherwise {@link real} as text (`'On'`/`'Off'` for a switch, a number to two decimals at
+   * most), since some plugins (Apple AUs) report an empty `display` (fact 256). Units are left
+   * off, as `real` has none. `''` until the value is known.
+   *
+   * @example
+   * readout.textContent = param.displayOrValue.value;
+   * param.displayOrValue.onChange(() => (readout.textContent = param.displayOrValue.value));
+   */
+  displayOrValue;
   uid;
   name;
   controlType;
@@ -10927,6 +12745,11 @@ function sessionUidFromPath(path) {
   const m = /^\/sessions\/([^/]+)/.exec(path);
   return m?.[1] ?? "";
 }
+function formatReal(v) {
+  if (typeof v === "boolean") return v ? "On" : "Off";
+  if (typeof v !== "number" || !Number.isFinite(v)) return "";
+  return String(Number(v.toFixed(2)));
+}
 
 // src/model/controls.ts
 var Controls = class extends Collection {
@@ -11018,6 +12841,15 @@ var Effect = class extends Node {
       const nonzero = v !== 0;
       return this.bypassControlActiveLow.value === true ? nonzero : !nonzero;
     });
+    this.bypassed = derived([this.in, this.bypassControl, this.pluginPower, this.pluginId, this.loaded], () => {
+      if (this.isEmpty) return void 0;
+      const name = this.bypassControl.value;
+      if (name === void 0) return void 0;
+      if (name) return this.in.value === void 0 ? void 0 : !this.in.value;
+      if (!this.loaded.value) return void 0;
+      const power = this.pluginPower.value;
+      return power === void 0 || power === null ? void 0 : !power;
+    });
   }
   sessionUid;
   channelUid;
@@ -11025,6 +12857,11 @@ var Effect = class extends Node {
   insertType;
   /** Plugin id (for example `com.uaudio.uadx.1176`), or `null` when the slot is empty. */
   pluginId;
+  /**
+   * The plugin's name as stored with the slot. LUNA's own loads store it and so does
+   * {@link setPlugin}; a slot loaded by an older SDK or another client can hold `null` or the
+   * name of the plugin it held before (fact 265): `luna.plugins.byId(id)?.name` has it then.
+   */
   pluginName;
   /** Reported by the engine; not the bypass state. See {@link in}. */
   enabled;
@@ -11043,6 +12880,17 @@ var Effect = class extends Node {
   bypassControlActiveLow;
   /** IN (true) or bypassed (false); `undefined` until known or when the plugin has no bypass control. */
   in;
+  /**
+   * Whether the plugin is bypassed, for any loaded plugin: the IN/OUT state ({@link in}) where
+   * the plugin has a bypass control, and otherwise its power ({@link pluginPower}), which is
+   * how LUNA switches such a plugin off ("Disable All"). `undefined` for an empty slot and
+   * until the slot is known. Write it with {@link setBypassed}.
+   *
+   * @example
+   * button.classList.toggle('bypassed', slot.bypassed.value === true);
+   * slot.bypassed.onChange(() => button.classList.toggle('bypassed', slot.bypassed.value === true));
+   */
+  bypassed;
   /**
    * The plugin instance id, set once the plugin has loaded (fact 86). `plugin_name` is not a
    * load signal: it can stay null for a loaded plugin; the catalog has the name.
@@ -11104,8 +12952,16 @@ var Effect = class extends Node {
    * Load a plugin into this slot (replacing any current one) and resolve once it has
    * loaded. `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
    * slot is the proof: an unknown or unusable plugin rejects with the slot's
-   * `plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
-   * to resolve on the reply alone.
+   * `plugin_error` as the code (for example `mixer.missing_plug-in`, or
+   * `mixer.audio_unit_channel_format_mismatch` for a stereo-only plugin on a mono track), and
+   * the slot is cleared again, so it is left empty rather than holding a plugin that did not
+   * load. The outcome waited for is this load's own: a slot that held another plugin, or an
+   * earlier failure, does not decide it (fact 265). Pass `wait: false` to resolve on the reply
+   * alone; the slot is then not checked or cleared.
+   *
+   * The plugin's name from `luna.plugins` is stored with the slot, as LUNA's own loads store it
+   * (`pluginName` overrides it). The `instrument` slot takes only instruments: any other
+   * plugin LUNA lists rejects with `invalid_slot` before anything is sent.
    *
    * Inside a batch {@link Session.transaction} it resolves on the reply: LUNA holds the slot's
    * pushes until the commit (fact 74), so waiting there could only time out. Wait after the
@@ -11123,6 +12979,14 @@ var Effect = class extends Node {
    * await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
    *
    * @example
+   * // Fall back to another plugin when the first cannot load here.
+   * try {
+   *   await slot.setPlugin('com.appl.au.aufx_mrev');
+   * } catch (err) {
+   *   await slot.setPlugin('com.appl.au.aufx_rvb2');
+   * }
+   *
+   * @example
    * // Several slots as one undo step: insert inside the batch, wait after the commit.
    * await session.transaction('Add EQs', async () => {
    *   for (const s of slots) await s.setPlugin('uaudio_qi');
@@ -11132,16 +12996,133 @@ var Effect = class extends Node {
   async setPlugin(pluginId, options = {}) {
     const batch = this.client.openTransactions.get(this.sessionUid) === "batch";
     if (batch && options.wait === true) throw new UAError("unavailable", `setPlugin(): cannot wait for ${pluginId} inside a batch transaction, which holds the slot's pushes until the commit; call slot.waitForPlugin() after it`, { path: this.path });
+    const catalog = pluginId ? await this.catalogEntry(pluginId) : void 0;
+    if (catalog && this.id === "instrument") await this.refuseNonInstrument(pluginId, catalog);
     const insert = { insert_type: this.id, plugin_id: pluginId };
-    if (options.pluginName !== void 0) insert["plugin_name"] = options.pluginName;
+    const pluginName = options.pluginName ?? catalog?.name.value;
+    if (pluginName !== void 0 && pluginName !== null && pluginName !== "") insert["plugin_name"] = pluginName;
     if (options.presetName !== void 0) insert["preset_name"] = options.presetName;
     if (options.presetUid !== void 0) insert["preset_uid"] = options.presetUid;
-    const reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
-    if (options.wait === false || batch) return reply;
-    await this.waitForPlugin(options.timeoutMs, pluginId);
-    const error = this.pluginError.value;
-    if (error) throw new UAError(error, `${pluginId} did not load into ${this.id}: ${error}`, { path: this.path });
+    const waiting = options.wait !== false && !batch;
+    if (waiting && this.pluginId.value === void 0) await this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }).catch(() => void 0);
+    const outcome = waiting && this.pluginId.value !== pluginId ? this.watchLoad(pluginId) : void 0;
+    let reply;
+    try {
+      reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
+    } catch (err) {
+      outcome?.cancel();
+      throw err;
+    }
+    if (!waiting) return reply;
+    let error;
+    if (outcome) {
+      error = await outcome.result(options.timeoutMs ?? 1e4);
+    } else {
+      await this.waitForPlugin(options.timeoutMs, pluginId);
+      error = this.pluginError.value ?? null;
+    }
+    if (error) {
+      await this.clear().catch(() => void 0);
+      throw new UAError(error, `${pluginId} did not load into ${this.id}: ${error}`, { path: this.path });
+    }
     return reply;
+  }
+  /** The catalog entry for `pluginId`, loading the catalog once; `undefined` if LUNA does not list it. */
+  async catalogEntry(pluginId) {
+    await this.client.plugins.load().catch(() => void 0);
+    return this.client.plugins.byId(pluginId);
+  }
+  /**
+   * Reject a plugin LUNA's plugins browser would not offer for the instrument slot: LUNA's
+   * `set_inserts` loads an effect there without complaint (fact 265). A plugin whose manifest
+   * says `instrument` passes at once; others are checked against `/plugins/query`. A plugin
+   * that is not installed, or a LUNA without the query, is left to LUNA.
+   */
+  async refuseNonInstrument(pluginId, catalog) {
+    if (catalog.installed.value === false) return;
+    if ((catalog.manifest.value?.effect_type ?? "").split(",").includes("instrument")) return;
+    let rows;
+    try {
+      rows = await this.client.plugins.query({ insertType: "instrument" });
+    } catch {
+      return;
+    }
+    if (rows.some((r) => r.pluginId === pluginId)) return;
+    throw new UAError("invalid_slot", `setPlugin(): ${pluginId} is not an instrument, and the instrument slot takes only instruments`, { path: this.path });
+  }
+  /**
+   * Follow the slot through the load of `pluginId` and resolve with its outcome: `null` once
+   * it has a new instance, or the `plugin_error` the mixer reports for it. Only what arrives
+   * after the slot shows `pluginId` counts. LUNA's mixer pushes `plugin_error` on every
+   * attempt, even when it repeats the error already there, while the previous instance id and
+   * error stay on the slot until then (fact 265). A new instance id seen in a read also counts,
+   * for a slot nobody subscribed to. Rejects with {@link RequestTimeout}, or with the slot's
+   * error if it shows `pluginId` with one by then.
+   */
+  watchLoad(pluginId) {
+    const before = this.instanceId.value ?? null;
+    const errorBefore = this.pluginError.value ?? null;
+    let ours = false;
+    let outcome;
+    let wake;
+    const settleWith = (error) => {
+      if (outcome) return;
+      outcome = { error };
+      wake?.();
+    };
+    const consider = (name, value) => {
+      if (name === "plugin_id") {
+        ours = value === pluginId;
+        return;
+      }
+      if (!ours) return;
+      if (name === "plugin_error" && typeof value === "string" && value !== "") settleWith(value);
+      else if (name === "external_sdk_instance_id" && value !== null && value !== void 0 && value !== before) settleWith(null);
+    };
+    const offEvent = this.client.store.onEvent((e) => {
+      if (e.operation) return;
+      if (e.path.startsWith(`${this.path}/`)) {
+        const name = e.path.slice(this.path.length + 1);
+        if (!name.includes("/")) consider(name, e.data);
+      } else if (e.path === this.path && e.data !== null && typeof e.data === "object") {
+        const data = e.data;
+        for (const k of ["plugin_id", "plugin_error", "external_sdk_instance_id"]) if (k in data) consider(k, data[k]);
+      }
+    });
+    const check = () => {
+      if (this.pluginId.value !== pluginId) return;
+      const instance = this.instanceId.value ?? null;
+      const error = this.pluginError.value ?? null;
+      if (instance !== null && instance !== before && !error) settleWith(null);
+      else if (error && errorBefore === null) settleWith(error);
+    };
+    const offs = [offEvent, this.pluginId.onChange(check), this.instanceId.onChange(check), this.pluginError.onChange(check)];
+    const cancel = () => {
+      for (const off of offs) off();
+    };
+    return {
+      cancel,
+      result: (timeoutMs) => new Promise((resolve12, reject) => {
+        const finish = () => {
+          clearTimeout(timer);
+          cancel();
+          resolve12(outcome.error);
+        };
+        const timer = setTimeout(() => {
+          cancel();
+          if (this.pluginId.value === pluginId && this.pluginError.value) resolve12(this.pluginError.value);
+          else reject(new RequestTimeout("set_inserts", this.path, timeoutMs));
+        }, timeoutMs);
+        if (outcome) {
+          finish();
+          return;
+        }
+        wake = finish;
+        check();
+        void this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }).then(check, () => {
+        });
+      })
+    };
   }
   /**
    * The installed plugins LUNA would put in this slot, sorted by name: what LUNA's plugins
@@ -11176,13 +13157,13 @@ var Effect = class extends Node {
       return this.loaded.value === true || Boolean(this.pluginError.value);
     };
     if (done()) return Promise.resolve();
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       const offs = [];
       const finish = (err) => {
         clearTimeout(timer);
         for (const off of offs) off();
         if (err) reject(err);
-        else resolve11();
+        else resolve12();
       };
       const timer = setTimeout(() => finish(new RequestTimeout("set_inserts", this.path, timeoutMs)), timeoutMs);
       const check = () => {
@@ -11193,8 +13174,67 @@ var Effect = class extends Node {
       });
     });
   }
-  /** Set IN (true) or bypass (false) through the engine's undoable, group-aware path. */
-  setIn(on, contextType = "main") {
+  /**
+   * Set IN (true) or bypass (false) through the engine's undoable, group-aware path.
+   *
+   * Rejects with `Luna.Unsupported` when the slot's plugin has no bypass control
+   * ({@link bypassControl} empty, as on Apple AUs): LUNA would answer success and change
+   * nothing (fact 255). Use {@link setBypassed} to bypass any plugin. An empty slot rejects
+   * with `empty_slot`. Inside a batch {@link Session.transaction} the slot is not checked, as
+   * LUNA holds its pushes until the commit (fact 74).
+   *
+   * @example
+   * if (slot.bypassControl.value) await slot.setIn(false);
+   */
+  async setIn(on, contextType = "main") {
+    if (this.client.openTransactions.get(this.sessionUid) !== "batch") {
+      if (await this.bypassKind("setIn") === "power") {
+        throw new Unsupported(`setIn(): ${this.pluginId.value} in ${this.id} has no bypass control, so LUNA has no IN/OUT for it; use setBypassed() or setPower()`);
+      }
+    }
+    return this.postInOut(on, contextType);
+  }
+  /**
+   * Bypass (true) or restore (false) the plugin in this slot, whatever kind it is: through
+   * IN/OUT ({@link setIn}) where it has a bypass control, and otherwise by powering it off and
+   * on ({@link setPower}), as LUNA's "Disable All" does. Either way it is one undo step that
+   * follows the channel's mix group. Reads the slot first, so it is safe right after
+   * {@link setPlugin}. An empty slot rejects with `empty_slot`; inside a batch transaction it
+   * rejects with `unavailable`, since the slot cannot be read there (fact 74).
+   *
+   * @example
+   * bypassButton.onclick = () => slot.setBypassed(slot.bypassed.value !== true);
+   */
+  async setBypassed(bypassed, contextType = "main") {
+    if (this.client.openTransactions.get(this.sessionUid) === "batch") {
+      throw new UAError("unavailable", "setBypassed(): cannot tell IN/OUT from power inside a batch transaction; use setIn() or setPower()", { path: this.path });
+    }
+    let kind = await this.bypassKind("setBypassed");
+    if (kind === "unknown") {
+      await this.waitForPlugin();
+      kind = await this.bypassKind("setBypassed");
+    }
+    if (kind === "power") {
+      await this.setPower(!bypassed, contextType);
+      return;
+    }
+    await this.postInOut(!bypassed, contextType);
+  }
+  /**
+   * Read the slot, then say how it is bypassed: `in-out` through its bypass control (or when
+   * LUNA does not report one either way), `power` when a loaded plugin has none, `unknown`
+   * while a plugin with none reported is still loading (it may not have reported it yet,
+   * fact 86). Rejects with `empty_slot` for an empty slot.
+   */
+  async bypassKind(what) {
+    this.assertLive();
+    await this.client.store.load(this.path, { children: false, commands: false, flatvalue: true });
+    if (this.isEmpty) throw new UAError("empty_slot", `${what}(): ${this.id} has no plugin`, { path: this.path });
+    const name = this.bypassControl.value;
+    if (name === void 0 || name) return "in-out";
+    return this.loaded.value || this.pluginError.value ? "power" : "unknown";
+  }
+  postInOut(on, contextType) {
     return this.wire.post(`/sessions/${this.sessionUid}/contexts/${contextType}/commands/set_inserts_in_out`, {
       session_uid: this.sessionUid,
       channel_uid: this.channelUid,
@@ -11302,10 +13342,10 @@ var Effect = class extends Node {
     await this.client.gui.hidePlugin(this.channelUid, this.id, { sessionUid: this.sessionUid });
     if (options.wait !== false) await this.settleEditor(false, "closeEditor", options.timeoutMs);
   }
-  async settleEditor(open, what, timeoutMs) {
+  async settleEditor(open2, what, timeoutMs) {
     await this.client.gui.watchPluginWindows();
     if (this.editorOpen.value === void 0) return;
-    await settle(() => this.editorOpen.value === open, what, {
+    await settle(() => this.editorOpen.value === open2, what, {
       path: this.path,
       ...timeoutMs !== void 0 ? { timeoutMs } : {},
       disposed: () => this.disposed,
@@ -11347,7 +13387,12 @@ function slotKind(slot) {
 }
 
 // src/model/meter.ts
-var Meter = class extends Node {
+var Meter = class _Meter extends Node {
+  /**
+   * How long reading a meter's `level`, `peak` or `clip` keeps it subscribed with no listener,
+   * in milliseconds. Each read extends it.
+   */
+  static READ_LEASE_MS = 2e3;
   /** Current level per stream, 0..1. */
   level;
   /** Held peak per stream, 0..1. */
@@ -11356,21 +13401,28 @@ var Meter = class extends Node {
   clip;
   enabled;
   numStreams;
+  /** The unwrapped level cell, for `onChange`, `streams` and `max` (which must not extend the lease). */
+  levelCell;
+  /** Listeners on the meter or its streaming props. */
   listeners = 0;
   unwatch;
+  /** When `level`, `peak` or `clip` was last read with no listener. */
+  lastRead = 0;
+  leaseTimer;
   /** @internal */
   constructor(client, path) {
     super(client, path);
-    this.level = this.prop("level");
-    this.peak = this.prop("peak");
-    this.clip = this.prop("clip");
+    this.levelCell = this.prop("level");
+    this.level = this.used(this.levelCell);
+    this.peak = this.used(this.prop("peak"));
+    this.clip = this.used(this.prop("clip"));
     this.enabled = this.prop("enabled");
     this.numStreams = this.prop("num_streams");
   }
   /** Streams metered: `num_streams` once read, else the length of the level array, at least 1. */
   get streams() {
     const n = this.numStreams.value;
-    return typeof n === "number" && n > 0 ? n : Math.max(1, this.level.value?.length ?? 0);
+    return typeof n === "number" && n > 0 ? n : Math.max(1, this.levelCell.value?.length ?? 0);
   }
   /**
    * The highest current level across streams, 0..1: one number for a single bar.
@@ -11379,30 +13431,88 @@ var Meter = class extends Node {
    * track.meter.onChange(() => (bar.style.height = `${track.meter.max * 100}%`));
    */
   get max() {
-    const levels = this.level.value ?? [];
+    this.read();
+    const levels = this.levelCell.value ?? [];
     return levels.length ? Math.max(...levels) : 0;
   }
   /** Called on every meter push while subscribed. */
   onChange(listener) {
-    if (this.listeners++ === 0) {
-      this.unwatch = this.client.store.watch(this.path, { load: { flatvalue: true, commands: false, children: false } }).release;
-    }
-    const unsub = this.level.onChange(listener);
+    const release2 = this.hold();
+    const unsub = this.levelCell.onChange(listener);
     let active = true;
     return () => {
       if (!active) return;
       active = false;
       unsub();
-      if (--this.listeners === 0) {
-        this.unwatch?.();
-        this.unwatch = void 0;
-      }
+      release2();
     };
   }
   release() {
+    this.stopLease();
     this.unwatch?.();
     this.unwatch = void 0;
     this.listeners = 0;
+  }
+  /** `prop`, with a listener holding the subscription and a read leasing it. */
+  used(prop) {
+    const meter = this;
+    return {
+      get value() {
+        meter.read();
+        return prop.value;
+      },
+      onChange(listener) {
+        const release2 = meter.hold();
+        const unsub = prop.onChange(listener);
+        let active = true;
+        return () => {
+          if (!active) return;
+          active = false;
+          unsub();
+          release2();
+        };
+      }
+    };
+  }
+  /** Count a listener; the first subscribes. Returns its release. */
+  hold() {
+    this.listeners++;
+    this.subscribe();
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (--this.listeners === 0 && this.leaseTimer === void 0) this.unsubscribe();
+    };
+  }
+  /** A read with no listener: subscribe, and keep it for READ_LEASE_MS after the last read. */
+  read() {
+    if (this.listeners > 0 || this.disposed) return;
+    this.lastRead = Date.now();
+    this.subscribe();
+    if (this.leaseTimer === void 0) this.scheduleLease(_Meter.READ_LEASE_MS);
+  }
+  scheduleLease(ms) {
+    this.leaseTimer = setTimeout(() => {
+      this.leaseTimer = void 0;
+      const left = this.lastRead + _Meter.READ_LEASE_MS - Date.now();
+      if (left > 0) this.scheduleLease(left);
+      else if (this.listeners === 0) this.unsubscribe();
+    }, ms);
+    this.leaseTimer.unref?.();
+  }
+  stopLease() {
+    if (this.leaseTimer !== void 0) clearTimeout(this.leaseTimer);
+    this.leaseTimer = void 0;
+  }
+  subscribe() {
+    if (this.unwatch) return;
+    this.unwatch = this.client.store.watch(this.path, { load: { flatvalue: true, commands: false, children: false } }).release;
+  }
+  unsubscribe() {
+    this.stopLease();
+    this.unwatch?.();
+    this.unwatch = void 0;
   }
 };
 
@@ -11608,7 +13718,7 @@ var Output = class extends Node {
   async retarget(bus, name = `Retarget ${this.id}`) {
     if (this.list().length === 0) return this.assign(bus);
     const { sessionUid } = this.owner();
-    const session = this.client.sessions.items.byId(sessionUid);
+    const session = this.client.sessions.byId(sessionUid);
     const replace = async () => {
       await this.unassign();
       return this.assign(bus);
@@ -11682,6 +13792,9 @@ var Channel = class extends Node {
     this.outputs = new Collection(client, `${path}/outputs`, (p) => new Output(client, p), { levels: 3, commands: false, flatvalue: true });
     this.main = new Output(client, `${path}/outputs/main`);
     this.effects = new Collection(client, `${path}/effects`, (p) => new Effect(client, p, sessionUid, this.id), { levels: 2, commands: false, flatvalue: true });
+    this.presetUid = this.prop("preset_uid");
+    this.presetName = this.prop("preset_name");
+    this.nameModified = this.prop("name_modified");
   }
   sessionUid;
   uid;
@@ -11702,6 +13815,56 @@ var Channel = class extends Node {
   main;
   /** All insert slots, including `console` and `sidechain_filter`. See {@link effectSlots}. */
   effects;
+  /**
+   * The uid of the track preset (or, on a track, instrument plugin preset) the channel was made
+   * from or last had applied, or null (facts 132, 169).
+   */
+  presetUid;
+  /** That preset's name, or null. */
+  presetName;
+  /**
+   * True once the name was set as the user's own (LUNA's rename, or {@link rename}): a track
+   * preset loaded later keeps it (facts 165, 269). `name.set` leaves it as it is.
+   */
+  nameModified;
+  /** @internal Post `duplicate_tracks` for this channel and resolve once `list` holds the copy. */
+  async duplicateInto(list, what, options) {
+    this.assertLive();
+    const uid = newChannelUid();
+    const payload = { session_uid: this.sessionUid, track_uid: [this.id], destination_track_uid: [uid] };
+    if (options.includeContent !== void 0) payload["include_content"] = options.includeContent;
+    if (options.after !== void 0) payload["before_uid"] = typeof options.after === "string" ? options.after : options.after.id;
+    await this.wire.post(`/sessions/${this.sessionUid}/duplicate_tracks`, payload);
+    await settle(() => list.byId(uid) !== void 0, what, {
+      path: list.path,
+      ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
+      refresh: () => list.reload(),
+      flush: () => this.client.store.scheduler.flush()
+    });
+    await list.membersReady();
+    await this.client.settled();
+    return list.byId(uid);
+  }
+  /**
+   * Rename the track or bus as LUNA's own rename does: the name is marked as the user's
+   * ({@link nameModified}), so a track preset loaded later keeps it (facts 165, 269).
+   * `name.set` renames without that mark, and the next {@link loadPreset} replaces the name.
+   * Optimistic like `name.set`; {@link nameModified} follows on LUNA's push.
+   *
+   * @example
+   * await channel.rename('Lead Vocal');
+   * await channel.loadPreset(preset); // still 'Lead Vocal'
+   */
+  async rename(name) {
+    this.assertLive();
+    await this.client.store.set(this.path, "name", name, name, { name_modified: "true" });
+    await settle(() => this.name.value === name, "rename", {
+      path: this.path,
+      disposed: () => this.disposed,
+      refresh: () => this.client.store.load(this.path, { children: false, commands: false, flatvalue: true, propfilter: ["name", "name_modified"] }),
+      flush: () => this.client.store.scheduler.flush()
+    });
+  }
   /** The user-facing `effect_0`..`effect_N` slots in order. */
   get effectSlots() {
     return this.effects.items.filter((e) => e.isEffectSlot).sort((a, b) => a.id.localeCompare(b.id, void 0, { numeric: true }));
@@ -11762,11 +13925,48 @@ var Channel = class extends Node {
     return this.main.meter;
   }
   /**
-   * Load this strip's properties, the main output's controls, and its destinations, so
-   * `main.assigned` and `main.destination` are right when it resolves.
+   * Solo, a strip-level control (`controls/solo`), unlike mute, which is on the main output.
+   * Every track and bus has one, the master and the cue buses included (fact 268).
+   *
+   * @example
+   * await channel.loadStrip();
+   * channel.solo.on;              // a track or a bus alike
+   * await channel.solo.toggle();
+   */
+  get solo() {
+    return this.controls.get("solo");
+  }
+  /**
+   * Solo safe (`controls/solo_safe`), which keeps the channel playing while others are soloed,
+   * or `undefined` where the channel has none. Every bus has one, and so do audio, instrument
+   * and multi-output tracks; LUNA's click and count-in tracks have it on. Video and MIDI matrix
+   * tracks have none (fact 268). Known once {@link controls} has loaded ({@link loadStrip}
+   * loads it); `undefined` before then.
+   *
+   * @example
+   * await channel.loadStrip();
+   * channel.soloSafe?.on;
+   */
+  get soloSafe() {
+    return this.controls.byId("solo_safe");
+  }
+  /**
+   * Load this strip's properties, its strip-level {@link controls} (solo, solo safe, trims),
+   * the main output's controls, and its destinations, so the fader, pan, mute and solo are
+   * readable and `main.assigned` and `main.destination` are right when it resolves.
+   *
+   * Inserts and sends are not loaded: a strip that shows them also needs
+   * `await channel.effects.load()` (slots and their plugins) and `await channel.outputs.load()`
+   * (the sends and cue outputs, each send's own controls with `send.controls.load()`). They are
+   * left out because a mixer of many channels would otherwise read every slot and send of every
+   * channel whether it shows them or not.
+   *
+   * @example
+   * await Promise.all(session.channelsInOrder.map((c) => c.loadStrip()));
+   * await Promise.all(session.channelsInOrder.map((c) => c.effects.load())); // only if inserts are shown
    */
   async loadStrip() {
-    await Promise.all([this.load({ flatvalue: true, commands: false }), this.main.controls.load(), this.main.loadDestinations()]);
+    await Promise.all([this.load({ flatvalue: true, commands: false }), this.controls.load(), this.main.controls.load(), this.main.loadDestinations()]);
   }
   release() {
     this.controls.dispose();
@@ -11775,22 +13975,19 @@ var Channel = class extends Node {
     this.effects.dispose();
   }
 };
+function newChannelUid() {
+  return globalThis.crypto.randomUUID().replaceAll("-", "");
+}
 
 // src/model/bus.ts
 var Bus = class extends Channel {
   busType;
   folderMode;
-  /** The uid of the track preset last applied to this bus, or null (fact 169). */
-  presetUid;
-  /** That preset's name, or null. */
-  presetName;
   /** @internal */
   constructor(client, path, sessionUid) {
     super(client, path, sessionUid);
     this.busType = this.prop("bus_type");
     this.folderMode = this.prop("folder_mode");
-    this.presetUid = this.prop("preset_uid");
-    this.presetName = this.prop("preset_name");
   }
   get isMaster() {
     return this.busType.value === "master";
@@ -11852,7 +14049,7 @@ var Bus = class extends Channel {
    */
   async deleteWithContents() {
     this.assertLive();
-    const session = this.client.sessions.items.member(this.sessionUid);
+    const session = this.client.sessions.member(this.sessionUid);
     const doomed = [this.id];
     for (let i = 0; i < doomed.length; i++) {
       for (const ch of [...session.tracks.items, ...session.buses.items]) if (ch.folderUid.value === doomed[i] && !doomed.includes(ch.id)) doomed.push(ch.id);
@@ -11874,9 +14071,34 @@ var Bus = class extends Channel {
     const uid = typeof preset === "string" ? preset : preset.uid;
     await this.wire.post("/presets/devices/track/load", { session_uid: this.sessionUid, uid: this.id, preset_uid: uid, is_bus: true });
   }
+  /**
+   * Rename the bus as LUNA's own rename does; see {@link Channel.rename}. A bus ignores the
+   * request parameter that marks a track's name, so the mark is a second write here (fact 269).
+   *
+   * @example
+   * await bus.rename('Drum Bus');
+   * bus.nameModified.value; // true
+   */
+  async rename(name) {
+    await super.rename(name);
+    await this.client.store.set(this.path, "name_modified", true);
+  }
+  /**
+   * Duplicate this bus; see {@link Channel.duplicate} (facts 166, 269). LUNA names the copy
+   * after it, with " copy " appended.
+   *
+   * @throws {UAError} `invalid_value` for the master bus, which LUNA does not duplicate.
+   * @example
+   * const copy = await bus.duplicate({ includeContent: false });
+   * copy.busType.value; // 'aux'
+   */
+  async duplicate(options = {}) {
+    if (this.isMaster) throw new UAError("invalid_value", "duplicate(): LUNA does not duplicate the master bus", { path: this.path });
+    return this.duplicateInto(this.client.sessions.member(this.sessionUid).buses, "duplicate bus", options);
+  }
   /** Resolve once none of `ids` is listed as a track or bus of the session. */
   async settleGone(ids, what) {
-    const session = this.client.sessions.items.member(this.sessionUid);
+    const session = this.client.sessions.member(this.sessionUid);
     await settle(() => ids.every((id) => session.tracks.byId(id) === void 0 && session.buses.byId(id) === void 0), what, {
       path: `/sessions/${this.sessionUid}/buses`,
       refresh: () => Promise.all([session.tracks.reload(), session.buses.reload()]).then(() => void 0),
@@ -11884,6 +14106,49 @@ var Bus = class extends Channel {
     });
   }
 };
+
+// src/model/undo-history.ts
+var UNDO_ORIGIN_UID = "00000000000000000000000000000000";
+var UndoEntry = class extends Node {
+  /** LUNA's row id: increases with each new entry and is never reused. */
+  rowid;
+  /** What the entry did, as LUNA's Edit menu would say it (`'Volume Change'`), or a transaction's label. */
+  name;
+  /**
+   * `'current'` for the entry `session.undoUid` names (the origin when it is `null`), `'done'`
+   * for those before it and `'redo'` for those an undo left to redo. `undefined` until both
+   * this entry and the current one are known.
+   *
+   * @example
+   * entry.state.onChange(() => row.classList.toggle('redo', entry.state.value === 'redo'));
+   */
+  state;
+  /** @internal */
+  constructor(client, path, current) {
+    super(client, path);
+    this.rowid = this.prop("rowid");
+    this.name = this.prop("name");
+    this.state = derived([this.rowid, current], () => {
+      const mine = this.rowid.value;
+      const at = current.value;
+      if (mine === void 0 || at === void 0) return void 0;
+      return mine < at ? "done" : mine === at ? "current" : "redo";
+    }, { distinct: true });
+  }
+  /** True for the `origin` entry the history starts with: undoing to it undoes everything. */
+  get isOrigin() {
+    return this.id === UNDO_ORIGIN_UID;
+  }
+};
+function currentUndoRowid(history, undoUid) {
+  const members = { value: void 0, onChange: (l) => history().onChange(l) };
+  return derived([undoUid, members], () => {
+    const uid = undoUid.value;
+    if (uid === void 0) return void 0;
+    const entry = history().byId(uid ?? UNDO_ORIGIN_UID);
+    return entry?.rowid.value;
+  }, { distinct: true });
+}
 
 // src/model/ticks.ts
 var DISPLAY_TICKS_PER_BEAT = 960;
@@ -11896,6 +14161,9 @@ var SIXTEENTH_NOTE = TICKS_PER_BEAT / 4;
 var THIRTY_SECOND_NOTE = TICKS_PER_BEAT / 8;
 var SIXTY_FOURTH_NOTE = TICKS_PER_BEAT / 16;
 var ONE_TWENTY_EIGHTH_NOTE = TICKS_PER_BEAT / 32;
+function secondsToTicks(seconds, bpm) {
+  return Math.round(seconds / 60 * bpm * TICKS_PER_BEAT);
+}
 function formatBarBeat(bb) {
   if (!bb) return "-|-|---";
   return `${bb.bar}|${bb.beat}|${String(Math.floor(bb.tick / TICKS_PER_DISPLAY_TICK)).padStart(3, "0")}`;
@@ -11983,7 +14251,7 @@ var Context = class extends Node {
     this.selectionStop = this.nullableProp("selection_stop");
     this.selectionTracks = this.nullableProp("selection_tracks");
     this.selectionPlaylists = this.nullableProp("selection_playlists");
-    this.selectionNotes = this.writableProp("selection_notes");
+    this.selectionNotes = this.nullableProp("selection_notes");
     this.lastSelectedTrack = this.writableProp("last_selected_track");
     this.collapsedFolders = this.writableProp("collapsed_folders");
     this.pinnedTracks = this.prop("pinned_tracks");
@@ -11992,6 +14260,7 @@ var Context = class extends Node {
     this.timelineViewStartTick = this.writableProp("timeline_view_start_tick");
     this.gridEnable = this.writableProp("grid_enable");
     this.grid = this.writableProp("grid");
+    this.gridModifier = this.writableProp("grid_modifier");
     this.linkEditAndPlay = this.writableProp("link_edit_and_play");
     this.selectionGrouping = this.writableProp("selection_grouping");
     this.focus = this.prop("focus");
@@ -12003,7 +14272,7 @@ var Context = class extends Node {
   contextType;
   /**
    * Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection
-   * property as the string `"null"` (fact 246); these four props read it as `null`.
+   * property as the string `"null"` (fact 246); these props and {@link selectionNotes} read it as `null`.
    */
   selectionStart;
   selectionStop;
@@ -12033,8 +14302,19 @@ var Context = class extends Node {
    */
   timelineViewStartTick;
   gridEnable;
-  /** Grid size such as `1_4`, `1_8`, `bar`. */
+  /**
+   * Grid size: one of {@link GridValue}, such as `1_4`, `1_8`, `bar`. `timeline.gridTicks()`
+   * lists its lines.
+   */
   grid;
+  /**
+   * How the grid's note value is played (fact 273): `'normal'`, `'dotted'`, `'triplet'` or
+   * `'swing'`. LUNA rejects any other value with `uasrv.invalid_value`.
+   *
+   * @example
+   * const cuts = session.musical.timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+   */
+  gridModifier;
   linkEditAndPlay;
   /**
    * LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected
@@ -12066,7 +14346,9 @@ var Context = class extends Node {
   }
   /**
    * Set range, tracks, playlists and/or focus in one go; omitted parts are left alone. `focus`
-   * is what LUNA's selection commands act on: `timeline` for clips (fact 117).
+   * is what LUNA's selection commands act on: `timeline` for clips (fact 117). Selecting tracks
+   * does not make one LUNA's focused channel (`session.focusedChannel`), as a click in LUNA
+   * does: set {@link lastSelectedTrack} too for that (fact 282).
    *
    * @example
    * await ctx.select({ startTick: 0, stopTick: Luna.WHOLE_NOTE, playlistUids: [lane.id], focus: 'timeline' });
@@ -12291,21 +14573,21 @@ var byTick = (a, b) => a.tick - b.tick || a.rowid - b.rowid;
 var isNoteOn = (e) => (e.status & 240) === 144 && e.data2 > 0;
 var isNoteOff = (e) => (e.status & 240) === 128 || (e.status & 240) === 144 && e.data2 === 0;
 function pairNotes(rows) {
-  const open = /* @__PURE__ */ new Map();
+  const open2 = /* @__PURE__ */ new Map();
   const notes = [];
   for (const e of [...rows].sort(byTick)) {
     const key = `${e.channel}:${e.data1}`;
     if (isNoteOn(e)) {
-      const list = open.get(key) ?? [];
+      const list = open2.get(key) ?? [];
       list.push(e);
-      open.set(key, list);
+      open2.set(key, list);
     } else if (isNoteOff(e)) {
-      const on = open.get(key)?.shift();
+      const on = open2.get(key)?.shift();
       if (!on) continue;
       notes.push(Object.freeze({ rowid: on.rowid, offRowid: e.rowid, pitch: on.data1, channel: on.channel, startTick: on.tick, stopTick: e.tick, velocity: on.data2, offVelocity: e.data2, muted: !on.enabled }));
     }
   }
-  for (const list of open.values()) {
+  for (const list of open2.values()) {
     for (const on of list) notes.push(Object.freeze({ rowid: on.rowid, offRowid: void 0, pitch: on.data1, channel: on.channel, startTick: on.tick, stopTick: void 0, velocity: on.data2, offVelocity: void 0, muted: !on.enabled }));
   }
   return notes.sort((a, b) => a.startTick - b.startTick || a.rowid - b.rowid);
@@ -12365,13 +14647,24 @@ var MidiClip = class extends Node {
    * await clip.midi.ready();
    */
   ready() {
-    this.readyPromise ??= this.seed();
+    this.readyPromise ??= forgetOnFailure(this.seed(), (failed) => {
+      if (this.readyPromise === failed) this.readyPromise = void 0;
+    });
     return this.readyPromise;
   }
   async seed() {
     const cell = this.client.store.cell(this.path, "row_data");
-    this.releases.push(this.client.store.onEvent((event) => this.onEvent(event.path, event.data, event.operation !== void 0)));
-    await this.client.store.load(this.path, { children: false, flatvalue: true, commands: false, propfilter: "row_data" });
+    const tap = this.client.store.onEvent((event) => this.onEvent(event.path, event.data, event.operation !== void 0));
+    this.releases.push(tap);
+    try {
+      await this.client.store.load(this.path, { children: false, flatvalue: true, commands: false, propfilter: "row_data" });
+    } catch (err) {
+      tap();
+      const at = this.releases.indexOf(tap);
+      if (at >= 0) this.releases.splice(at, 1);
+      this.deltas = [];
+      throw err;
+    }
     if (this.disposed) return;
     this.replace(isRowData(cell.value) ? cell.value : { operation: "update", row_ids: [] }, cell.version);
     this.releases.push(
@@ -12994,8 +15287,8 @@ var JobRun = class {
     this.progressCell = new Cell(scheduler, 0);
     this.snapshot = this.snapCell;
     this.progress = this.progressCell;
-    this.outcome = new Promise((resolve11, reject) => {
-      this.resolve = resolve11;
+    this.outcome = new Promise((resolve12, reject) => {
+      this.resolve = resolve12;
       this.reject = reject;
     });
     this.outcome.catch(() => void 0);
@@ -13858,6 +16151,28 @@ function parseChord(name) {
   if (lowercase && match[2] !== "" && !QUALITY_START.test(match[2])) return void 0;
   return { root: noteName(match[1]), type: match[2], bass: match[3] === void 0 ? null : noteName(match[3]) };
 }
+var isInt = (v) => typeof v === "number" && Number.isInteger(v);
+function readChordStructure(json, name) {
+  if (typeof json !== "string" || json === "" || name === void 0) return void 0;
+  let doc;
+  try {
+    doc = JSON.parse(json);
+  } catch {
+    return void 0;
+  }
+  if (typeof doc !== "object" || doc === null || Array.isArray(doc)) return void 0;
+  const d = doc;
+  if (typeof d["name"] !== "string" || d["name"] !== name) return void 0;
+  if (d["no_chord"] === true) return { kind: "no_chord", name };
+  if (!("root" in d) && !("bass" in d) && !("intervals" in d)) return { kind: "label", name };
+  const { root, bass, intervals } = d;
+  if (!isInt(root) || !isInt(bass) || root < 0 || root > 11 || bass < 0 || bass > 11) return void 0;
+  if (!Array.isArray(intervals) || intervals.length === 0 || !intervals.every(isInt)) return void 0;
+  const chord = { kind: "chord", name, root, bass, intervals: [...intervals] };
+  if (isInt(d["root_fifths"])) chord.rootFifths = d["root_fifths"];
+  if (isInt(d["bass_fifths"])) chord.bassFifths = d["bass_fifths"];
+  return chord;
+}
 function requireName2(name, what) {
   if (typeof name !== "string" || name.trim() === "") throw new UAError("out_of_range", `${what} must be a non-empty chord name`);
   return name;
@@ -13870,6 +16185,8 @@ var Chord = class extends Node {
     this.rowid = this.prop("rowid");
     this.location = this.prop("location");
     this.name = this.prop("name");
+    const stored = this.prop("chord");
+    this.structure = derived([this.name, stored], () => readChordStructure(stored.value, this.name.value), { distinct: true });
   }
   sessionUid;
   rowid;
@@ -13877,10 +16194,32 @@ var Chord = class extends Node {
   location;
   /** The chord symbol as LUNA shows it, e.g. `Am7`, `C/E`. */
   name;
+  /**
+   * The chord LUNA read from {@link name} (fact 263): root, bass and intervals, or that the
+   * name is `N.C.` or a label. This is LUNA's own reading, the one its playback, Chord Builder
+   * and chord tracks use, so prefer it to {@link parsed} where it is there. `undefined` on LUNA
+   * before 3.1.3, which stores only the name, and for a chord a LUNA before 3.1.3 renamed
+   * since: read {@link parsed} then. It follows renames and undo.
+   *
+   * @example
+   * const s = chord.structure.value;
+   * if (s?.kind === 'chord') {
+   *   const pitchClasses = s.intervals.map((i) => (s.root + i) % 12);   // C/E: [0, 4, 7]
+   *   const bassNote = 36 + s.bass;                                     // E1 for C/E
+   * } else if (s === undefined) {
+   *   const fallback = chord.parsed;   // LUNA before 3.1.3: root, type and bass as text
+   * }
+   */
+  structure;
   get row() {
     return this.rowid.value ?? Number(this.id);
   }
-  /** {@link name} split into root, type and bass; `undefined` for text that is not a chord. */
+  /**
+   * {@link name} split into root, type and bass by the SDK; `undefined` for text that is not a
+   * chord. It works on every LUNA, but reads names as text and can differ from LUNA: it takes
+   * `Chorus` as a C chord and does not read `C6/9`. Where {@link structure} is there, it is
+   * LUNA's own reading.
+   */
   get parsed() {
     return this.name.value === void 0 ? void 0 : parseChord(this.name.value);
   }
@@ -14191,6 +16530,55 @@ var Timeline = class {
   formatBarBeat(tick) {
     return formatBarBeat(tick === void 0 ? void 0 : this.barBeat(tick));
   }
+  /**
+   * LUNA's grid lines (fact 273) from `startTick` up to but not including `stopTick`, in tick
+   * order: the cut points for `grid`, which takes the values of `context.grid` (`'bar'`,
+   * `'beat'`, `'1_2'` … `'1_64'`), and `modifier`, those of `context.gridModifier`. As in LUNA,
+   * the lines start again at every bar: a note grid steps from the bar line and the last step is
+   * cut short at the next bar, `'beat'` is the time signature's beat (an eighth in 6/8), and
+   * dotted and triplet change a note grid's step (they leave `'bar'` and `'beat'` alone).
+   * `'swing'` spaces lines as `'triplet'` does, as LUNA's grid does. `'ruler'` follows LUNA's
+   * zoom, so it has no lines of its own: it throws `out_of_range`, as does a span of over
+   * 1,000,000 lines.
+   *
+   * @example
+   * const ctx = session.context;
+   * const cuts = timeline.gridTicks(ctx.selectionStart.value!, ctx.selectionStop.value!, '1_8');
+   * // At the grid the user picked:
+   * timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+   */
+  gridTicks(startTick, stopTick, grid, modifier = "normal") {
+    requireTick(startTick, "startTick");
+    requireTick(stopTick, "stopTick");
+    const note = GRID_NOTE_TICKS[grid];
+    if (grid !== "bar" && grid !== "beat" && note === void 0) {
+      throw new UAError("out_of_range", `gridTicks(): grid ${JSON.stringify(grid)} has no lines of its own; give bar, beat or 1_2 to 1_64`);
+    }
+    if (!GRID_MODIFIERS.includes(modifier)) throw new UAError("out_of_range", `gridTicks(): modifier ${JSON.stringify(modifier)} is not one of ${GRID_MODIFIERS.join(", ")}`);
+    const lines = [];
+    if (stopTick <= startTick) return lines;
+    const step = note === void 0 ? void 0 : modifier === "dotted" ? note + note / 2 : modifier === "normal" ? note : note * 2 / 3;
+    for (let bar = this.barBeat(startTick).bar; ; bar++) {
+      const barStart = this.tickAtBar(bar);
+      if (barStart >= stopTick) break;
+      const nextBar = this.tickAtBar(bar + 1);
+      const every = grid === "bar" ? nextBar - barStart : grid === "beat" ? TICKS_PER_BEAT * 4 / this.signatureAtBar(bar).d : step;
+      for (let tick = barStart; tick < nextBar && tick < stopTick; tick += every) {
+        if (tick >= startTick) lines.push(Math.round(tick));
+        if (lines.length > MAX_GRID_LINES) throw new UAError("out_of_range", `gridTicks(): more than ${MAX_GRID_LINES} lines; give a shorter span or a coarser grid`);
+      }
+    }
+    return lines;
+  }
+  /** The time signature in effect at `bar`. */
+  signatureAtBar(bar) {
+    let sig = { tick: 0, bar: 1, n: 4, d: 4 };
+    for (const s of this.sortedSignatures()) {
+      if (s.bar <= bar) sig = s;
+      else break;
+    }
+    return sig;
+  }
   /** Tick at the start of `bar` (1-based). */
   tickAtBar(bar) {
     const sigs = this.sortedSignatures();
@@ -14203,6 +16591,16 @@ var Timeline = class {
     return sig.tick + (bar - sig.bar) * barTicks;
   }
 };
+var GRID_NOTE_TICKS = {
+  "1_2": TICKS_PER_BEAT * 2,
+  "1_4": TICKS_PER_BEAT,
+  "1_8": TICKS_PER_BEAT / 2,
+  "1_16": TICKS_PER_BEAT / 4,
+  "1_32": TICKS_PER_BEAT / 8,
+  "1_64": TICKS_PER_BEAT / 16
+};
+var GRID_MODIFIERS = ["normal", "dotted", "triplet", "swing"];
+var MAX_GRID_LINES = 1e6;
 var Musical = class {
   /** @internal */
   constructor(client, sessionPath, sessionUid, transaction = (_name, fn) => fn()) {
@@ -14258,7 +16656,12 @@ var Musical = class {
   }
   /** Load the three maps and the Chord ruler. Idempotent. */
   ready() {
-    this.readyPromise ??= Promise.all([this.tempoMap.load(), this.timeSignatures.load(), this.keySignatures.load(), this.chords.load()]).then(() => void 0);
+    this.readyPromise ??= forgetOnFailure(
+      Promise.all([this.tempoMap.load(), this.timeSignatures.load(), this.keySignatures.load(), this.chords.load()]).then(() => void 0),
+      (failed) => {
+        if (this.readyPromise === failed) this.readyPromise = void 0;
+      }
+    );
     return this.readyPromise;
   }
   /**
@@ -14619,6 +17022,9 @@ var Warps = class extends Collection {
 
 // src/model/clip.ts
 var CLIP_TYPES = { 0: "audio", 1: "video", 2: "midi" };
+var CLIP_GAIN_MIN_DB2 = -144;
+var CLIP_GAIN_MAX_DB2 = 48;
+var CONTEXT_TYPE_MAIN = 0;
 function clipTypeFrom(raw) {
   if (typeof raw === "number") return CLIP_TYPES[raw];
   if (raw === "audio" || raw === "video" || raw === "midi") return raw;
@@ -14645,7 +17051,7 @@ var Clip = class extends Node {
     this.sourceStart = this.prop("source_start");
     this.sourceStop = this.prop("source_stop");
     this.sourceUid = this.prop("source_uid");
-    this.gain = this.writableProp("gain");
+    this.gain = writable(this.prop("gain"), (dB) => this.setGain(dB));
     this.layer = this.prop("layer");
     const mute = this.prop("mute");
     this.muted = derived([mute], () => mute.value === void 0 || mute.value === null ? void 0 : mute.value === true || mute.value === 1);
@@ -14682,7 +17088,17 @@ var Clip = class extends Node {
   sourceStop;
   /** Uid of the source audio file under the session's workspace `audio` folder. */
   sourceUid;
-  /** Clip gain in dB. */
+  /**
+   * Clip gain in dB, the static gain LUNA's Clip Gain edit sets (fact 228). `set(dB)` is that
+   * edit: it selects the clip's range on its playlist, sends LUNA's `separate_and_edit_clips`,
+   * puts the user's selection back, and resolves once LUNA reports the new gain. As in LUNA,
+   * the value is clamped to -144..48 dB, any clip-gain line on the clip is cleared, and it is
+   * one undo step. LUNA edits what plays over that range, so a clip that another clip on its
+   * playlist overlaps is refused with `unavailable`: edit {@link gainControl} for such a clip.
+   * A clip not reached through a playlist rejects with `unavailable` too.
+   *
+   * @example await clip.gain.set(-6);
+   */
   gain;
   /** Stacking layer on its playlist; the higher layer plays where clips overlap. */
   layer;
@@ -14761,7 +17177,7 @@ var Clip = class extends Node {
   /**
    * The clip gain control (fact 228): its `automation` lane is the clip-gain envelope, in dB,
    * with ticks relative to the clip's start, edited with the usual breakpoint verbs. Its value
-   * follows {@link gain}. {@link clipGainAt} evaluates the lane as LUNA does.
+   * is the static gain: {@link gain}'s `set` sets it and clears the lane. {@link clipGainAt} evaluates the lane as LUNA does.
    *
    * @example
    * await clip.gainControl.load();
@@ -14892,14 +17308,14 @@ var Clip = class extends Node {
     const t = musical.timeline;
     const points = /* @__PURE__ */ new Map([[start, sourceStart], [stop, sourceStop]]);
     for (const w of this.warps.markers) if (!points.has(start + w.start)) points.set(start + w.start, w.sourceStart);
-    const line = [...points].map(([tick, ns]) => ({ s: t.seconds(tick), ns })).sort((a, b) => a.s - b.s);
+    const line2 = [...points].map(([tick, ns]) => ({ s: t.seconds(tick), ns })).sort((a, b) => a.s - b.s);
     const at = (tick) => {
       const s = t.seconds(tick);
-      let i = line.findIndex((p) => p.s >= s);
-      if (i === -1) i = line.length - 1;
+      let i = line2.findIndex((p) => p.s >= s);
+      if (i === -1) i = line2.length - 1;
       else if (i === 0) i = 1;
-      const a = line[i - 1];
-      const b = line[i];
+      const a = line2[i - 1];
+      const b = line2[i];
       if (b.s === a.s) return a.ns;
       return Math.round(a.ns + (s - a.s) * (b.ns - a.ns) / (b.s - a.s));
     };
@@ -14960,6 +17376,24 @@ var Clip = class extends Node {
     const pieces = () => ticks.map((t, i) => this.siblingList().items.find((c) => c.start.value === t && c.stop.value === (ticks[i + 1] ?? stop)));
     await settle(() => this.stop.value === ticks[0] && pieces().every((p) => p !== void 0), "split clip", this.settleOptions());
     return [this, ...pieces()];
+  }
+  /**
+   * LUNA's Clip Gain (fact 228). Writing the clip's own `gain` field changes nothing that
+   * plays, so this sends the command LUNA's GUI sends, over the clip's exact range.
+   */
+  async setGain(dB) {
+    const [start, stop] = this.bounds("gain.set");
+    if (typeof dB !== "number" || !Number.isFinite(dB)) throw new UAError("out_of_range", "gain.set(): dB must be a finite number", { path: this.path });
+    const value = Math.min(CLIP_GAIN_MAX_DB2, Math.max(CLIP_GAIN_MIN_DB2, dB));
+    const others = this.siblingList().items.filter((c) => c.id !== this.id && (c.start.value ?? 0) < stop && (c.stop.value ?? 0) > start);
+    if (others.length) {
+      throw new UAError("unavailable", `gain.set(): ${others.length === 1 ? "another clip overlaps" : `${others.length} other clips overlap`} this one on its playlist, and LUNA's Clip Gain would split or change it; set the clip's gainControl instead`, { path: this.path });
+    }
+    await this.keepingSelection(async () => {
+      await this.context.select({ focus: "timeline", startTick: start, stopTick: stop, playlistUids: [this.playlistUid] });
+      await this.contextPost("separate_and_edit_clips", { context_type: CONTEXT_TYPE_MAIN, property: "gain", value: float(value) });
+    });
+    await settle(() => this.gain.value === value, "set clip gain", this.refreshingOptions());
   }
   /**
    * Mute or unmute the clip. One undo step. (LUNA's `mute_clips` toggles a range instead.)
@@ -15397,6 +17831,79 @@ var CompiledClip = class extends Node {
     return landed();
   }
   /**
+   * Copy the part of this segment between `startTick` and `stopTick` to `toTick`, on this
+   * playlist or on another track's: a new clip that plays the same audio, with the clip's
+   * gain, time stretch (warp markers and the stretch of a trimmed clip), length-follows
+   * setting and algorithm, but **no fades**. One undo step. Resolves to the new {@link Clip}
+   * once it is listed with its markers in place.
+   *
+   * The source range comes from {@link Clip.sourceRangeAt}, through the clip's warp markers.
+   * LUNA's copy (`insert_clip` with `clip_uid`) brings every marker but puts them in the wrong
+   * place (fact 275), so the copy's markers are replaced: each marker of the clip strictly
+   * inside the range is set again at the same distance from the copy's start. Exact where the
+   * tempo is the same at both places. Audio and video segments only; others reject with
+   * `unavailable`.
+   *
+   * @example
+   * // Slice bar 3 of what plays on the lane onto another track, at bar 9.
+   * const seg = lane.compiledClips.inOrder().find((s) => s.start.value! <= bar3 && s.stop.value! >= bar4)!;
+   * const slice = await seg.copyRange(bar3, bar4, { trackUid: shuffled.id, toTick: bar9 });
+   */
+  async copyRange(startTick, stopTick, options) {
+    if (this.disposed) throw new UAError("disposed", "the segment is gone", { path: this.path });
+    requireTick(startTick, "startTick");
+    requireTick(stopTick, "stopTick");
+    const toTick = requireTick(options.toTick, "toTick");
+    if (toTick < 0) throw new UAError("out_of_range", "copyRange(): toTick must not be negative", { path: this.path });
+    const segStart = this.start.value;
+    const segStop = this.stop.value;
+    if (segStart === void 0 || segStop === void 0) throw new UAError("unavailable", "copyRange(): the segment's bounds are not loaded yet", { path: this.path });
+    if (!(startTick >= segStart && stopTick <= segStop && startTick < stopTick)) {
+      throw new UAError("out_of_range", `copyRange(): ${startTick}..${stopTick} must be a span inside the segment ${segStart}..${segStop}`, { path: this.path });
+    }
+    const [, , sessionUid, , ownPlaylist] = this.path.split("/");
+    const session = this.client.sessions.member(sessionUid);
+    const clips = session.playlists.member(ownPlaylist).clips;
+    await clips.load();
+    await clips.membersReady();
+    const clip = clips.byId(this.clipUid.value ?? "");
+    if (!clip) throw new UAError("unavailable", "copyRange(): the clip this segment is cut from is not listed", { path: this.path });
+    const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(startTick, stopTick);
+    const clipStart = clip.start.value;
+    const markers = clip.warps.markers.map((w) => ({ at: clipStart + w.start - startTick, sourceStart: w.sourceStart })).filter((w) => w.at > 0 && w.at < stopTick - startTick);
+    const fades = await clip.fadeRows();
+    let playlistUid = options.playlistUid;
+    if (playlistUid === void 0 && options.trackUid !== void 0) {
+      await session.tracks.load();
+      playlistUid = session.tracks.byId(options.trackUid)?.playlistUid.value;
+      if (!playlistUid) throw new UAError("not_found", `copyRange(): no track ${options.trackUid} with a playlist in this session`, { path: this.path });
+    }
+    playlistUid ??= ownPlaylist;
+    const length = stopTick - startTick;
+    const post = (command, payload) => this.wire.post(`/sessions/${sessionUid}/${command}`, { session_uid: sessionUid, ...payload });
+    const copy = await session.transaction("Copy Range", async () => {
+      const made2 = await session.insertClip({ playlistUid, copyOf: clip, startTick: toTick, stopTick: toTick + length, sourceStartNs, sourceStopNs });
+      await post("delete_warp", { clip_uid: made2.id, start: -Number.MAX_SAFE_INTEGER, stop: Number.MAX_SAFE_INTEGER, context_type: "main" });
+      for (const w of markers) await post("set_warp", { clip_uid: made2.id, playlist_uid: playlistUid, start: w.at, source_start: w.sourceStart, context_type: "main" });
+      for (const f of fades) {
+        const edge = f.type === "fade_out" ? toTick + length : toTick;
+        await post("contexts/main/commands/delete_fades", { playlist_uid: [playlistUid], start: edge + f.startOffset, stop: edge + f.stopOffset });
+      }
+      return made2;
+    });
+    const lane = session.playlists.member(playlistUid).clips;
+    await settle(() => lane.byId(copy.id) !== void 0, "copy range", { path: this.path, refresh: () => lane.reload(), flush: () => this.client.store.scheduler.flush() });
+    const made = lane.byId(copy.id);
+    await this.client.store.load(made.path, { children: false, commands: false, flatvalue: true });
+    await made.warps.reload();
+    const want = (m) => markers.some((w) => w.at === m.start && w.sourceStart === m.sourceStart);
+    await settle(() => made.warps.markers.length === markers.length && made.warps.markers.every(want), "copy range markers", { path: made.path, refresh: () => made.warps.reload() });
+    const left = await made.fadeRows();
+    if (left.some((f) => f.type === "fade_in" && !f.contributor)) await made.removeFadeIn();
+    if (left.some((f) => f.type === "fade_out" && !f.contributor)) await made.removeFadeOut();
+    return made;
+  }
+  /**
    * Crossfade from this segment into `next`, the segment that starts where this one stops on
    * the same playlist: butted clips, or overlapping ones where a clip on top begins or ends
    * over another (fact 117). `align` puts the fade across the edit (`center`, the default),
@@ -15803,28 +18310,30 @@ function plannedOrder(rows, moved, anchor) {
   return out;
 }
 
-// src/model/preference-context.ts
+// src/model/global-storage.ts
 var NAME = /^[^/]+$/;
-var PreferenceContext = class {
+var GlobalStorageContext = class {
   /** @internal */
-  constructor(client, name) {
+  constructor(client, name, what = "storage.context()") {
     this.client = client;
     if (typeof name !== "string" || !NAME.test(name)) {
-      throw new UAError("out_of_range", `preferences.context(): "${String(name)}" is not a context name (not empty, no "/")`);
+      throw new UAError("out_of_range", `${what}: "${String(name)}" is not a context name (not empty, no "/")`);
     }
     this.name = name;
   }
   client;
-  /** The `/preferences` context the values live in. */
+  /** The context's name, the `/preferences` context the values live in. */
   name;
   initialised = /* @__PURE__ */ new Set();
+  /** The connection the keys in `initialised` were initialised on. */
+  initialisedOn = -1;
   /**
    * The value stored under `key`, or `undefined` when there is none. LUNA reads a context
-   * from disk only when a preference in it is initialised (fact 232), so this initialises
-   * `key` first; an existing value is kept.
+   * from disk only when a key in it is initialised (fact 232), so this initialises `key`
+   * first; an existing value is kept.
    *
    * @example
-   * const last = await prefs.get<string>('lastPreset');
+   * const last = await store.get<string>('lastPreset');
    */
   async get(key) {
     await this.init(key);
@@ -15833,21 +18342,79 @@ var PreferenceContext = class {
     return value ?? void 0;
   }
   /**
-   * Store `value` (any JSON) under `key`. LUNA writes it to disk at once (fact 232). Store
-   * `null` to clear it; LUNA has no way to remove a preference.
+   * Store `value` (any JSON) under `key`, replacing what was there. LUNA writes it to disk at
+   * once (fact 232). `undefined` and `null` clear it, as {@link remove} does.
    *
    * @example
-   * await prefs.set('lastPreset', preset.uid);
+   * await store.set('lastPreset', preset.uid);
    */
   async set(key, value) {
     await this.init(key);
     await this.client.raw.set(`/preferences/${this.name}/${key}`, value === void 0 ? null : value);
   }
+  /**
+   * Clear `key`, so {@link get} answers `undefined`. LUNA has no way to remove a key, so this
+   * stores `null` (fact 267).
+   *
+   * @example
+   * await store.remove('lastPreset');
+   */
+  remove(key) {
+    return this.set(key, null);
+  }
   async init(key) {
-    if (typeof key !== "string" || !NAME.test(key)) throw new UAError("out_of_range", `preferences: "${String(key)}" is not a preference name`);
+    if (typeof key !== "string" || !NAME.test(key)) throw new UAError("out_of_range", `storage: "${String(key)}" is not a key name (not empty, no "/")`);
+    const connection = this.client.storage.connection;
+    if (this.initialisedOn !== connection) {
+      this.initialised.clear();
+      this.initialisedOn = connection;
+    }
     if (this.initialised.has(key)) return;
     await this.client.raw.post("/preferences/init_preference", { context: this.name, preference: key });
     this.initialised.add(key);
+  }
+};
+var GlobalStorage = class {
+  /** @internal */
+  constructor(client) {
+    this.client = client;
+    let was = client.raw.connected;
+    client.raw.onStatus((now) => {
+      if (now === "connected" && !was) this.connection++;
+      was = now === "connected";
+    });
+  }
+  client;
+  byName = /* @__PURE__ */ new Map();
+  /**
+   * @internal Counts connections: each reconnect may be to a LUNA that restarted, which reads
+   * a context from disk again only once a key in it is initialised (fact 232).
+   */
+  connection = 0;
+  /**
+   * The context `name`: any name that is not empty and has no `/`. Contexts are shared, so
+   * use your Add On's reverse-DNS id, or your id plus a suffix for each kind of data
+   * (`com.example.my-add-on.presets`).
+   *
+   * @example
+   * const store = luna.storage.context('com.example.my-add-on');
+   * const presets = luna.storage.context('com.example.my-add-on.presets');
+   */
+  context(name) {
+    let ctx = this.byName.get(name);
+    if (!ctx) {
+      ctx = new GlobalStorageContext(this.client, name);
+      this.byName.set(name, ctx);
+    }
+    return ctx;
+  }
+};
+
+// src/model/preference-context.ts
+var PreferenceContext = class extends GlobalStorageContext {
+  /** @internal */
+  constructor(client, name) {
+    super(client, name, "preferences.context()");
   }
 };
 
@@ -16325,14 +18892,16 @@ var Preferences = class extends Node {
     this.metronomeSounds = this.prop("metronome_sounds");
   }
   /**
-   * The preferences under context `name`: JSON values kept on this computer across sessions
-   * and launches (fact 232). Contexts are shared and unprotected: any Add On, and LUNA itself,
-   * can read and write any of them, so pick a name nobody else will (such as your Add On's
-   * id) and keep secrets in `luna.secrets` instead.
+   * The preferences under context `name`: the same values as `luna.storage.context(name)`.
+   *
+   * @deprecated Use `luna.storage.context(name)`, which also has `remove(key)`. Values written
+   * either way are the same values (fact 232).
    *
    * @example
+   * // Before
    * const prefs = luna.preferences.context('com.example.my-add-on');
-   * await prefs.set('lastTemplate', template.uid);
+   * // Now
+   * const store = luna.storage.context('com.example.my-add-on');
    */
   context(name) {
     return new PreferenceContext(this.client, name);
@@ -16419,13 +18988,13 @@ var Render = class extends Node {
       return Promise.reject(new UAError(ended.state, `render ${this.name.value ?? this.id} ${ended.state}${ended.error ? `: ${ended.error}` : ""}`, { path: this.path }));
     }
     const watch = this.client.store.watch("/renders", { recursive: true, load: false });
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       let finish = () => void 0;
       const settle2 = () => {
         const s = this.state.value;
         if (s === "completed") {
           finish();
-          resolve11();
+          resolve12();
           return true;
         }
         if (s === "aborted" || s === "failed") {
@@ -16445,7 +19014,7 @@ var Render = class extends Node {
         if (settle2()) return;
         if (!(renders.value ?? []).includes(this.id)) {
           finish();
-          if (this.ended?.state === "completed") return resolve11();
+          if (this.ended?.state === "completed") return resolve12();
           if (this.ended) return reject(new UAError(this.ended.state, `render ${this.name.value ?? this.id} ${this.ended.state}${this.ended.error ? `: ${this.ended.error}` : ""}`, { path: this.path }));
           reject(new UAError("removed", `render ${this.id} was removed before it was seen to finish`, { path: this.path }));
         }
@@ -16521,7 +19090,7 @@ var Job = class extends Node {
     const settledEarly = tracker.ended(this.id);
     if (settledEarly) return outcomeOf(settledEarly);
     const release2 = tracker.acquire();
-    return new Promise((resolve11, reject) => {
+    return new Promise((resolve12, reject) => {
       let finished = false;
       const finish = (job, removed, error) => {
         if (finished) return;
@@ -16530,7 +19099,7 @@ var Job = class extends Node {
         off();
         release2();
         if (error) return reject(error);
-        if (job && isTerminalJobStatus(job.status)) return void outcomeOf(job).then(resolve11, reject);
+        if (job && isTerminalJobStatus(job.status)) return void outcomeOf(job).then(resolve12, reject);
         if (removed) reject(new UAError("removed", `job ${this.id} was removed before it was seen to finish`, { path: this.path }));
       };
       const timer = setTimeout(() => finish(void 0, false, new UAError("timeout", `job ${this.id} did not finish within ${timeoutMs} ms`, { path: this.path })), timeoutMs);
@@ -16698,13 +19267,6 @@ var Track = class extends Channel {
   hasPreamp;
   recordMute;
   /**
-   * The uid of the track preset (or instrument plugin preset) the track was made from or last
-   * had applied, or null (fact 132).
-   */
-  presetUid;
-  /** That preset's name, or null. */
-  presetName;
-  /**
    * Whether Auto Gain can run on this track's input (`supports_auto_gain`, read-only): true for
    * an input on hardware whose preamp LUNA can set. LUNA works it out after the input changes,
    * so it can arrive a moment later (fact 194).
@@ -16738,11 +19300,6 @@ var Track = class extends Channel {
    * label.textContent = track.instrumentDetermined.value ?? '';
    */
   instrumentDetermined;
-  /**
-   * True once the name was set as the user's own (LUNA's rename, or {@link rename}): a track
-   * or instrument preset loaded later keeps it (fact 165). `name.set` leaves it as it is.
-   */
-  nameModified;
   /** @internal */
   constructor(client, path, sessionUid) {
     super(client, path, sessionUid);
@@ -16759,10 +19316,7 @@ var Track = class extends Channel {
     this.playlistUid = this.prop("playlist_uid");
     this.hasPreamp = this.prop("has_preamp");
     this.recordMute = this.prop("record_mute");
-    this.presetUid = this.prop("preset_uid");
-    this.presetName = this.prop("preset_name");
     this.supportsAutoGain = this.prop("supports_auto_gain");
-    this.nameModified = this.prop("name_modified");
     this.midiOutputs = new MidiOutputs(client, path, sessionUid, this.id);
     this.postRecordCommands = this.writableProp("post_record_commands");
     this.instrumentDetermined = this.prop("instrument_determined");
@@ -16770,31 +19324,6 @@ var Track = class extends Channel {
   release() {
     this.midiOutputs.dispose();
     super.release();
-  }
-  /** Track solo (a track-level control, unlike mute which is on the main output). */
-  get solo() {
-    return this.controls.get("solo");
-  }
-  /**
-   * Rename the track as LUNA's own rename does: the write carries request parameter
-   * `name_modified=true`, so LUNA marks the name as the user's and a track or instrument preset
-   * loaded later keeps it (fact 165). `name.set` renames without that mark, and the next
-   * {@link loadPreset} replaces the name. Optimistic like `name.set`; {@link nameModified}
-   * follows on LUNA's push.
-   *
-   * @example
-   * await track.rename('Lead Vocal');
-   * await track.loadPreset(preset); // still 'Lead Vocal'
-   */
-  async rename(name) {
-    this.assertLive();
-    await this.client.store.set(this.path, "name", name, name, { name_modified: "true" });
-    await settle(() => this.name.value === name, "rename", {
-      path: this.path,
-      disposed: () => this.disposed,
-      refresh: () => this.client.store.load(this.path, { children: false, commands: false, flatvalue: true, propfilter: ["name", "name_modified"] }),
-      flush: () => this.client.store.scheduler.flush()
-    });
   }
   /**
    * Apply a preset to this track in one undo step, as LUNA's track header PRESETS > Assign
@@ -16811,44 +19340,26 @@ var Track = class extends Channel {
     const uid = typeof preset === "string" ? preset : preset.uid;
     await this.wire.post("/presets/devices/track/load", { session_uid: this.sessionUid, uid: this.id, preset_uid: uid });
   }
-  /** Delete this track. */
+  /**
+   * Delete this track.
+   *
+   * @example
+   * await track.delete();
+   */
   async delete() {
     await this.wire.post(`/sessions/${this.sessionUid}/delete_tracks`, { session_uid: this.sessionUid, track_uid: [this.id] });
   }
   /**
-   * Duplicate this track in one undo step and resolve to the new {@link Track} once
-   * `session.tracks` lists it with its properties loaded. LUNA copies clips and automation
-   * unless `includeContent` is false (then routing, plugins and I/O only). The copy goes
-   * right after the track or bus `after` names, else right after this track. (LUNA's field is
-   * `before_uid`, but it places the copy after that channel: fact 166.) The SDK names the new
-   * uid up front (`destination_track_uid`), so nothing is found by name.
+   * Duplicate this track; see {@link Channel.duplicate} (fact 166).
    *
    * @example
    * const copy = await track.duplicate({ includeContent: false, after: otherTrack });
-   * copy.name.value; // LUNA's name for the copy
+   * copy.trackType.value; // the same as track's
    */
-  async duplicate(options = {}) {
-    this.assertLive();
-    const uid = newChannelUid();
-    const payload = { session_uid: this.sessionUid, track_uid: [this.id], destination_track_uid: [uid] };
-    if (options.includeContent !== void 0) payload["include_content"] = options.includeContent;
-    if (options.after !== void 0) payload["before_uid"] = typeof options.after === "string" ? options.after : options.after.id;
-    await this.wire.post(`/sessions/${this.sessionUid}/duplicate_tracks`, payload);
-    const tracks = this.client.sessions.items.member(this.sessionUid).tracks;
-    await settle(() => tracks.byId(uid) !== void 0, "duplicate track", {
-      path: `/sessions/${this.sessionUid}/tracks`,
-      ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
-      refresh: () => tracks.reload(),
-      flush: () => this.client.store.scheduler.flush()
-    });
-    await tracks.membersReady();
-    await this.client.settled();
-    return tracks.byId(uid);
+  duplicate(options = {}) {
+    return this.duplicateInto(this.client.sessions.member(this.sessionUid).tracks, "duplicate track", options);
   }
 };
-function newChannelUid() {
-  return globalThis.crypto.randomUUID().replaceAll("-", "");
-}
 function errorProp(source) {
   return derived([source], () => {
     const v = source.value;
@@ -16857,6 +19368,7 @@ function errorProp(source) {
 }
 
 // src/model/transport.ts
+var STOP_SETTLE_TIMEOUT_MS = 1e3;
 var Transport = class extends Node {
   /** @internal */
   constructor(client, sessionPath, musical) {
@@ -16989,11 +19501,52 @@ var Transport = class extends Node {
   play() {
     return this.playing.set(true);
   }
-  stop() {
-    return this.playing.set(false);
+  /**
+   * Stop playback, and resolve once LUNA has finished stopping. A little after a stop (100-200
+   * ms) LUNA writes the play start itself (fact 272): with Settings' "play from stop location"
+   * on, it moves it to where playback stopped. A play start written before that would be
+   * overwritten, so a `playStart.set()` or `play()` sent before LUNA's write would start from
+   * the wrong place. `stop()` therefore waits for that write, at most a second; with the
+   * setting off, LUNA keeps the play start and `stop()` does not wait. Resolves at once when
+   * not playing.
+   *
+   * @example
+   * await t.stop();
+   * await t.playStart.set(8 * Luna.TICKS_PER_BEAT);
+   * await t.play(); // starts from bar 3
+   */
+  async stop() {
+    if (this.playing.value !== true) return this.playing.set(false);
+    await this.stopping(() => this.playing.set(false));
   }
+  /**
+   * @internal Run `stop`, which stops the transport, and wait for LUNA's play start write that
+   * follows a stop (fact 272): at most {@link STOP_SETTLE_TIMEOUT_MS}, and not at all when
+   * "play from stop location" reads off. For a stop {@link stop} does not make itself, such as
+   * the end of a record pass.
+   */
+  async stopping(stop) {
+    const path = `${this.path}/play_start`;
+    let off;
+    let timer;
+    const written = new Promise((resolve12) => {
+      off = this.client.store.onEvent((event) => {
+        if (event.path === path) resolve12();
+      });
+      timer = setTimeout(resolve12, STOP_SETTLE_TIMEOUT_MS);
+    });
+    const moves = this.client.store.load("/preferences", { children: false, commands: false, flatvalue: true, propfilter: ["play_from_stop_location"] }).then(() => this.client.store.cell("/preferences", "play_from_stop_location").value === true).catch(() => void 0);
+    try {
+      await stop();
+      if (await moves !== false) await written;
+    } finally {
+      off?.();
+      if (timer) clearTimeout(timer);
+    }
+  }
+  /** {@link play} when stopped, {@link stop} when playing. */
   toggle() {
-    return this.playing.set(!(this.playing.value ?? false));
+    return this.playing.value === true ? this.stop() : this.play();
   }
   /** Arm and start recording. */
   async record() {
@@ -17092,7 +19645,11 @@ var Transport = class extends Node {
 
 // src/model/session.ts
 var SYSTEM_TRACK_TYPES = /* @__PURE__ */ new Set(["click", "count_in"]);
+var SPLIT_FOLDERS = /* @__PURE__ */ new Set(["playlists", "tracks", "buses"]);
+var SESSION_EXCLUDED_NAMES = ["meters"];
+var READ_CONCURRENCY = 4;
 var RECORD_LOOP_MARGIN_TICKS = TICKS_PER_BEAT * 4;
+var RECORD_STOP_MARGIN_SECONDS = 10;
 var CLIP_PROPS = ["uid", "name", "start", "stop", "source_start", "source_stop", "source_uid", "clip_type", "gain", "bypass", "render_source_uid", "render_state", "midi_source_start"];
 var Session = class extends Node {
   uid;
@@ -17104,11 +19661,27 @@ var Session = class extends Node {
   canUndo;
   canRedo;
   /**
-   * The uid of the newest undo entry, `null` when there is none: it moves when an edit is
-   * recorded and on every undo or redo. A touched control write's entry is recorded about
-   * 100 ms after the write resolves (fact 251).
+   * The uid of the current undo entry, the one the next undo would undo: it moves to a new
+   * entry when an edit is recorded, and back and forth on every undo or redo. `null` with no
+   * entry to undo. A touched control write's entry is recorded about 100 ms after the write
+   * resolves (fact 251). Read-only: LUNA refuses a write (fact 281); use {@link undoTo}.
    */
   undoUid;
+  /**
+   * The undo history, origin first in rowid order: the applied entries and those an undo
+   * left to redo, each with its {@link UndoEntry.state} (fact 281). Entries from every client
+   * appear. `await session.undoHistory.load()` before the first read.
+   *
+   * @example
+   * await session.undoHistory.load();
+   * session.undoHistory.items.map((e) => `${e.state.value === 'current' ? '>' : ' '} ${e.name.value}`);
+   */
+  get undoHistory() {
+    this.undoCollection ??= new Collection(this.client, `${this.path}/undo_queues`, (p) => new UndoEntry(this.client, p, this.currentUndoRowid), { levels: 2, commands: false, flatvalue: true });
+    return this.undoCollection;
+  }
+  undoCollection;
+  currentUndoRowid;
   changeCount;
   /**
    * The session's solo mode, writable (fact 157). LUNA refuses any value but the two
@@ -17168,7 +19741,7 @@ var Session = class extends Node {
    * const muteFocused = async () => {
    *   const channel = session.focusedChannel.value;
    *   if (!channel) return; // nothing focused: do nothing rather than guess
-   *   await channel.mute.set(!channel.mute.value);
+   *   await channel.mute.toggle(); // or channel.mute.real.set(true) for an explicit state
    * };
    * session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));
    */
@@ -17189,6 +19762,7 @@ var Session = class extends Node {
     this.canUndo = this.prop("can_undo");
     this.canRedo = this.prop("can_redo");
     this.undoUid = this.prop("undo_uid");
+    this.currentUndoRowid = currentUndoRowid(() => this.undoHistory, this.undoUid);
     this.changeCount = this.prop("change_count");
     this.soloMode = this.writableProp("solo_mode");
     this.tempoEstablished = this.prop("tempo_established");
@@ -17237,12 +19811,46 @@ var Session = class extends Node {
    * Idempotent; resolves when the initial state is in the cells.
    */
   ready() {
-    if (!this.readyPromise) {
-      const watch = this.client.store.watch(this.path, { recursive: true, load: { flatvalue: true, commands: false } });
-      this.watchRelease = watch.release;
-      this.readyPromise = watch.ready.then(() => Promise.all([this.tracks.load(), this.buses.load(), this.playlists.load(), this.musical.ready(), this.markers.load(), this.contexts.load(), this.recordTakes.load(), this.client.gui.watchPluginWindows()])).then(() => void 0);
-    }
+    this.readyPromise ??= this.startReady();
     return this.readyPromise;
+  }
+  startReady() {
+    const watch = this.client.store.watch(this.path, { recursive: true, excludedNames: SESSION_EXCLUDED_NAMES, load: false });
+    this.watchRelease = watch.release;
+    const ready = this.loadTree().then(() => Promise.all([this.tracks.load(), this.buses.load(), this.playlists.load(), this.musical.ready(), this.markers.load(), this.contexts.load(), this.recordTakes.load(), this.client.gui.watchPluginWindows()])).then(() => void 0);
+    return forgetOnFailure(ready, (failed) => {
+      if (this.readyPromise !== failed) return;
+      watch.release();
+      if (this.watchRelease === watch.release) this.watchRelease = void 0;
+      this.readyPromise = void 0;
+    });
+  }
+  /**
+   * Read the whole session subtree as {@link ready} needs it, a piece at a time: the session
+   * node with its folder names, then each folder, with the folders that grow with the
+   * session ({@link SPLIT_FOLDERS}) read one member at a time. At most
+   * {@link READ_CONCURRENCY} reads are in flight, so LUNA's main thread is free between them.
+   */
+  async loadTree() {
+    const store = this.client.store;
+    const opts = { flatvalue: true, commands: false };
+    await store.load(this.path, { ...opts, levels: 1 });
+    const folders = store.children(this.path).value ?? [];
+    const memberReads = [];
+    await inPool(folders, READ_CONCURRENCY, async (folder) => {
+      const path = `${this.path}/${folder}`;
+      if (!SPLIT_FOLDERS.has(folder)) {
+        await store.load(path, { ...opts, recursive: true });
+        return;
+      }
+      await store.load(path, { ...opts, levels: 1 });
+      for (const name of store.children(path).value ?? []) memberReads.push(`${path}/${name}`);
+    });
+    await inPool(memberReads, READ_CONCURRENCY, async (path) => {
+      await store.load(path, { ...opts, recursive: true });
+      const { node, name } = splitPath(path);
+      if (!(store.children(node).value ?? []).includes(name)) store.forget(path);
+    });
   }
   /**
    * Source audio files of this session, under `/workspace/sessions/<package uid>/audio`.
@@ -17367,6 +19975,30 @@ var Session = class extends Node {
     return this.buses.items.find((b) => b.isMaster);
   }
   /**
+   * LUNA's click (metronome) track, once tracks are loaded: the system track with
+   * `trackType` `'click'`. `undefined` before then. Its outputs are the click's main and
+   * cue sends.
+   *
+   * @example
+   * await session.tracks.load();
+   * const click = session.clickTrack;
+   * label.textContent = click ? `${click.name.value}: ${click.outputs.items.length} outputs` : 'No click track';
+   */
+  get clickTrack() {
+    return this.tracks.items.find((t) => t.trackType.value === "click");
+  }
+  /**
+   * LUNA's count-in track, once tracks are loaded: the system track with `trackType`
+   * `'count_in'`. `undefined` before then.
+   *
+   * @example
+   * await session.tracks.load();
+   * label.textContent = session.countInTrack?.name.value ?? '';
+   */
+  get countInTrack() {
+    return this.tracks.items.find((t) => t.trackType.value === "count_in");
+  }
+  /**
    * Every track and bus in LUNA's order (fact 137): one `order` runs 1..N across both, each
    * folder followed at once by everything inside it. This includes LUNA's system tracks
    * (click, count-in) and buses (master, cues); filter on `trackType` and `busType` for what
@@ -17411,7 +20043,7 @@ var Session = class extends Node {
    * // A track and its clip as one undo entry.
    * await session.transaction('Add loop', async () => {
    *   const [track] = await session.newTrack({ name: 'Loop', stemFormat: 'stereo' });
-   *   await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+   *   await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
    * });
    */
   async newTrack(options = {}) {
@@ -17650,6 +20282,44 @@ var Session = class extends Node {
   redo(count = 1) {
     return this.undoOrRedo("redo", count);
   }
+  /**
+   * Undo or redo until `uid` is the current entry, in one `undo` or `redo` command, as clicking
+   * a line of LUNA's undo history does (fact 281). Loads {@link undoHistory} if needed. Resolves
+   * once {@link undoUid} is `uid` and LUNA has pushed what changed; nothing is sent when it
+   * already is. Rejects with `not_found` for a uid not in the history, and with `undo_stopped`
+   * (naming the entry LUNA stopped on) when LUNA ends elsewhere.
+   *
+   * @example
+   * await session.undoHistory.load();
+   * const steps = session.undoHistory.items;
+   * await session.undoTo(steps[steps.length - 3]!.id);   // two steps back, in one command
+   */
+  async undoTo(uid) {
+    await this.ready();
+    const history = this.undoHistory;
+    await history.load();
+    await history.membersReady();
+    await undoEntriesRecorded(this.client, this.uid);
+    const where = { path: `${this.path}/undo_queues` };
+    const target = history.byId(uid);
+    if (!target || target.rowid.value === void 0) throw new UAError("not_found", `undoTo(): no undo entry ${uid} in this session`, where);
+    if (this.undoUid.value === void 0) throw new UAError("unavailable", "undoTo(): LUNA has not reported the session's undo_uid", { path: this.path });
+    const at = (u) => history.byId(u ?? UNDO_ORIGIN_UID);
+    const current = at(this.undoUid.value)?.rowid.value;
+    if (current === void 0) throw new UAError("not_found", `undoTo(): the current undo entry ${String(this.undoUid.value)} is not in the history`, where);
+    const goal = target.rowid.value;
+    if (goal === current) return;
+    const lo = Math.min(goal, current);
+    const hi = Math.max(goal, current);
+    const steps = history.items.filter((e) => (e.rowid.value ?? -1) > lo && (e.rowid.value ?? -1) <= hi).length;
+    const reply = await this.undoOrRedo(goal < current ? "undo" : "redo", steps);
+    const landed = reply?.uid;
+    if (landed !== uid && !(landed === void 0 && (this.undoUid.value ?? UNDO_ORIGIN_UID) === uid)) {
+      const name = landed === void 0 ? void 0 : at(landed)?.name.value;
+      throw new UAError("undo_stopped", `undoTo(): LUNA stopped on ${name ? `"${name}" (${landed})` : String(landed ?? this.undoUid.value)}, not ${uid}`, { path: this.path });
+    }
+    await settle(() => (this.undoUid.value ?? UNDO_ORIGIN_UID) === uid, "undoTo()", { path: this.path, disposed: () => this.disposed });
+  }
   async undoOrRedo(command, count) {
     await undoEntriesRecorded(this.client, this.uid);
     const follow = this.undoUid.value !== void 0 && !this.transactionMode;
@@ -17701,22 +20371,22 @@ var Session = class extends Node {
     const payload = { session_uid: this.uid, name, is_continuous: continuous };
     if (continuous) payload["sends_undo_notifications"] = true;
     await this.post("begin_transaction", payload);
-    const open = this.client.openTransactions;
-    open.set(this.uid, continuous ? "continuous" : "batch");
+    const open2 = this.client.openTransactions;
+    open2.set(this.uid, continuous ? "continuous" : "batch");
     const page = globalThis;
     const onPageHide = () => {
-      if (open.get(this.uid) === void 0) return;
-      open.delete(this.uid);
+      if (open2.get(this.uid) === void 0) return;
+      open2.delete(this.uid);
       this.post("abort_transaction", { session_uid: this.uid }).catch(() => void 0);
     };
     page.addEventListener?.("pagehide", onPageHide);
     try {
       const result = await fn();
-      open.delete(this.uid);
+      open2.delete(this.uid);
       await this.post("commit_transaction", { session_uid: this.uid });
       return result;
     } catch (err) {
-      open.delete(this.uid);
+      open2.delete(this.uid);
       await this.post("abort_transaction", { session_uid: this.uid }).catch(() => void 0);
       throw err;
     } finally {
@@ -17813,16 +20483,23 @@ var Session = class extends Node {
    * nanoseconds (fact 16).
    *
    * `sourceUid` is required for every clip type, MIDI included: LUNA answers
-   * `uasrv.invalid_property` without one (fact 112). To start a MIDI clip of your own, write
+   * `uasrv.invalid_property` without one (fact 112). An audio or video clip also needs the part
+   * of its source it plays: `sourceStopNs` (and `sourceStartNs` when not 0), nanoseconds into
+   * the file, `source.length.value` for all of it. LUNA would store a missing span as 0..0, a
+   * clip that plays but never draws its waveform, so the SDK rejects the call with
+   * `out_of_range` before sending it (fact 264). To start a MIDI clip of your own, write
    * its notes with {@link Playlist.createNotes}, which makes the clip. With `copyOf` the new
    * clip is a copy of another (its gain, fades, warps and MIDI), and the source, its offsets
    * and the name default to that clip's (fact 135).
    *
    * Inside a batch {@link transaction} this resolves at once to the clip with its `id` set
    * and its props `undefined` until the commit, as {@link newTrack} does.
+   * For a track made in that same batch, give `playlistUid` or make the track before the batch:
+   * otherwise the SDK asks LUNA for the clip's playlist with `get_clip_info`, which can hang
+   * LUNA 3.1.2 and earlier until it is force quit (fact 258).
    *
    * @example
-   * const clip = await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+   * const clip = await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: source.length.value! });
    * clip.start.value; // 0
    *
    * @example
@@ -17835,9 +20512,18 @@ var Session = class extends Node {
     const payload = { session_uid: this.uid, source_uid: sourceUid ?? "", start: options.startTick, stop: options.stopTick };
     if (options.trackUid !== void 0) payload["track_uid"] = options.trackUid;
     if (options.playlistUid !== void 0) payload["playlist_uid"] = options.playlistUid;
-    const sourceStart = options.sourceStartNs ?? copy?.sourceStart.value;
+    let sourceStart = options.sourceStartNs ?? copy?.sourceStart.value;
     const sourceStop = options.sourceStopNs ?? copy?.sourceStop.value;
     const name = options.name ?? copy?.name.value;
+    const kind = copy ? copy.clipType.value : options.clipType ?? "audio";
+    if (kind !== "midi" && sourceUid) {
+      sourceStart ??= 0;
+      const where = { path: `${this.path}/insert_clip` };
+      const fix = "give sourceStopNs (and sourceStartNs if not 0), in nanoseconds: the whole file is sourceStartNs: 0, sourceStopNs: source.length.value";
+      if (sourceStop === void 0) throw new UAError("out_of_range", `insertClip(): no source span; ${fix}`, where);
+      if (!Number.isFinite(sourceStart) || sourceStart < 0) throw new UAError("out_of_range", `insertClip(): sourceStartNs must be 0 or more; ${fix}`, where);
+      if (!Number.isFinite(sourceStop) || sourceStop <= sourceStart) throw new UAError("out_of_range", `insertClip(): sourceStopNs must be after sourceStartNs; ${fix}`, where);
+    }
     if (sourceStart !== void 0) payload["source_start"] = sourceStart;
     if (sourceStop !== void 0) payload["source_stop"] = sourceStop;
     if (name !== void 0) payload["name"] = name;
@@ -18071,7 +20757,7 @@ var Session = class extends Node {
    *   bytes: fileInput.files[0],
    *   onProgress: (sent, total) => (bar.value = sent / total),
    * });
-   * await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+   * await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value! });
    */
   async uploadFile(options) {
     await this.ready();
@@ -18211,6 +20897,34 @@ var Session = class extends Node {
     }
   }
   /**
+   * Render `track` (a track or bus) from `startTick` to `stopTick` into a new audio source in
+   * this session, and resolve to it once the render has finished and the workspace lists it
+   * (fact 274). The source is the range's length; no track or clip is made, so pass its `id`
+   * to {@link insertClip} to place it. A wrapper of {@link bounce}: the timeline selection is
+   * set for the render and put back after. A render that is aborted or fails rejects as
+   * `render.done()` does.
+   *
+   * @example
+   * const B = Luna.TICKS_PER_BEAT;
+   * const source = await session.bounceRange({ track: vocal, startTick: 4 * B, stopTick: 12 * B, name: 'Vocal bars 2-3' });
+   * await session.insertClip({ trackUid: copy.id, sourceUid: source.id, startTick: 0, stopTick: 8 * B, sourceStopNs: source.length.value! });
+   */
+  async bounceRange(options) {
+    requireTick(options.startTick, "startTick");
+    requireTick(options.stopTick, "stopTick");
+    if (!(options.stopTick > options.startTick)) throw new UAError("out_of_range", `bounceRange(): stopTick ${options.stopTick} is not after startTick ${options.startTick}`, { path: this.path });
+    const channelUid = typeof options.track === "string" ? options.track : options.track.id;
+    await this.loadSources();
+    const bounceOptions = { channelUids: [channelUid], name: options.name ?? "Bounce", range: { startTick: options.startTick, stopTick: options.stopTick } };
+    if (options.recordPoint !== void 0) bounceOptions.recordPoint = options.recordPoint;
+    if (options.realTime !== void 0) bounceOptions.realTime = options.realTime;
+    const { render, fileUids } = await this.bounce(bounceOptions);
+    await render.done();
+    const source = await this.listedSource(fileUids[0], options.timeoutMs ?? 3e4);
+    if (source.length.value === void 0) await source.reload({ children: false, commands: false, flatvalue: true });
+    return source;
+  }
+  /**
    * LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
    * 320 kbit/s VBR), into the package's `Exported Files` folder, named
    * `<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
@@ -18297,7 +21011,9 @@ var Session = class extends Node {
    *
    * LUNA punches in only when the punch point lies inside `loop_start..loop_stop`, looping on
    * or not; outside it the transport rolls, the count-in completes and nothing is captured.
-   * The marks are therefore widened around the punch and put back afterwards.
+   * It also stops capturing at `loop_stop` (fact 271). The marks are therefore widened from the
+   * punch to past the longest take the pass can make (`seconds`, capped by `maxSeconds`, at the
+   * session's tempo), and put back once the transport has stopped.
    *
    * The capture is always stopped and the track disarmed, even on error.
    *
@@ -18330,26 +21046,35 @@ var Session = class extends Node {
     await this.client.store.load(this.path, { children: false, commands: false, propfilter: ["play_start", "loop_start", "loop_stop"] });
     const punchAt = options.startTick ?? this.transport.playStart.value ?? 0;
     const loopWas = { start: this.transport.loopStart.value, stop: this.transport.loopStop.value };
+    const maxSeconds = options.maxSeconds ?? 600;
+    const takeEnd = this.tickAfterSeconds(punchAt, Math.min(options.seconds ?? maxSeconds, maxSeconds) + RECORD_STOP_MARGIN_SECONDS);
     let widened = false;
-    if (loopWas.start !== void 0 && loopWas.stop !== void 0 && !(punchAt >= loopWas.start && punchAt < loopWas.stop)) {
-      await this.transport.setLoop(Math.min(loopWas.start, punchAt), Math.max(loopWas.stop, punchAt + RECORD_LOOP_MARGIN_TICKS));
+    if (loopWas.start !== void 0 && loopWas.stop !== void 0 && !(punchAt >= loopWas.start && takeEnd <= loopWas.stop)) {
+      await this.transport.setLoop(Math.min(loopWas.start, punchAt), Math.max(loopWas.stop, takeEnd));
       widened = true;
     }
     const before = new Set(lane.clips.items.map((c) => c.id));
+    let rolled = false;
     try {
       await this.transport.recordEnabled.set(true);
+      rolled = true;
       await settle(() => this.transport.punchedIn.value === true, "punch in", {
         path: this.path,
         timeoutMs: 3e4,
         refresh: () => this.client.store.load(this.path, { children: false, commands: false, propfilter: ["punched_in", "counting_in", "playing"] }),
         flush: () => this.client.store.scheduler.flush()
       });
-      await captureWindow(options.seconds, options.maxSeconds ?? 600, options.signal);
+      await captureWindow(options.seconds, maxSeconds, options.signal);
     } finally {
-      await this.transport.recordEnabled.set(false).catch(() => {
+      const stop = async () => {
+        await this.transport.recordEnabled.set(false).catch(() => {
+        });
+        await this.transport.playing.set(false).catch(() => {
+        });
+      };
+      if (rolled) await this.transport.stopping(stop).catch(() => {
       });
-      await this.transport.playing.set(false).catch(() => {
-      });
+      else await stop();
       await track.recordEnabled.set(false).catch(() => {
       });
       await this.client.store.load(track.path, { children: false, commands: false, propfilter: ["record_enabled", "record_mute", "input_monitor", "input_monitor_state"] }).catch(() => {
@@ -18380,6 +21105,15 @@ var Session = class extends Node {
     if (sourceUid) await this.listedSource(sourceUid, 8e3).catch(() => void 0);
     return take;
   }
+  /**
+   * The tick `seconds` after `tick` at the session's tempo. Before the tempo map is loaded, a
+   * fast 999 BPM, so a span measured with it is never too short.
+   */
+  tickAfterSeconds(tick, seconds) {
+    const timeline = this.musical.timeline;
+    if (timeline.tempoLoaded) return Math.ceil(timeline.tickAtSeconds(timeline.seconds(tick) + seconds));
+    return tick + secondsToTicks(seconds, 999);
+  }
   /** Close this session. */
   close() {
     return this.wire.post("/sessions/close_session", { session_uid: this.uid });
@@ -18394,6 +21128,7 @@ var Session = class extends Node {
     this.groups.dispose();
     this.storage.dispose();
     this.contexts.dispose();
+    this.undoCollection?.dispose();
     this.recordTakes.dispose();
     this.sourcesCollection?.dispose();
     this.sourcesRelease?.();
@@ -18406,14 +21141,21 @@ var Session = class extends Node {
     this.client.store.forget(this.path);
   }
 };
+async function inPool(items, limit, fn) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await fn(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
 function captureWindow(seconds, maxSeconds, signal) {
   const deadline = Date.now() + Math.min(seconds ?? maxSeconds, maxSeconds) * 1e3;
-  return new Promise((resolve11) => {
+  return new Promise((resolve12) => {
     let timer;
     const finish = () => {
       if (timer) clearInterval(timer);
       signal?.removeEventListener("abort", finish);
-      resolve11();
+      resolve12();
     };
     if (signal?.aborted) return finish();
     signal?.addEventListener("abort", finish, { once: true });
@@ -18462,9 +21204,12 @@ function newSessionUid() {
   });
   return uuid.replaceAll("-", "");
 }
+var LEGACY_ITEMS_MEMBERS = ["byId", "member", "onChange", "onAnyChange", "load", "reload", "watch", "membersReady"];
 var Sessions = class extends Node {
-  /** Open sessions. */
-  items;
+  /** The open sessions' Collection. */
+  list;
+  /** {@link items} for the list it was made from, so the array stays the same until the list changes. */
+  itemsCache;
   /**
    * Uid of the focused session, writable; `null` when no session is open (LUNA reports 32
    * zeros then, fact 245).
@@ -18473,19 +21218,91 @@ var Sessions = class extends Node {
   /** The focused Session object, when it is among the open ones. */
   focused;
   readyPromise;
+  /** True once {@link ready} has resolved: before it, the list and focus are not read yet. */
+  isReady = false;
+  warnedNotReady = false;
   /** @internal */
   constructor(client) {
     super(client, "/sessions");
-    this.items = new Collection(client, "/sessions", (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
+    this.list = new Collection(client, "/sessions", (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
     const rawFocus = this.writableProp("focused_session");
     this.focusedUid = writable(
       derived([rawFocus], () => rawFocus.value === NO_SESSION_UID ? null : rawFocus.value),
       (uid) => rawFocus.set(uid)
     );
-    this.focused = derived([this.focusedUid, this.items], () => {
+    this.focused = derived([this.focusedUid, this.list], () => {
       const uid = this.focusedUid.value;
-      return uid ? this.items.byId(uid) : void 0;
+      return uid ? this.list.byId(uid) : void 0;
     });
+  }
+  /**
+   * The open sessions, in LUNA's order. Read after {@link ready}.
+   *
+   * @example
+   * luna.sessions.items.map((s) => s.name.value);
+   */
+  get items() {
+    const from = this.list.items;
+    if (this.itemsCache?.from === from) return this.itemsCache.items;
+    const items = [...from];
+    const list = this.list;
+    const extra = {
+      items: { get: () => list.items },
+      value: { get: () => list.items }
+    };
+    for (const name of LEGACY_ITEMS_MEMBERS) {
+      const fn = list[name];
+      extra[name] = { value: (...args) => fn.apply(list, args) };
+    }
+    Object.defineProperties(items, extra);
+    Object.freeze(items);
+    const result = items;
+    this.itemsCache = { from, items: result };
+    return result;
+  }
+  /** The open sessions, as {@link items}: what makes `luna.sessions` a `Luna.List`. */
+  get value() {
+    return this.list.items;
+  }
+  /**
+   * The open session with uid `id`, or `undefined`.
+   *
+   * @example
+   * const s = luna.sessions.byId(uid);
+   */
+  byId(id) {
+    return this.list.byId(id);
+  }
+  /** The Session for uid `id`, made now if LUNA has not listed it yet (see `Collection.member`). */
+  member(id) {
+    return this.list.member(id);
+  }
+  /**
+   * Called when a session opens or closes.
+   *
+   * @example
+   * luna.sessions.onChange(() => render(luna.sessions.items));
+   */
+  onChange(listener) {
+    return this.list.onChange(listener);
+  }
+  /**
+   * Called when a session opens or closes, or when any of the named props of an open session
+   * changes (see `Collection.onAnyChange`).
+   *
+   * @example
+   * luna.sessions.onAnyChange(() => render(luna.sessions.items), { props: ['name'] });
+   */
+  onAnyChange(listener, options = {}) {
+    return this.list.onAnyChange(listener, options);
+  }
+  /** Resolves once every open session's own properties have been read. */
+  membersReady() {
+    return this.list.membersReady();
+  }
+  /** Read the list of open sessions again, ignoring what {@link ready} read. */
+  reloadList() {
+    return this.list.reload();
   }
   /**
    * Subscribe to `/sessions` and load the list, with each open session's own properties
@@ -18495,13 +21312,19 @@ var Sessions = class extends Node {
   ready() {
     if (!this.readyPromise) {
       const watch = this.client.store.watch("/sessions", { load: { flatvalue: true, commands: false } });
-      this.readyPromise = watch.ready.then(async () => {
-        this.items.refresh();
-        await Promise.all(this.items.items.map((s) => this.readHeader(s)));
-        this.items.onChange(() => {
-          for (const s of this.items.items) void this.readHeader(s);
+      const ready = watch.ready.then(async () => {
+        this.list.refresh();
+        await Promise.all(this.list.items.map((s) => this.readHeader(s)));
+        this.list.onChange(() => {
+          for (const s of this.list.items) void this.readHeader(s);
           this.refreshFocus();
         });
+        this.isReady = true;
+      });
+      this.readyPromise = forgetOnFailure(ready, (failed) => {
+        if (this.readyPromise !== failed) return;
+        watch.release();
+        this.readyPromise = void 0;
       });
     }
     return this.readyPromise;
@@ -18513,7 +21336,7 @@ var Sessions = class extends Node {
    */
   refreshFocus() {
     const uid = this.focusedUid.value;
-    if (!uid || this.items.byId(uid)) return;
+    if (!uid || this.list.byId(uid)) return;
     void this.client.store.load(`${this.path}/focused_session`).catch(() => void 0);
   }
   headers = /* @__PURE__ */ new WeakSet();
@@ -18542,7 +21365,7 @@ var Sessions = class extends Node {
   byPackageUid(packageUid) {
     const want = normalizePackageUid(packageUid);
     if (!want) return void 0;
-    return this.items.items.find((s) => normalizePackageUid(s.sessionPackageUid.value) === want);
+    return this.list.items.find((s) => normalizePackageUid(s.sessionPackageUid.value) === want);
   }
   /**
    * Switch to the session of a package if it is open, else open it: the "open this" of a
@@ -18553,14 +21376,30 @@ var Sessions = class extends Node {
    */
   async openOrFocus(packageUid, timeoutMs) {
     await this.ready();
-    const open = this.byPackageUid(packageUid);
-    if (!open) return this.open(packageUid, timeoutMs);
-    if (this.focusedUid.value !== open.uid) await this.focusedUid.set(open.uid);
-    return open;
+    const open2 = this.byPackageUid(packageUid);
+    if (!open2) return this.open(packageUid, timeoutMs);
+    if (this.focusedUid.value !== open2.uid) await this.focusedUid.set(open2.uid);
+    return open2;
   }
-  /** The focused session or, failing that, the first open one. Not yet `ready()`. */
+  /**
+   * The focused session or, failing that, the first open one; `undefined` when no session is
+   * open. Call it after `await luna.sessions.ready()`: before that the list is not read, so it
+   * reads `undefined` even with a session open, and warns once through `connect()`'s `log`. `focused`
+   * and `items` read empty before `ready()` too, without a warning. `await luna.session()`
+   * does both steps and rejects with `Luna.NoSessionOpen` when none is open.
+   *
+   * @example
+   * await luna.sessions.ready();
+   * const session = luna.sessions.current();
+   * if (!session) console.log('no session open');
+   */
   current() {
-    return this.focused.value ?? this.items.items[0];
+    const session = this.focused.value ?? this.list.items[0];
+    if (!session && !this.isReady && !this.warnedNotReady) {
+      this.warnedNotReady = true;
+      this.client.log("warn", "luna.sessions.current() was called before luna.sessions.ready() resolved, so it reads undefined even if a session is open. Call await luna.sessions.ready() first, or use await luna.session().");
+    }
+    return session;
   }
   /**
    * Create a new session, load it and wait until the engine reports it loaded.
@@ -18585,6 +21424,16 @@ var Sessions = class extends Node {
     const uid = reply?.session_uid;
     if (!uid) throw new Error("new_session did not return a session_uid");
     return this.loadSession(uid, options.timeoutMs);
+  }
+  /**
+   * @hidden Delete a session package: LUNA closes its open sessions, moves its folder to the
+   * trash and drops it from the workspace (fact 278). LUNA refuses one that is playing.
+   *
+   * @example
+   * await luna.sessions.deletePackage('7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
+   */
+  async deletePackage(sessionPackageUid) {
+    await this.post("delete_session", { session_package_uid: sessionPackageUid.replaceAll("-", "") });
   }
   /** Open an existing session package by its uid (see `/workspace/sessions`). */
   async open(sessionPackageUid, timeoutMs) {
@@ -18620,10 +21469,10 @@ var Sessions = class extends Node {
     await this.post("load_session", { session_uid: uid });
     await this.ready();
     await this.client.store.load("/sessions", { flatvalue: true, commands: false });
-    const session = this.items.byId(uid) ?? new Session(this.client, uid);
+    const session = this.list.byId(uid) ?? new Session(this.client, uid);
     await session.ready();
     if (session.loaded.value !== true) {
-      await new Promise((resolve11, reject) => {
+      await new Promise((resolve12, reject) => {
         const timer = setTimeout(() => {
           unsub();
           reject(new RequestTimeout("load_session", session.path, timeoutMs));
@@ -18632,7 +21481,7 @@ var Sessions = class extends Node {
           if (session.loaded.value === true) {
             clearTimeout(timer);
             unsub();
-            resolve11();
+            resolve12();
           }
         });
         void this.client.store.load(`${session.path}/loaded`).catch(() => void 0);
@@ -19175,7 +22024,7 @@ var PresetSelectionBase = class {
    */
   settled() {
     if (this.idle) return this.client.store.scheduler.settled();
-    return new Promise((resolve11) => this.waiters.push(resolve11)).then(() => this.client.store.scheduler.settled());
+    return new Promise((resolve12) => this.waiters.push(resolve12)).then(() => this.client.store.scheduler.settled());
   }
   /** Stop following and drop pending requests. */
   dispose() {
@@ -19387,7 +22236,7 @@ function addressable(pluginId) {
 }
 function within(work, fallback) {
   let timer;
-  const late = new Promise((resolve11) => timer = setTimeout(() => resolve11(fallback), TAG_GROUP_WAIT_MS));
+  const late = new Promise((resolve12) => timer = setTimeout(() => resolve12(fallback), TAG_GROUP_WAIT_MS));
   return Promise.race([work.catch(() => fallback), late]).finally(() => clearTimeout(timer));
 }
 function presetOwner(row, pluginId, deviceTypeId) {
@@ -19423,6 +22272,87 @@ function rowsFrom2(results) {
     rows.push(row);
   }
   return rows;
+}
+
+// src/engine/media-file.ts
+var MEDIA_TYPES = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  ogv: "video/ogg",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  aif: "audio/aiff",
+  aiff: "audio/aiff",
+  mp3: "audio/mpeg",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  mid: "audio/midi",
+  midi: "audio/midi"
+};
+var ascii = (bytes, at, text) => [...text].every((c, i) => bytes[at + i] === c.charCodeAt(0));
+function hasMediaSignature(ext, head) {
+  switch (ext) {
+    case "mp4":
+    case "m4v":
+    case "mov":
+    case "m4a":
+      return ["ftyp", "moov", "mdat", "wide", "free", "skip", "pnot"].some((t) => ascii(head, 4, t));
+    case "webm":
+      return head[0] === 26 && head[1] === 69 && head[2] === 223 && head[3] === 163;
+    case "ogv":
+    case "ogg":
+    case "oga":
+    case "opus":
+      return ascii(head, 0, "OggS");
+    case "wav":
+      return (ascii(head, 0, "RIFF") || ascii(head, 0, "RF64")) && ascii(head, 8, "WAVE");
+    case "aif":
+    case "aiff":
+      return ascii(head, 0, "FORM") && (ascii(head, 8, "AIFF") || ascii(head, 8, "AIFC"));
+    case "mp3":
+      return ascii(head, 0, "ID3") || head[0] === 255 && ((head[1] ?? 0) & 224) === 224;
+    case "flac":
+      return ascii(head, 0, "fLaC");
+    case "mid":
+    case "midi":
+      return ascii(head, 0, "MThd");
+    default:
+      return false;
+  }
+}
+var served = /* @__PURE__ */ new Map();
+function serveWasmMediaFile(fs, addOnId, path) {
+  const fail = (code, why) => new UAError(code, `serve_media_file: ${why}`, { cmd: "post", path: "/gui/serve_media_file" });
+  if (addOnId === void 0 || addOnId === null || path === void 0 || path === null) throw fail("uasrv.missing_field", "add_on_id and path are required");
+  if (typeof addOnId !== "string" || typeof path !== "string") throw fail("uasrv.invalid_type", "add_on_id and path must be strings");
+  if (!path.startsWith("/")) throw fail("uasrv.invalid_value", "path must be absolute");
+  if (!fs) throw fail("uasrv.filesystem_error", "this wasm engine does not expose its file system");
+  let mode;
+  try {
+    mode = fs.stat(path).mode;
+  } catch {
+    throw fail("uasrv.filesystem_error", "no file at path");
+  }
+  if (fs.isDir(mode) || !fs.isFile(mode)) throw fail("uasrv.invalid_value", "path is not a file");
+  const ext = /\.([^./]+)$/.exec(path)?.[1]?.toLowerCase() ?? "";
+  const type2 = MEDIA_TYPES[ext];
+  if (!type2) throw fail("uasrv.invalid_value", "not an audio, video or MIDI file");
+  let bytes;
+  try {
+    bytes = fs.readFile(path, { encoding: "binary" });
+  } catch {
+    throw fail("uasrv.filesystem_error", "the file could not be read");
+  }
+  if (!hasMediaSignature(ext, bytes.subarray(0, 12))) throw fail("uasrv.invalid_value", "not an audio, video or MIDI file");
+  const previous = served.get(path);
+  if (previous) URL.revokeObjectURL(previous);
+  const url = URL.createObjectURL(new Blob([bytes.slice()], { type: type2 }));
+  served.set(path, url);
+  return url;
 }
 
 // src/model/presence.ts
@@ -19498,7 +22428,7 @@ var AddOn = class extends Node {
   icon;
   /** The manifest's `floating`: `true` unless it says `false`. Meaningful for `'window'` only. */
   floating;
-  /** The manifest's `show_with_session`: `false` unless it says `true`. Meaningful for `'window'` only. */
+  /** The manifest's `show_with_session`: `false` unless it says `true`. Meaningful for `'window'` only (a `'page'` always goes with the open session). */
   showWithSession;
   /**
    * The manifest's `fixed_size`: `false` unless it says `true`. Meaningful for `'window'` only.
@@ -19591,10 +22521,12 @@ var AddOn = class extends Node {
   requiresPlugins;
   /**
    * Its pages open in LUNA right now, by `add_on_inst` (fact 143): one per window, browser
-   * panel, editor panel or app page showing it. Use {@link Gui.thisInstance} for your own page.
+   * panel, editor panel or app page showing it. Loaded, and following the pages LUNA opens and
+   * closes, once `luna.gui.addOns.watch()` or {@link show} has run (fact 270); `instances.load()`
+   * reads it once. Use {@link Gui.thisInstance} for your own page.
    *
    * @example
-   * await addOn.instances.load();
+   * await luna.gui.addOns.watch().ready;
    * addOn.instances.items.map((i) => `${i.target.value} ${i.width.value}x${i.height.value}`);
    */
   instances;
@@ -19624,11 +22556,77 @@ var AddOn = class extends Node {
     this.installedFrom = this.prop("installed_from");
     this.requiresPlugins = this.prop("requires_plugins");
   }
-  /** Show it in LUNA in the host it is in now (one of {@link targets}): navigate to an `'app'`,
-   *  open a `'window'` (toggling it like its menu item), show a `'browser'` in the secondary
-   *  browser, or an `'editor'` in the Timeline's editor panel (never toggling either closed). */
-  show() {
-    return this.wire.post("/gui/show_add_on", { id: this.id });
+  instancesWatch;
+  /**
+   * Show it in LUNA in the host it is in now (one of {@link targets}): navigate to an `'app'`
+   * or `'page'` (a `'page'` rejects with code `uasrv.not_permitted` while no session is open,
+   * fact 261), open a `'window'` (toggling it like its menu item), show a `'browser'` in the
+   * secondary browser, or an `'editor'` in the Timeline's editor panel (never toggling either
+   * closed).
+   *
+   * LUNA answers before it shows the page (fact 270), so this waits for {@link instances} to
+   * follow and resolves to the page's {@link AddOnInstance}: the one LUNA opened, or, when
+   * nothing changed within `timeoutMs` (default 2000 ms), the one already showing it. It
+   * resolves `undefined` when the call closed a window (the toggle), when nothing shows it,
+   * and on a LUNA without instances. LUNA does not publish whether a window is visible: a
+   * window kept loaded while hidden keeps its instance, so the one returned after a timeout
+   * may be hidden.
+   *
+   * @example
+   * const page = await addOn.show();
+   * if (page) console.log(page.target.value, page.width.value, page.height.value);
+   */
+  async show(options = {}) {
+    const timeoutMs = options.timeoutMs ?? 2e3;
+    await this.watchInstances();
+    const before = new Set(this.instances.items.map((i) => i.id));
+    const opened = () => this.instances.items.find((i) => !before.has(i.id));
+    let stop = () => void 0;
+    let timer;
+    const done = new Promise((resolve12) => {
+      stop = this.instances.onChange(() => {
+        if (opened() || this.instances.items.length === 0) resolve12();
+      });
+      timer = setTimeout(resolve12, timeoutMs);
+    });
+    try {
+      await this.wire.post("/gui/show_add_on", { id: this.id });
+      await done;
+      const items = this.instances.items;
+      const added = opened();
+      if (added) return added;
+      if (items.length < before.size) return void 0;
+      return items[0];
+    } finally {
+      stop();
+      clearTimeout(timer);
+    }
+  }
+  /** Follow {@link instances} for the life of the connection, so a page LUNA opens is pushed. */
+  watchInstances() {
+    this.instancesWatch ??= this.instances.watch().ready.catch(() => {
+      this.instancesWatch = void 0;
+    });
+    return this.instancesWatch;
+  }
+};
+var AddOnList = class extends Collection {
+  followingInstances = false;
+  watch(options = {}) {
+    const recursive = options.recursive ?? true;
+    const w = super.watch({ recursive });
+    const ready = recursive ? w.ready.then(() => this.followInstances()) : w.ready;
+    return { ready, release: w.release };
+  }
+  /** The recursive read filled every `instances` folder: treat them as loaded. */
+  followInstances() {
+    const mark = () => {
+      for (const addOn of this.items) addOn.instances.markLoaded();
+    };
+    mark();
+    if (this.followingInstances) return;
+    this.followingInstances = true;
+    this.onChange(mark);
   }
 };
 var AddOnInstance = class extends Node {
@@ -19682,7 +22680,15 @@ var GuiWindow = class extends Node {
   }
 };
 var Gui = class extends Node {
-  /** Installed Add Ons, by manifest id in lowercase (`byId('com.example.foo')`). */
+  /**
+   * Installed Add Ons, by manifest id in lowercase (`byId('com.example.foo')`). Its `watch()`
+   * is recursive unless given `{ recursive: false }`, so each Add On's {@link AddOn.instances}
+   * loads with it and follows the pages LUNA opens and closes (fact 270).
+   *
+   * @example
+   * await luna.gui.addOns.watch().ready;
+   * const open = luna.gui.addOns.items.filter((a) => a.instances.items.length > 0);
+   */
   addOns;
   /** Windows by context type; `main` is the arrangement window. */
   windows;
@@ -19720,7 +22726,7 @@ var Gui = class extends Node {
   /** @internal */
   constructor(client) {
     super(client, "/gui");
-    this.addOns = new Collection(client, "/gui/add_ons", (p) => new AddOn(client, p), { levels: 2, commands: false, flatvalue: true });
+    this.addOns = new AddOnList(client, "/gui/add_ons", (p) => new AddOn(client, p), { levels: 2, commands: false, flatvalue: true });
     this.windows = new Collection(client, "/gui/windows", (p) => new GuiWindow(client, p), { levels: 2, commands: false, flatvalue: true });
     this.armMode = client.store.cell("/gui/transport", "arm_mode");
     this.armMode = {
@@ -19732,9 +22738,9 @@ var Gui = class extends Node {
     };
     this.priorLaunchCount = this.prop("prior_launch_count");
     this.sessionStoragePath = this.prop("session_storage_path");
-    const open = client.store.cell("/gui/plugin_windows", "open");
-    this.pluginWindows = derived([open], () => {
-      const list = open.value;
+    const open2 = client.store.cell("/gui/plugin_windows", "open");
+    this.pluginWindows = derived([open2], () => {
+      const list = open2.value;
       if (!Array.isArray(list)) return void 0;
       return list.map((w) => ({ sessionUid: w.session_uid ?? "", channelUid: w.channel_uid ?? "", slot: w.insert_type ?? "" }));
     });
@@ -19979,8 +22985,8 @@ var Gui = class extends Node {
     } catch (err) {
       if (err instanceof UAError && err.code === "uasrv.invalid_object" && contextType !== void 0 && contextType !== "main" && /^(editor|alt_\d+|editor_\d+)$/.test(contextType)) {
         const windows = await this.wire.get("/gui/windows", { children: true, properties: false, commands: false }).catch(() => void 0);
-        const open = (windows?.children ?? []).some((c) => c.path === contextType);
-        if (!open) throw new UAError("uasrv.invalid_object", `luna.gui.${method}: LUNA has no open ${contextType} window`, { cmd: "post", path: `/gui/${command}` });
+        const open2 = (windows?.children ?? []).some((c) => c.path === contextType);
+        if (!open2) throw new UAError("uasrv.invalid_object", `luna.gui.${method}: LUNA has no open ${contextType} window`, { cmd: "post", path: `/gui/${command}` });
       }
       return olderLuna(method, command)(err);
     }
@@ -20161,6 +23167,8 @@ var Gui = class extends Node {
    * if (path) video.src = await luna.gui.serveMediaFile('com.example.my-add-on', path);
    */
   async serveMediaFile(addOnId, path) {
+    const wasm = this.client.wasm;
+    if (wasm) return serveWasmMediaFile(wasm.module.FS, addOnId, path);
     const reply = await this.post("serve_media_file", { add_on_id: addOnId, path }).catch(olderLuna("serveMediaFile", "serve_media_file"));
     if (typeof reply?.url !== "string") throw new UAError("uasrv.default_error", "serve_media_file: LUNA replied no url", { cmd: "post", path: "/gui/serve_media_file" });
     return reply.url;
@@ -20219,7 +23227,7 @@ var Gui = class extends Node {
     const watch = this.client.store.watch(node, { load: { flatvalue: true, commands: false } });
     try {
       await watch.ready;
-      await new Promise((resolve11, reject) => {
+      await new Promise((resolve12, reject) => {
         const timer = setTimeout(() => {
           unsub();
           reject(new RequestTimeout(command, node, timeoutMs));
@@ -20229,7 +23237,7 @@ var Gui = class extends Node {
           if (s === "selected" || s === "cancelled") {
             clearTimeout(timer);
             unsub();
-            resolve11();
+            resolve12();
           }
         };
         const unsub = status.onChange(check);
@@ -20546,12 +23554,12 @@ function request(body) {
   if (!send2) return Promise.reject(new UAError("unsupported", "luna.secrets: the LUNA bridge went away"));
   listen();
   const id = nextId++;
-  return new Promise((resolve11, reject) => {
+  return new Promise((resolve12, reject) => {
     const timer = setTimeout(() => {
       pending2.delete(id);
       reject(new RequestTimeout(`secrets.${body.op}`, body.name, TIMEOUT_MS));
     }, TIMEOUT_MS);
-    pending2.set(id, { resolve: resolve11, reject, timer });
+    pending2.set(id, { resolve: resolve12, reject, timer });
     send2({ id, ...body });
   });
 }
@@ -20574,12 +23582,59 @@ function onResult(result) {
   entry.reject(new UAError(code, `luna.secrets: LUNA answered ${code}`));
 }
 
+// src/engine/session-zip.ts
+var SESSION_ZIP_EXCLUDE = ["renders", "versions", "session_commits"];
+var SESSION_ZIP_MAX_BYTES = 600 * 1024 * 1024;
+function sessionZipFilename(name) {
+  const clean = (name ?? "").replace(/[/\\:*?"<>|]/g, "").trim() || "Session";
+  return `${clean}.zip`;
+}
+async function zipSession(download, session, options = {}) {
+  if (!download?.FEATURES?.sessionOptions) throw new Unsupported("this wasm engine cannot zip a session (no UADownload session options)");
+  const maxBytes = options.maxBytes ?? SESSION_ZIP_MAX_BYTES;
+  let summary;
+  try {
+    summary = await download.downloadSession({
+      save: false,
+      sessionUID: session.uid,
+      exclude: [...options.exclude ?? SESSION_ZIP_EXCLUDE],
+      maxBytes,
+      filename: options.filename ?? sessionZipFilename(session.name),
+      ...options.onProgress ? { onProgress: options.onProgress } : {}
+    });
+  } catch (e) {
+    const err = e;
+    if (err?.code === "too_large") {
+      const size = typeof err.bytes === "number" ? ` (${err.bytes} bytes)` : "";
+      throw new UAError("too_large", `the session is too large to zip${size}: the limit is ${maxBytes} bytes`);
+    }
+    const message = typeof err?.message === "string" ? err.message : String(e);
+    throw new UAError(typeof err?.code === "string" ? err.code : "zip_failed", `the engine could not zip the session: ${message}`);
+  }
+  if (session.packageUid && summary.packageUID !== session.packageUid) {
+    throw new UAError("zip_failed", `the engine zipped package ${summary.packageUID}, not the session's ${session.packageUid}`);
+  }
+  if (summary.skipped.length > 0) {
+    throw new UAError("incomplete", `the engine could not read ${summary.skipped.length} file(s) of the session: ${summary.skipped.join(", ")}`);
+  }
+  const { blob, filename } = summary;
+  return {
+    filename,
+    blob,
+    bytes: blob.size,
+    packageUid: summary.packageUID,
+    save: () => download.saveBlob(blob, filename)
+  };
+}
+
 // src/client/client.ts
 var Client = class {
   /** The transport. Escape hatch: `luna.raw.get('/sessions')`. */
   raw;
   /** The path-keyed mirror the domain objects read from. */
   store;
+  /** @internal Where the SDK's own warnings go: `connect()`'s `log`, else the console. */
+  log = consoleLog;
   /** Which engine this client is talking to: `'luna'` or `'mock'`. */
   engine;
   /** Connection status as a {@link Prop}. */
@@ -20611,6 +23666,15 @@ var Client = class {
    */
   errors;
   preferences;
+  /**
+   * Global storage: small JSON values kept on this computer across sessions, launches and
+   * updates of the Add On (facts 232, 267). Shared: any Add On can read any context.
+   *
+   * @example
+   * const store = luna.storage.context('com.example.my-add-on');
+   * await store.set('presets', presets);
+   */
+  storage;
   renders;
   jobs;
   /** LUNA's host surface (dialogs, pages, Add Ons). Only present inside LUNA. */
@@ -20645,6 +23709,7 @@ var Client = class {
     this.autoGain = new AutoGain(this);
     this.errors = new ErrorNotices(this);
     this.preferences = new Preferences(this);
+    this.storage = new GlobalStorage(this);
     this.renders = new Renders(this);
     this.jobs = new Jobs(this);
     this.gui = new Gui(this);
@@ -20671,12 +23736,12 @@ var Client = class {
     const bounded = (work, what) => {
       const left = deadline - Date.now();
       if (!Number.isFinite(left)) return work;
-      return new Promise((resolve11, reject) => {
+      return new Promise((resolve12, reject) => {
         const timer = setTimeout(() => reject(new RequestTimeout(what, "/sessions", timeoutMs)), Math.max(0, left));
         work.then(
           (v) => {
             clearTimeout(timer);
-            resolve11(v);
+            resolve12(v);
           },
           (e) => {
             clearTimeout(timer);
@@ -20690,15 +23755,15 @@ var Client = class {
     if (!current) {
       if (!options.wait) throw new NoSessionOpen();
       current = await bounded(
-        new Promise((resolve11) => {
+        new Promise((resolve12) => {
           const check = () => {
             const found = this.sessions.current();
             if (!found) return;
             stopItems();
             stopFocus();
-            resolve11(found);
+            resolve12(found);
           };
-          const stopItems = this.sessions.items.onChange(check);
+          const stopItems = this.sessions.onChange(check);
           const stopFocus = this.sessions.focused.onChange(check);
           check();
         }),
@@ -20757,6 +23822,58 @@ var Client = class {
    */
   get wasm() {
     return this.raw instanceof WasmPort ? this.raw.engine : void 0;
+  }
+  /**
+   * Open the dev tools: a floating panel with a Console (raw requests, the engine's output)
+   * and Files (the engine's file system). For an Add On that offers them from its own debug
+   * menu; on `?debug=1` the SDK also adds a button that opens them (`devToolsButton`).
+   * Loads the panel's script from beside the engine on first use. Rejects with
+   * `Luna.Unsupported` off the wasm engine.
+   *
+   * @example
+   * if (luna.engine === 'wasm' && new URLSearchParams(location.search).get('debug') === '1') {
+   *   menu.add('Dev tools…', () => void luna.showDevTools());
+   * }
+   *
+   * @hidden
+   */
+  async showDevTools() {
+    const engine = this.wasm;
+    if (!engine) throw new Unsupported("the dev tools need the wasm engine");
+    await showDevTools(engine);
+  }
+  /**
+   * Pack an open session into a ZIP the user can keep: its `.luna` package folder. On the
+   * wasm engine the session lives only in the
+   * browser, so this is how a user takes it away (fact 257). The engine writes the session's
+   * database out first, so the ZIP is current. Resolves with the ZIP in memory; call its
+   * `save()` to download it.
+   *
+   * Rejects with `Luna.Unsupported` off the wasm engine (LUNA saves its own sessions) or on an
+   * engine too old to zip one, and with a `Luna.Error` coded `too_large` (more than
+   * `maxBytes`), `incomplete` (a file could not be read) or the engine's own error.
+   *
+   * `save()` must run inside a click: zip ahead of time, or check
+   * `navigator.userActivation.isActive` after zipping and ask for a second click when the
+   * first no longer counts.
+   *
+   * @example
+   * downloadButton.hidden = luna.engine !== 'wasm';
+   * downloadButton.onclick = async () => {
+   *   const zip = await luna.zipSession(session);
+   *   zip.save();
+   * };
+   *
+   * @hidden
+   */
+  async zipSession(session, options = {}) {
+    const engine = this.wasm;
+    if (!engine) throw new Unsupported("zipping a session needs the wasm engine");
+    return zipSession(engine.module.UADownload, {
+      uid: session.uid,
+      name: session.name.value,
+      packageUid: session.sessionPackageUid.value
+    }, options);
   }
   /**
    * Deliver every pending change notification now, and resolve once they have run. Handy in
@@ -20833,10 +23950,23 @@ function search() {
   const loc = globalThis.location;
   return typeof loc?.search === "string" ? loc.search : void 0;
 }
-function pageEngine() {
+function pageMeta(name) {
   const doc = globalThis.document;
-  const engine = doc?.querySelector?.('meta[name="luna-engine"]')?.getAttribute("content");
+  return doc?.querySelector?.(`meta[name="${name}"]`)?.getAttribute("content") ?? void 0;
+}
+function pageEngine() {
+  const engine = pageMeta("luna-engine");
   return engine === "wasm" || engine === "luna" || engine === "mock" ? engine : void 0;
+}
+function pageEngineUrl() {
+  const url = pageMeta("luna-engine-url");
+  if (!url) return void 0;
+  const base = globalThis.document?.baseURI;
+  try {
+    return base ? new URL(url, base).href : url;
+  } catch {
+    return url;
+  }
 }
 function locationOptions() {
   const out = {};
@@ -20846,6 +23976,10 @@ function locationOptions() {
     const engine2 = pageEngine();
     if (engine2) out.engine = engine2;
   }
+  const metaEngineUrl = pageEngineUrl();
+  if (metaEngineUrl) out.engineUrl = metaEngineUrl;
+  const store = pageMeta("luna-engine-store");
+  if (store) out.engineStore = store;
   if (!s) return out;
   const host = params.get("host");
   const port = params.get("port");
@@ -20858,8 +23992,172 @@ function locationOptions() {
   return out;
 }
 
+// src/client/read-only-notice.ts
+var READ_ONLY_NOTICE_ID = "luna-read-only-notice";
+var READ_ONLY_TEXT = "This Add On is open in another tab, and only that tab can save changes. Changes you make in this tab won't be saved.";
+var SHARED_READ_ONLY_TEXT = "Another tab is sharing storage with this one, and only that tab can save changes. Changes you make in this tab won't be saved.";
+var FREED_TEXT = "Other tabs have closed. Reload to allow saving in this tab. Note: You will lose any changes made in this tab.";
+var WATCH_MS = 3e3;
+function isReadOnly(engine) {
+  return engine.persistStatus()?.mode === "readonly";
+}
+var STYLE = `
+:host { all: initial; }
+.bar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 2147483646;
+  display: flex; align-items: center; gap: 12px;
+  padding: 8px 12px;
+  font: 13px/1.4 system-ui, -apple-system, sans-serif;
+  color: #fff; background: rgba(30, 30, 34, 0.96);
+  border-bottom: 2px solid #e0a030;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
+.bar[hidden] { display: none; }
+.text { flex: 1; }
+button {
+  font: inherit; color: inherit; cursor: pointer;
+  background: transparent; border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 999px;
+  padding: 2px 12px;
+}
+button[hidden] { display: none; }
+.close { border: none; padding: 2px 6px; font-size: 16px; line-height: 1; opacity: 0.75; }
+.close:hover { opacity: 1; }
+`;
+function showReadOnlyNotice(engine, env = {}) {
+  if (!isReadOnly(engine)) return void 0;
+  const doc = globalThis.document;
+  if (!doc || doc.getElementById(READ_ONLY_NOTICE_ID)) return void 0;
+  const site = engine.persistStatus()?.["site"];
+  const busyText = typeof site === "string" && site !== "" ? READ_ONLY_TEXT : SHARED_READ_ONLY_TEXT;
+  const host = doc.createElement("div");
+  host.id = READ_ONLY_NOTICE_ID;
+  const root = host.attachShadow({ mode: "open" });
+  const style = doc.createElement("style");
+  style.textContent = STYLE;
+  const bar = doc.createElement("div");
+  bar.className = "bar";
+  bar.setAttribute("role", "status");
+  const text = doc.createElement("span");
+  text.className = "text";
+  text.textContent = busyText;
+  const reload = doc.createElement("button");
+  reload.type = "button";
+  reload.className = "reload";
+  reload.textContent = "Reload";
+  reload.hidden = true;
+  const close = doc.createElement("button");
+  close.type = "button";
+  close.className = "close";
+  close.textContent = "\u2715";
+  close.setAttribute("aria-label", "Dismiss");
+  bar.append(text, reload, close);
+  root.append(style, bar);
+  const doReload = env.reload ?? (() => globalThis.location?.reload());
+  reload.addEventListener("click", () => doReload());
+  close.addEventListener("click", () => {
+    bar.hidden = true;
+  });
+  const attach = () => {
+    if (!host.isConnected) doc.body?.appendChild(host);
+  };
+  if (doc.body) attach();
+  else doc.addEventListener("DOMContentLoaded", attach, { once: true });
+  let state = "busy";
+  const lock = engine.storeLock();
+  const locks = "locks" in env ? env.locks : globalThis.navigator?.locks;
+  const check = async () => {
+    if (!lock || !locks) return;
+    let held;
+    try {
+      const snapshot2 = await locks.query();
+      held = (snapshot2.held ?? []).some((l) => l.name === lock);
+    } catch {
+      return;
+    }
+    const next = held ? "busy" : "free";
+    if (next === state) return;
+    state = next;
+    text.textContent = next === "free" ? FREED_TEXT : busyText;
+    reload.hidden = next !== "free";
+    if (next === "free") bar.hidden = false;
+  };
+  const timer = lock && locks ? setInterval(() => void check(), env.intervalMs ?? WATCH_MS) : void 0;
+  return {
+    element: host,
+    get state() {
+      return state;
+    },
+    check,
+    dispose() {
+      if (timer !== void 0) clearInterval(timer);
+      doc.removeEventListener("DOMContentLoaded", attach);
+      host.remove();
+    }
+  };
+}
+
+// src/client/web-session.ts
+var WEB_SESSION_META = "luna-web-session";
+function pageWebSession() {
+  const doc = globalThis.document;
+  const meta = doc?.querySelector?.(`meta[name="${WEB_SESSION_META}"]`);
+  const mode = meta?.getAttribute("content");
+  if (!meta || mode !== "new" && mode !== "fresh") return void 0;
+  const packageUid = (meta.getAttribute("data-package-uid") ?? "").replaceAll("-", "").toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(packageUid)) return void 0;
+  const name = meta.getAttribute("data-name")?.trim() || "Web Session";
+  return { mode, packageUid, name };
+}
+async function ensureWebSession(client, request2) {
+  try {
+    await client.sessions.ready();
+    if (client.sessions.current()) return "present";
+    let listed = false;
+    try {
+      listed = (await client.workspace.query()).some((row) => row.uid.replaceAll("-", "").toLowerCase() === request2.packageUid && row.online);
+    } catch (err) {
+      client.log("debug", `web session: could not query the workspace (${err.message}); creating the session`);
+    }
+    if (listed && request2.mode === "new") {
+      try {
+        await client.sessions.open(request2.packageUid);
+        return "opened";
+      } catch (err) {
+        client.log("warn", `web session: could not reopen "${request2.name}" (${err.message}); creating a new one`);
+        await client.sessions.create({ name: request2.name });
+        return "created";
+      }
+    }
+    if (listed) {
+      try {
+        await client.sessions.deletePackage(request2.packageUid);
+      } catch (err) {
+        client.log("warn", `web session: could not delete the last "${request2.name}" (${err.message}); creating a new one beside it`);
+        await client.sessions.create({ name: request2.name });
+        return "created";
+      }
+      await client.sessions.create({ name: request2.name, sessionPackageUid: request2.packageUid });
+      return "replaced";
+    }
+    await client.sessions.create({ name: request2.name, sessionPackageUid: request2.packageUid });
+    return "created";
+  } catch (err) {
+    client.log("warn", `web session: could not open a session (${err.message})`);
+    return "failed";
+  }
+}
+
 // src/client/connect.ts
 async function connect2(options = {}) {
+  const client = await open(options);
+  if (options.log !== void 0) client.log = options.log;
+  if (client.engine === "wasm" && options.port_ === void 0) {
+    const request2 = options.webSession === void 0 ? pageWebSession() : options.webSession;
+    if (request2) await ensureWebSession(client, request2);
+  }
+  return client;
+}
+async function open(options) {
   if (options.port_) {
     return new Client(options.port_, options.engine ?? "mock");
   }
@@ -20872,11 +24170,15 @@ async function connect2(options = {}) {
     return new Client(engine2.port(), "mock");
   }
   if (options.engine === "wasm" || options.engine === void 0 && fromLocation.engine === "wasm") {
-    const boot = { ...options.wasm ?? {} };
+    const tools = devToolsRequested();
+    const boot = { ...tools ? { keepOutput: true } : {}, ...options.wasm ?? {} };
     if (options.engineUrl !== void 0) boot.engineUrl = options.engineUrl;
     else if (fromLocation.engineUrl !== void 0) boot.engineUrl = fromLocation.engineUrl;
+    if (boot.store === void 0 && fromLocation.engineStore !== void 0) boot.store = fromLocation.engineStore;
     const engine2 = await bootWasmEngine(boot);
     const port2 = new WasmPort(engine2, options.requestTimeoutMs !== void 0 ? { requestTimeoutMs: options.requestTimeoutMs } : {});
+    if (tools && options.devToolsButton !== false) addDevToolsButton(engine2);
+    if (options.readOnlyNotice !== false) showReadOnlyNotice(engine2);
     return new Client(port2, "wasm");
   }
   const host = options.host ?? fromLocation.host;
@@ -21219,6 +24521,42 @@ function noiseWav(seconds) {
   for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round((Math.random() - 0.5) * 2e3), true);
   return bytes;
 }
+var PROGRESSION = [
+  [261.63, 329.63, 392],
+  [349.23, 440, 523.25],
+  [392, 493.88, 587.33],
+  [261.63, 329.63, 392]
+];
+function chordsWav(seconds) {
+  const rate = 48e3;
+  const n = rate * seconds;
+  const bytes = new Uint8Array(44 + n * 2);
+  const v = new DataView(bytes.buffer);
+  const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF");
+  v.setUint32(4, 36 + n * 2, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  text(36, "data");
+  v.setUint32(40, n * 2, true);
+  const fade = rate * 0.02;
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const inChord = i % rate;
+    const envelope = Math.min(1, inChord / fade, (rate - inChord) / fade);
+    let s = 0;
+    for (const f of PROGRESSION[Math.floor(t) % PROGRESSION.length]) s += Math.sin(2 * Math.PI * f * t) + 0.3 * Math.sin(4 * Math.PI * f * t);
+    v.setInt16(44 + i * 2, Math.round(s * envelope * 0.18 * 32767 / 1.3), true);
+  }
+  return bytes;
+}
 function tinyMidiFile() {
   const header = [77, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 1, 224];
   const events = [0, 144, 60, 100, 131, 96, 128, 60, 0, 0, 255, 47, 0];
@@ -21249,14 +24587,27 @@ function testAudio(ctx) {
   }
   return source;
 }
+var chordSources = /* @__PURE__ */ new WeakMap();
+async function chordClip(ctx) {
+  let pending3 = chordSources.get(ctx.session);
+  if (!pending3) {
+    pending3 = ctx.session.uploadFile({ bytes: chordsWav(4), name: "sdk-selftest-chords.wav" });
+    chordSources.set(ctx.session, pending3);
+  }
+  const source = await pending3;
+  const track = await newAudioTrack(ctx);
+  const clip = await ctx.session.insertClip({ trackUid: track.id, sourceUid: source.id, sourceStartNs: 0, sourceStopNs: source.length.value, startTick: 0, stopTick: BAR * 2 });
+  return { track, clip, source };
+}
 async function audioClip(ctx) {
   const source = await testAudio(ctx);
   const track = await newAudioTrack(ctx);
-  const clip = await ctx.session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: BAR * 2 });
+  const clip = await ctx.session.insertClip({ trackUid: track.id, sourceUid: source.id, sourceStartNs: 0, sourceStopNs: source.length.value, startTick: 0, stopTick: BAR * 2 });
   return { track, clip, source };
 }
 
 // cli/selftest/checks/more.ts
+var PROVIDER_ERRORS = /* @__PURE__ */ new Set(["job.provider_rejected", "job.provider_unavailable", "job.provider_unreachable"]);
 var HELPER_CHECKS = [
   {
     id: "helpers.folderTree",
@@ -21367,9 +24718,15 @@ var ANALYSIS_CHECKS = [
     facts: [200, 201, 202, 203],
     timeoutMs: 12e4,
     async run(ctx) {
-      const { clip } = await audioClip(ctx);
-      const result = await ctx.session.musical.chords.detect({ clip, timeoutMs: 1e5 });
-      ctx.note(`job ${result.uid} ended ${result.status}${result.empty ? " (nothing found)" : ""}`);
+      const { clip } = await chordClip(ctx);
+      try {
+        const result = await ctx.session.musical.chords.detect({ clip, timeoutMs: 1e5 });
+        ctx.note(`job ${result.uid} ended ${result.status}${result.empty ? " (nothing found)" : ""}`);
+      } catch (err) {
+        const code = err.code ?? "";
+        if (PROVIDER_ERRORS.has(code)) ctx.skip(`the chord provider refused the job (${code}); the job itself ran and ended properly`);
+        throw err;
+      }
     }
   },
   {
@@ -21584,9 +24941,9 @@ var FOLLOW_UP_CHECKS = [
 ];
 
 // cli/selftest/checks/session.ts
-import { mkdtempSync as mkdtempSync2, writeFileSync as writeFileSync7 } from "fs";
+import { mkdtempSync as mkdtempSync2, writeFileSync as writeFileSync8 } from "fs";
 import { tmpdir as tmpdir2 } from "os";
-import { join as join11 } from "path";
+import { join as join12 } from "path";
 
 // src/model/session-settings.ts
 function parseRollDuration(value) {
@@ -21613,15 +24970,15 @@ var SESSION_CHECKS = [
     facts: [153],
     async run({ session, assert, equal }) {
       await session.lyrics.load();
-      const line = await session.lyrics.add(BAR * 2, "self-test line");
-      equal(line.text.value, "self-test line", "added text");
-      equal(line.location.value, BAR * 2, "added location");
-      assert(!line.transcribed, "a ruler line is not transcribed");
-      await line.setText("self-test line, edited");
-      equal(line.text.value, "self-test line, edited", "edited text");
-      await line.moveTo(BAR * 3);
-      equal(line.location.value, BAR * 3, "moved location");
-      await line.delete();
+      const line2 = await session.lyrics.add(BAR * 2, "self-test line");
+      equal(line2.text.value, "self-test line", "added text");
+      equal(line2.location.value, BAR * 2, "added location");
+      assert(!line2.transcribed, "a ruler line is not transcribed");
+      await line2.setText("self-test line, edited");
+      equal(line2.text.value, "self-test line, edited", "edited text");
+      await line2.moveTo(BAR * 3);
+      equal(line2.location.value, BAR * 3, "moved location");
+      await line2.delete();
       assert(!session.lyrics.items.some((l) => l.text.value?.startsWith("self-test line")), "the line is gone");
     }
   },
@@ -21785,9 +25142,9 @@ var SESSION_CHECKS = [
     title: "Import a MIDI file into the session by path",
     facts: [163],
     async run({ session, equal, assert }) {
-      const dir = mkdtempSync2(join11(tmpdir2(), "sdk-selftest-"));
-      const file = join11(dir, "selftest.mid");
-      writeFileSync7(file, tinyMidiFile());
+      const dir = mkdtempSync2(join12(tmpdir2(), "sdk-selftest-"));
+      const file = join12(dir, "selftest.mid");
+      writeFileSync8(file, tinyMidiFile());
       const imported = await session.importPath(file, { type: "midi" });
       assert("type" in imported, "resolves to an ImportedFile");
       equal(imported.type, "midi", "the import type");
@@ -21797,6 +25154,7 @@ var SESSION_CHECKS = [
 
 // cli/selftest/checks/tracks.ts
 var area2 = "tracks";
+var PLUGIN_WINDOW_HOLD_MS = 2e3;
 async function effectPluginId(ctx) {
   await ctx.luna.plugins.load();
   const ids = ctx.luna.plugins.items.map((p) => p.pluginId.value ?? p.id).filter((id) => typeof id === "string");
@@ -22000,13 +25358,27 @@ var TRACK_CHECKS = [
     id: "tracks.gui.pluginWindow",
     area: area2,
     title: "Open and close a plug-in's window in the main window",
-    facts: [178],
+    facts: [126, 178],
     async run(ctx) {
+      const { luna, session, cleanup, note } = ctx;
       if (process.env["UA_SELFTEST_UI"] !== "1") ctx.skip("opens a plug-in window in LUNA; set UA_SELFTEST_UI=1 to run it");
-      if (!await ctx.luna.gui.available()) ctx.skip("this LUNA has no /gui tree");
+      if (!await luna.gui.available()) ctx.skip("this LUNA has no /gui tree");
+      await Promise.all([luna.gui.watch().ready, luna.gui.watchPluginWindows()]);
       const { track, effect } = await trackWithEffect(ctx, await effectPluginId(ctx));
-      await ctx.luna.gui.showPlugin(track.id, effect.id, { sessionUid: ctx.session.uid, contextType: "main" });
-      await ctx.luna.gui.hidePlugin(track.id, effect.id, { sessionUid: ctx.session.uid, contextType: "main" });
+      if (effect.editorOpen.value === void 0) ctx.skip("this LUNA doesn't report plug-in windows (/gui/plugin_windows, fact 126)");
+      const before = luna.gui.main.page.value;
+      if (before !== "timeline") {
+        await luna.gui.setPage("timeline");
+        if (before && before !== "lunaplay") cleanup(() => luna.gui.setPage(before));
+      }
+      const target = { sessionUid: session.uid, contextType: "main" };
+      await luna.gui.showPlugin(track.id, effect.id, target);
+      cleanup(() => effect.editorOpen.value ? luna.gui.hidePlugin(track.id, effect.id, target) : void 0);
+      await waitFor(() => effect.editorOpen.value === true, "LUNA to report the plug-in window open");
+      note(`${effect.pluginId.value} open for ${PLUGIN_WINDOW_HOLD_MS / 1e3} s`);
+      await sleep2(PLUGIN_WINDOW_HOLD_MS);
+      await luna.gui.hidePlugin(track.id, effect.id, target);
+      await waitFor(() => effect.editorOpen.value === false, "LUNA to report the plug-in window closed");
     }
   }
 ];
@@ -22086,8 +25458,8 @@ async function runSelfTest(options) {
   const { luna } = options;
   const started = /* @__PURE__ */ new Date();
   await luna.sessions.ready();
-  if (luna.sessions.items.items.length > 0) {
-    const names = (await Promise.all(luna.sessions.items.items.map(async (s) => {
+  if (luna.sessions.items.length > 0) {
+    const names = (await Promise.all(luna.sessions.items.map(async (s) => {
       const read2 = await luna.raw.get(`${s.path}/name`).catch(() => void 0);
       return typeof read2?.value === "string" ? `"${read2.value}"` : s.uid;
     }))).join(", ");
@@ -22095,7 +25467,7 @@ async function runSelfTest(options) {
   }
   const status = await luna.raw.get("/status", { properties: true }).catch(() => void 0);
   const info = { name: status?.properties?.["name"]?.value, version: status?.properties?.["version"]?.value };
-  const sessionName = options.sessionName ?? `SDK self-test ${started.toISOString().slice(0, 19).replace(/[T:]/g, "-")}`;
+  const sessionName = options.sessionName ?? `SDK self-test ${localStamp(started)}`;
   const session = await luna.sessions.create({ name: sessionName, timeoutMs: 6e4 });
   await session.ready();
   const results = [];
@@ -22156,6 +25528,10 @@ function toJUnit(report2) {
   lines.push("</testsuites>");
   return lines.join("\n") + "\n";
 }
+function localStamp(at) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}-${pad(at.getHours())}-${pad(at.getMinutes())}-${pad(at.getSeconds())}`;
+}
 
 // cli/selftest.ts
 async function selftest(args) {
@@ -22182,8 +25558,8 @@ async function selftest(args) {
 ${report2.luna.name ?? "LUNA"} ${report2.luna.version ?? ""}: ${t.pass} passed, ${t.fail} failed, ${t.skip} skipped in ${(report2.ms / 1e3).toFixed(1)} s`);
     console.log(`The self-test's session "${report2.sessionName}" is closed; delete its package from LUNA's sessions when done.`);
     if (junit) {
-      writeFileSync8(resolve8(junit), toJUnit(report2));
-      console.log(`JUnit XML: ${resolve8(junit)}`);
+      writeFileSync9(resolve9(junit), toJUnit(report2));
+      console.log(`JUnit XML: ${resolve9(junit)}`);
     }
     return t.fail > 0 ? 1 : 0;
   } catch (err) {
@@ -22195,11 +25571,11 @@ ${report2.luna.name ?? "LUNA"} ${report2.luna.version ?? ""}: ${t.pass} passed, 
 }
 
 // cli/serve.ts
-import { createReadStream, existsSync as existsSync11, statSync as statSync6 } from "fs";
+import { createReadStream, existsSync as existsSync12, statSync as statSync6 } from "fs";
 import { createServer as createHttpServer } from "http";
 import { connect as connect3, createServer as createTcpServer } from "net";
 import { networkInterfaces } from "os";
-import { extname, join as join12, resolve as resolve9 } from "path";
+import { extname, join as join13, resolve as resolve10 } from "path";
 var MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -22224,7 +25600,7 @@ var MIME = {
   ".mp3": "audio/mpeg"
 };
 async function serve(args) {
-  const dir = resolve9(args.positional[0] ?? process.cwd());
+  const dir = resolve10(args.positional[0] ?? process.cwd());
   const wantedPort = flagNumber(args, "port", 8790);
   const portExplicit = args.flags["port"] !== void 0;
   const host = flagString(args, "host") ?? (args.flags["luna"] ? "0.0.0.0" : "127.0.0.1");
@@ -22236,7 +25612,7 @@ async function serve(args) {
     console.error(`No wasm engine: ${errorMessage(err)}`);
     return 1;
   }
-  const mounts = { dir, root, engineDir: engine?.dir };
+  const mounts = { dir, root, engineDir: engine?.dir, devTools: devToolsPath() };
   const server = createHttpServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
     const target = servedFile(mounts, decodeURIComponent(url.pathname));
@@ -22261,7 +25637,7 @@ async function serve(args) {
   }
   if (port !== wantedPort) console.error(`port ${wantedPort} is busy (a stale 'ua-builder serve'?); using ${port} instead`);
   const lines = [`Serving ${dir}`, `  http://localhost:${port}/`];
-  if (engine) lines.push(`  http://localhost:${port}/__engine/luna-engine.js   (wasm engine ${engine.lunaVersion ? `for LUNA ${engine.lunaVersion} ` : ""}from ${engine.dir})`);
+  if (engine) lines.push(`  http://localhost:${port}/__engine/luna-engine.js   (wasm engine ${engine.version ? `${engine.version} ` : ""}from ${engine.dir}, chosen by ${engine.from})`);
   if (args.flags["luna"]) {
     const forwardPort = flagNumber(args, "forward-port", 4719);
     const lunaPort = flagNumber(args, "luna-port", 4718);
@@ -22310,6 +25686,7 @@ function servedFile(m, requested) {
     base = m.root;
     pathname = pathname.slice("/__builder".length);
   } else if (pathname.startsWith("/__engine/")) {
+    if (pathname === "/__engine/luna-devtools.js" && m.devTools && m.engineDir) return m.devTools;
     if (!m.engineDir) return { status: 404, text: `no wasm engine mounted; ${ENGINE_HINT}` };
     base = m.engineDir;
     pathname = pathname.slice("/__engine".length);
@@ -22317,8 +25694,8 @@ function servedFile(m, requested) {
   const file = safeJoin(base, pathname);
   if (!file) return { status: 403, text: "forbidden" };
   let target = file;
-  if (existsSync11(target) && statSync6(target).isDirectory()) target = join12(target, "index.html");
-  if (!existsSync11(target) || statSync6(target).isDirectory()) return { status: 404, text: `not found: ${pathname}` };
+  if (existsSync12(target) && statSync6(target).isDirectory()) target = join13(target, "index.html");
+  if (!existsSync12(target) || statSync6(target).isDirectory()) return { status: 404, text: `not found: ${pathname}` };
   return target;
 }
 function send(res, code, text) {
@@ -22336,18 +25713,18 @@ function lanAddress() {
 
 // cli/test.ts
 import { spawnSync as spawnSync2 } from "child_process";
-import { existsSync as existsSync12, readFileSync as readFileSync9 } from "fs";
+import { existsSync as existsSync13, readFileSync as readFileSync10 } from "fs";
 import { createRequire } from "module";
-import { dirname as dirname4, join as join13, resolve as resolve10 } from "path";
+import { dirname as dirname4, join as join14, resolve as resolve11 } from "path";
 async function test(args) {
-  const dir = resolve10(args.positional[0] ?? process.cwd());
-  if (!existsSync12(join13(dir, "package.json"))) throw new Error(`no package.json in ${dir}; run "npm install" in the Add On folder first`);
+  const dir = resolve11(args.positional[0] ?? process.cwd());
+  if (!existsSync13(join14(dir, "package.json"))) throw new Error(`no package.json in ${dir}; run "npm install" in the Add On folder first`);
   const env = { ...process.env, ...args.flags["live"] ? { UA_LIVE: "1" } : {} };
   let vitest;
   try {
-    const pkg = createRequire(join13(dir, "package.json")).resolve("vitest/package.json");
-    const { bin } = JSON.parse(readFileSync9(pkg, "utf8"));
-    vitest = join13(dirname4(pkg), typeof bin === "string" ? bin : bin["vitest"]);
+    const pkg = createRequire(join14(dir, "package.json")).resolve("vitest/package.json");
+    const { bin } = JSON.parse(readFileSync10(pkg, "utf8"));
+    vitest = join14(dirname4(pkg), typeof bin === "string" ? bin : bin["vitest"]);
   } catch {
     throw new Error(`vitest is not installed in ${dir}; run "npm install" in the Add On folder first`);
   }
@@ -22356,7 +25733,7 @@ async function test(args) {
 }
 
 // cli/tree.ts
-import { writeFileSync as writeFileSync9 } from "fs";
+import { writeFileSync as writeFileSync10 } from "fs";
 var KEEP_VALUES = /* @__PURE__ */ new Set(["type", "name", "control_type", "track_type", "bus_type", "stem_format", "insert_type", "output_type", "num_streams", "discrete", "version"]);
 function typeOf(v) {
   if (v === null) return "null";
@@ -22446,7 +25823,7 @@ async function tree(args) {
 `;
     const out = flagString(args, "out");
     if (out) {
-      writeFileSync9(out, text);
+      writeFileSync10(out, text);
       console.log(`wrote ${out}`);
     } else process.stdout.write(text);
     return 0;
@@ -22464,6 +25841,11 @@ async function main() {
   }
   const [command, ...rest] = process.argv.slice(2);
   const args = parseArgs(rest);
+  const help = helpRequest(command, args);
+  if (help !== void 0) {
+    console.log(help);
+    return 0;
+  }
   switch (command) {
     case "new":
       return newAddOn(args);
@@ -22489,8 +25871,10 @@ async function main() {
       return tree(args);
     case "feedback":
       return feedback(args);
-    case void 0:
     case "help":
+      console.log(args.positional[0] !== void 0 ? commandUsage(args.positional[0]) : usage());
+      return 0;
+    case void 0:
     case "--help":
     case "-h":
       console.log(usage());

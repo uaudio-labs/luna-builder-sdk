@@ -17,6 +17,7 @@
  * }
  */
 import type { Client } from '../client/client';
+import type { Clip } from './clip';
 import { derived, type Prop } from '../store/prop';
 import type { Unsubscribe } from '../wire/port';
 import { UAError } from '../wire/errors';
@@ -41,6 +42,16 @@ export interface CompiledFade {
   readonly crossfade: boolean;
   /** The clip on the other side of a crossfade; `undefined` for a plain fade. */
   readonly contributorClipUid: string | undefined;
+}
+
+/** Where {@link CompiledClip.copyRange} puts the copy. */
+export interface CopyRangeOptions {
+  /** Timeline tick the copy starts at. */
+  toTick: number;
+  /** The track whose active playlist gets the copy. Default: this segment's playlist. */
+  trackUid?: string;
+  /** The playlist (lane) that gets the copy, instead of `trackUid`. */
+  playlistUid?: string;
 }
 
 /** A compiled clip's state at one moment, as plain data: what a view draws from. */
@@ -209,6 +220,88 @@ export class CompiledClip extends Node {
       flush: () => this.client.store.scheduler.flush(),
     });
     return landed()!;
+  }
+
+  /**
+   * Copy the part of this segment between `startTick` and `stopTick` to `toTick`, on this
+   * playlist or on another track's: a new clip that plays the same audio, with the clip's
+   * gain, time stretch (warp markers and the stretch of a trimmed clip), length-follows
+   * setting and algorithm, but **no fades**. One undo step. Resolves to the new {@link Clip}
+   * once it is listed with its markers in place.
+   *
+   * The source range comes from {@link Clip.sourceRangeAt}, through the clip's warp markers.
+   * LUNA's copy (`insert_clip` with `clip_uid`) brings every marker but puts them in the wrong
+   * place (fact 275), so the copy's markers are replaced: each marker of the clip strictly
+   * inside the range is set again at the same distance from the copy's start. Exact where the
+   * tempo is the same at both places. Audio and video segments only; others reject with
+   * `unavailable`.
+   *
+   * @example
+   * // Slice bar 3 of what plays on the lane onto another track, at bar 9.
+   * const seg = lane.compiledClips.inOrder().find((s) => s.start.value! <= bar3 && s.stop.value! >= bar4)!;
+   * const slice = await seg.copyRange(bar3, bar4, { trackUid: shuffled.id, toTick: bar9 });
+   */
+  async copyRange(startTick: number, stopTick: number, options: CopyRangeOptions): Promise<Clip> {
+    if (this.disposed) throw new UAError('disposed', 'the segment is gone', { path: this.path });
+    requireTick(startTick, 'startTick');
+    requireTick(stopTick, 'stopTick');
+    const toTick = requireTick(options.toTick, 'toTick');
+    if (toTick < 0) throw new UAError('out_of_range', 'copyRange(): toTick must not be negative', { path: this.path });
+    const segStart = this.start.value;
+    const segStop = this.stop.value;
+    if (segStart === undefined || segStop === undefined) throw new UAError('unavailable', "copyRange(): the segment's bounds are not loaded yet", { path: this.path });
+    if (!(startTick >= segStart && stopTick <= segStop && startTick < stopTick)) {
+      throw new UAError('out_of_range', `copyRange(): ${startTick}..${stopTick} must be a span inside the segment ${segStart}..${segStop}`, { path: this.path });
+    }
+    const [, , sessionUid, , ownPlaylist] = this.path.split('/');
+    const session = this.client.sessions.member(sessionUid!);
+    const clips = session.playlists.member(ownPlaylist!).clips;
+    await clips.load();
+    await clips.membersReady();
+    const clip = clips.byId(this.clipUid.value ?? '');
+    if (!clip) throw new UAError('unavailable', 'copyRange(): the clip this segment is cut from is not listed', { path: this.path });
+    const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(startTick, stopTick);
+    const clipStart = clip.start.value!;
+    // The clip's markers inside the range, placed from the copy's start (fact 275).
+    const markers = clip.warps.markers
+      .map((w) => ({ at: clipStart + w.start - startTick, sourceStart: w.sourceStart }))
+      .filter((w) => w.at > 0 && w.at < stopTick - startTick);
+    const fades = await clip.fadeRows();
+    let playlistUid = options.playlistUid;
+    if (playlistUid === undefined && options.trackUid !== undefined) {
+      await session.tracks.load();
+      playlistUid = session.tracks.byId(options.trackUid)?.playlistUid.value;
+      if (!playlistUid) throw new UAError('not_found', `copyRange(): no track ${options.trackUid} with a playlist in this session`, { path: this.path });
+    }
+    playlistUid ??= ownPlaylist!;
+    const length = stopTick - startTick;
+    const post = (command: string, payload: Record<string, unknown>) => this.wire.post(`/sessions/${sessionUid}/${command}`, { session_uid: sessionUid, ...payload });
+
+    const copy = await session.transaction('Copy Range', async () => {
+      const made = await session.insertClip({ playlistUid, copyOf: clip, startTick: toTick, stopTick: toTick + length, sourceStartNs, sourceStopNs });
+      // The copy's markers, wherever LUNA put them, then the clip's own at their right places.
+      await post('delete_warp', { clip_uid: made.id, start: -Number.MAX_SAFE_INTEGER, stop: Number.MAX_SAFE_INTEGER, context_type: 'main' });
+      for (const w of markers) await post('set_warp', { clip_uid: made.id, playlist_uid: playlistUid, start: w.at, source_start: w.sourceStart, context_type: 'main' });
+      // The copy's fades, each by its own range (`delete_fades` takes the fades wholly inside).
+      for (const f of fades) {
+        const edge = f.type === 'fade_out' ? toTick + length : toTick;
+        await post('contexts/main/commands/delete_fades', { playlist_uid: [playlistUid], start: edge + f.startOffset, stop: edge + f.stopOffset });
+      }
+      return made;
+    });
+
+    const lane = session.playlists.member(playlistUid).clips;
+    await settle(() => lane.byId(copy.id) !== undefined, 'copy range', { path: this.path, refresh: () => lane.reload(), flush: () => this.client.store.scheduler.flush() });
+    const made = lane.byId(copy.id)!;
+    await this.client.store.load(made.path, { children: false, commands: false, flatvalue: true });
+    await made.warps.reload();
+    const want = (m: { start: number; sourceStart: number }) => markers.some((w) => w.at === m.start && w.sourceStart === m.sourceStart);
+    await settle(() => made.warps.markers.length === markers.length && made.warps.markers.every(want), 'copy range markers', { path: made.path, refresh: () => made.warps.reload() });
+    // A fade a range delete did not reach (one LUNA had not compiled yet) goes now.
+    const left = await made.fadeRows();
+    if (left.some((f) => f.type === 'fade_in' && !f.contributor)) await made.removeFadeIn();
+    if (left.some((f) => f.type === 'fade_out' && !f.contributor)) await made.removeFadeOut();
+    return made;
   }
 
   /**

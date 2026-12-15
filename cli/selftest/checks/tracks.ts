@@ -1,10 +1,13 @@
 /** @hidden Self-test checks for tracks, buses, effects, presets and plug-ins (facts 165-178). */
 import type { Effect } from '../../../src/model/effect';
 import type { Track } from '../../../src/model/track';
-import { BAR, audioClip, newAudioTrack, uniqueName, waitFor } from '../fixtures';
+import { BAR, audioClip, newAudioTrack, sleep, uniqueName, waitFor } from '../fixtures';
 import type { Check, CheckContext } from '../runner';
 
 const area = 'tracks';
+
+/** How long the plug-in window check keeps the window up, so whoever runs it can see it. */
+const PLUGIN_WINDOW_HOLD_MS = 2000;
 
 /** An effect plug-in this LUNA can load into an insert: an Apple AU effect if there is one. */
 async function effectPluginId(ctx: CheckContext): Promise<string> {
@@ -214,13 +217,30 @@ export const TRACK_CHECKS: Check[] = [
     id: 'tracks.gui.pluginWindow',
     area,
     title: "Open and close a plug-in's window in the main window",
-    facts: [178],
+    facts: [126, 178],
     async run(ctx) {
+      const { luna, session, cleanup, note } = ctx;
       if (process.env['UA_SELFTEST_UI'] !== '1') ctx.skip('opens a plug-in window in LUNA; set UA_SELFTEST_UI=1 to run it');
-      if (!(await ctx.luna.gui.available())) ctx.skip('this LUNA has no /gui tree');
+      if (!(await luna.gui.available())) ctx.skip('this LUNA has no /gui tree');
+      await Promise.all([luna.gui.watch().ready, luna.gui.watchPluginWindows()]);
       const { track, effect } = await trackWithEffect(ctx, await effectPluginId(ctx));
-      await ctx.luna.gui.showPlugin(track.id, effect.id, { sessionUid: ctx.session.uid, contextType: 'main' });
-      await ctx.luna.gui.hidePlugin(track.id, effect.id, { sessionUid: ctx.session.uid, contextType: 'main' });
+      // Without /gui/plugin_windows nothing says whether the window opened, so the check can't pass.
+      if (effect.editorOpen.value === undefined) ctx.skip("this LUNA doesn't report plug-in windows (/gui/plugin_windows, fact 126)");
+      // The runner makes its session while LUNA shows its dashboard, and LUNA stays there, so
+      // there is no session page for a window to open on: show the Timeline first.
+      const before = luna.gui.main.page.value;
+      if (before !== 'timeline') {
+        await luna.gui.setPage('timeline');
+        if (before && before !== 'lunaplay') cleanup(() => luna.gui.setPage(before as 'timeline'));
+      }
+      const target = { sessionUid: session.uid, contextType: 'main' } as const;
+      await luna.gui.showPlugin(track.id, effect.id, target);
+      cleanup(() => (effect.editorOpen.value ? luna.gui.hidePlugin(track.id, effect.id, target) : undefined));
+      await waitFor(() => effect.editorOpen.value === true, 'LUNA to report the plug-in window open');
+      note(`${effect.pluginId.value} open for ${PLUGIN_WINDOW_HOLD_MS / 1000} s`);
+      await sleep(PLUGIN_WINDOW_HOLD_MS);
+      await luna.gui.hidePlugin(track.id, effect.id, target);
+      await waitFor(() => effect.editorOpen.value === false, 'LUNA to report the plug-in window closed');
     },
   },
 ];

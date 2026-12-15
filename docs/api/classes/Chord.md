@@ -13,6 +13,7 @@
 | <a id="name"></a> `name` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | The chord symbol as LUNA shows it, e.g. `Am7`, `C/E`. | - |
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
 | <a id="rowid"></a> `rowid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | - | - |
+| <a id="structure"></a> `structure` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`ChordStructure`](../type-aliases/ChordStructure.md)\> | The chord LUNA read from [name](#name) (fact 263): root, bass and intervals, or that the name is `N.C.` or a label. This is LUNA's own reading, the one its playback, Chord Builder and chord tracks use, so prefer it to [parsed](#parsed) where it is there. `undefined` on LUNA before 3.1.3, which stores only the name, and for a chord a LUNA before 3.1.3 renamed since: read [parsed](#parsed) then. It follows renames and undo. **Example** `const s = chord.structure.value; if (s?.kind === 'chord') { const pitchClasses = s.intervals.map((i) => (s.root + i) % 12); // C/E: [0, 4, 7] const bassNote = 36 + s.bass; // E1 for C/E } else if (s === undefined) { const fallback = chord.parsed; // LUNA before 3.1.3: root, type and bass as text }` | - |
 
 ## Accessors
 
@@ -65,7 +66,10 @@ Last path segment: the uid or name the engine addresses this node by.
 get parsed(): ParsedChord | undefined;
 ```
 
-[name](#name) split into root, type and bass; `undefined` for text that is not a chord.
+[name](#name) split into root, type and bass by the SDK; `undefined` for text that is not a
+chord. It works on every LUNA, but reads names as text and can differ from LUNA: it takes
+`Chorus` as a C chord and does not read `C6/9`. Where [structure](#structure) is there, it is
+LUNA's own reading.
 
 ##### Returns
 
@@ -164,7 +168,8 @@ await chord.delete();
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

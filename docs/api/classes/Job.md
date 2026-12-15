@@ -207,7 +207,8 @@ if (result.empty) console.log('nothing found');
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

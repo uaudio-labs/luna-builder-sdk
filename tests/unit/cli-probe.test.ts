@@ -1,7 +1,7 @@
 /** `ua-builder probe`: argument handling and the default expressions. Driving Chrome is not
  * unit-testable; the CDP plumbing mirrors tests/engine/run.mjs, which the engine lane runs. */
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_EXPR, DEFAULT_WAIT, FAKE_LUNA_BRIDGE, FILE_HELPERS, LOADED_GATE, PAINTED, mockUrl, probe } from '../../cli/probe';
+import { DEFAULT_EXPR, DEFAULT_WAIT, FAKE_LUNA_BRIDGE, FILE_HELPERS, LOADED_GATE, MAX_VIEWPORT, PAINTED, mockUrl, probe, viewportRequest } from '../../cli/probe';
 import { Luna } from '../../src/index';
 import { parseArgs } from '../../cli/util';
 
@@ -31,6 +31,27 @@ describe('ua-builder probe', () => {
   it('refuses a --mock setup file that does not exist, and a --screenshot with no file, before starting Chrome', async () => {
     expect(await probe(parseArgs(['http://localhost:1/', '--mock', 'no-such-fixture.js']))).toBe(2);
     expect(await probe(parseArgs(['http://localhost:1/', '--screenshot']))).toBe(2);
+  });
+
+  it('reads --width, --height and --full-page, each optional', () => {
+    expect(viewportRequest(parseArgs(['http://x/']))).toEqual({ fullPage: false });
+    expect(viewportRequest(parseArgs(['http://x/', '--width', '320']))).toEqual({ width: 320, fullPage: false });
+    expect(viewportRequest(parseArgs(['http://x/', '--width=320', '--height', '2000']))).toEqual({ width: 320, height: 2000, fullPage: false });
+    expect(viewportRequest(parseArgs(['http://x/', '--screenshot', 'a.png', '--full-page']))).toEqual({ fullPage: true });
+    expect(viewportRequest(parseArgs(['http://x/', '--full-page', '--screenshot', 'a.png', '--width', '400']))).toEqual({ width: 400, fullPage: true });
+  });
+
+  it('refuses a bad viewport size, a --full-page with no screenshot, and a --full-page that swallowed a value', () => {
+    for (const bad of [['--width'], ['--width', 'wide'], ['--width', '0'], ['--height', '-5'], ['--height', '12.5'], ['--width', String(MAX_VIEWPORT + 1)]]) {
+      expect(viewportRequest(parseArgs(['http://x/', ...bad]))).toMatch(/whole number of CSS pixels/);
+    }
+    expect(viewportRequest(parseArgs(['http://x/', '--full-page']))).toMatch(/add --screenshot/);
+    expect(viewportRequest(parseArgs(['http://x/', '--screenshot', 'a.png', '--full-page', 'b.png']))).toMatch(/takes no value/);
+  });
+
+  it('refuses bad viewport flags before starting Chrome', async () => {
+    expect(await probe(parseArgs(['http://localhost:1/', '--width', 'wide']))).toBe(2);
+    expect(await probe(parseArgs(['http://localhost:1/', '--full-page']))).toBe(2);
   });
 
   it('waits two animation frames before a screenshot, so a canvas has painted', () => {

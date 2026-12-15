@@ -30,6 +30,17 @@ describe('readManifest', () => {
     expect(() => readManifest(addOn({ title: 7 }))).toThrow(/"title" must be a non-empty string/);
   });
 
+  it('prints no warnings or notes when quiet, and still throws on problems', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const noisy = addOn({ name: 'New', title: 'Old', id: 'Mixed.Case' });
+    readManifest(noisy);
+    expect(warn).toHaveBeenCalled();
+    warn.mockClear();
+    expect(readManifest(noisy, { quiet: true }).entries[0]!.name).toBe('New');
+    expect(warn).not.toHaveBeenCalled();
+    expect(() => readManifest(addOn({ title: '' }), { quiet: true })).toThrow(/"title" must be a non-empty string/);
+  });
+
   it('reads title as the entry name without a warning', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     expect(readManifest(addOn({ title: 'Old' })).entries[0]!.name).toBe('Old');
@@ -286,23 +297,81 @@ describe('readManifest', () => {
     expect(() => readManifest(addOn({}, ['height']))).toThrow(/"height" must be a number/);
   });
 
-  it('accepts targets of window, browser and editor, and rejects anything else in it', () => {
+  it('accepts targets of window, browser, editor, app, page and wasm, and rejects anything else in it', () => {
     expect(readManifest(addOn({ targets: ['browser', 'window'] })).entries[0]!.targets).toEqual(['browser', 'window']);
     expect(readManifest(addOn({ target: 'editor', targets: ['window', 'editor'] })).entries[0]!.targets).toEqual(['window', 'editor']);
-    expect(() => readManifest(addOn({ targets: ['browser', 'panel'] }))).toThrow(/"targets" can only list "window", "browser", "editor", not "panel"/);
-    expect(() => readManifest(addOn({ targets: ['app', 'window'] }))).toThrow(/"targets" can only list .* not "app"/);
+    expect(readManifest(addOn({ targets: ['app', 'wasm'] })).entries[0]!.targets).toEqual(['app', 'wasm']);
+    expect(readManifest(addOn({ targets: ['page'] })).entries[0]!.targets).toEqual(['page']);
+    expect(readManifest(addOn({ targets: ['browser', 'wasm', 'window'] })).entries[0]!.targets).toEqual(['browser', 'wasm', 'window']);
+    // "wasm" is accepted but not offered: wasm support is not released.
+    expect(() => readManifest(addOn({ targets: ['browser', 'panel'] }))).toThrow(/"targets" can only list "window", "browser", "editor", "app", "page", not "panel"/);
     expect(() => readManifest(addOn({ targets: [] }))).toThrow(/"targets" must be a non-empty array/);
     expect(() => readManifest(addOn({ targets: 'window' }))).toThrow(/"targets" must be a non-empty array/);
+    expect(readManifest(addOn({ target: 'wasm', targets: ['window'] })).entries[0]!.target).toBe('wasm');
   });
 
-  it('warns about a repeated target, a target targets does not list, and targets on an app', () => {
+  it('warns about a repeated target, a target targets does not list, and other hosts on an app or page', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     readManifest(addOn({ targets: ['window', 'window'] }));
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/lists a target twice/));
     readManifest(addOn({ target: 'editor', targets: ['browser', 'window'] }));
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/"target" "editor" is not in "targets"; LUNA opens it as "browser"/));
-    readManifest(addOn({ target: 'app', targets: ['browser', 'window'] }));
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/an "app" Add On is app only; LUNA ignores "targets"/));
+    for (const app of [{ target: 'app', targets: ['browser', 'window'] }, { targets: ['window', 'app', 'wasm'] }, { target: 'browser', targets: ['app'] }]) {
+      warn.mockClear();
+      readManifest(addOn(app));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/an "app" Add On is that alone; LUNA ignores its other targets/));
+    }
+    for (const page of [{ target: 'page', targets: ['browser', 'window'] }, { targets: ['window', 'page'] }, { target: 'page', targets: ['app'] }]) {
+      warn.mockClear();
+      readManifest(addOn(page));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/a "page" Add On is that alone; LUNA ignores its other targets/));
+    }
+  });
+
+  it('warns that a page ignores show_with_session, whichever way it is set', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const value of [true, false]) {
+      readManifest(addOn({ target: 'page', show_with_session: value }));
+      expect(warn).toHaveBeenLastCalledWith(expect.stringMatching(/a "page" Add On always goes with the open session; LUNA ignores "show_with_session" on it/));
+      readManifest(addOn({ targets: ['page'], show_with_session: value }));
+      expect(warn).toHaveBeenLastCalledWith(expect.stringMatching(/a "page" Add On always goes with the open session/));
+    }
+    warn.mockClear();
+    readManifest(addOn({ target: 'page' }));
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('takes app with wasm, or wasm as the target, as nothing to warn about', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const ok of [{ target: 'app', targets: ['wasm'] }, { target: 'app', targets: ['app', 'wasm'] }, { target: 'wasm', targets: ['browser', 'window'] }, { target: 'page', targets: ['page', 'wasm'] }]) {
+      readManifest(addOn({ ...ok, categories: ['Utility'] }));
+    }
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('warns about an app or page in targets that target does not name, which LUNA 3.1.2 and earlier treat as a window', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const [full, entry] of [
+      ['app', { targets: ['app'] }],
+      ['app', { targets: ['app', 'wasm'] }],
+      ['app', { target: 'window', targets: ['app'] }],
+      ['page', { targets: ['page', 'wasm'] }],
+    ] as const) {
+      warn.mockClear();
+      // As ua-builder new writes an app: no width or height.
+      readManifest(addOn({ ...entry, categories: ['Utility'] }, ['width', 'height']));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`"targets" lists "${full}" but "target" is not "${full}"; LUNA 3\\.1\\.2 and earlier .* Add "target": "${full}"`)));
+    }
+  });
+
+  it('warns that LUNA does not list an Add On whose only target is wasm', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const webOnly of [{ targets: ['wasm'] }, { target: 'wasm' }]) {
+      warn.mockClear();
+      // No width or height needed: it is never a window.
+      readManifest(addOn(webOnly, ['width', 'height']));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/its only target is "wasm", so LUNA does not list it/));
+    }
   });
 
   it('requires width and height when targets lists window, and not otherwise', () => {
@@ -312,13 +381,36 @@ describe('readManifest', () => {
 
   it('orders the hosts as LUNA does: target first when listed, else the list as written', () => {
     expect(entryTargets({})).toEqual(['window']);
-    expect(entryTargets({ target: 'page' })).toEqual(['app']);
+    expect(entryTargets({ target: 'page' })).toEqual(['page']);
+    expect(entryTargets({ target: 'page', targets: ['browser', 'window'] })).toEqual(['page']);
     expect(entryTargets({ targets: ['browser', 'window'] })).toEqual(['browser', 'window']);
     expect(entryTargets({ target: 'window', targets: ['browser', 'editor', 'window'] })).toEqual(['window', 'browser', 'editor']);
     expect(entryTargets({ target: 'editor', targets: ['browser', 'window'] })).toEqual(['browser', 'window']);
     expect(entryTargets({ target: 'app', targets: ['browser', 'window'] })).toEqual(['app']);
-    expect(entryTargets({ target: 'browser', targets: ['app', 'panel', 'window', 'window'] })).toEqual(['window']);
+    expect(entryTargets({ target: 'browser', targets: ['panel', 'window', 'window'] })).toEqual(['window']);
     expect(entryTargets({ target: 'browser', targets: ['panel'] })).toEqual(['browser']);
+  });
+
+  it('reads app, page and wasm in targets as LUNA does: app or page alone, wasm is no host', () => {
+    expect(entryTargets({ targets: ['app'] })).toEqual(['app']);
+    expect(entryTargets({ targets: ['page', 'wasm'] })).toEqual(['page']);
+    expect(entryTargets({ targets: ['window', 'page', 'app'] })).toEqual(['page']);
+    // "target" decides when it names one of the two, else the first listed.
+    expect(entryTargets({ target: 'app', targets: ['page'] })).toEqual(['app']);
+    expect(entryTargets({ target: 'browser', targets: ['page'] })).toEqual(['page']);
+    expect(entryTargets({ targets: ['app', 'wasm'] })).toEqual(['app']);
+    expect(entryTargets({ targets: ['window', 'app', 'wasm'] })).toEqual(['app']);
+    expect(entryTargets({ target: 'browser', targets: ['app'] })).toEqual(['app']);
+    expect(entryTargets({ targets: ['browser', 'wasm', 'window'] })).toEqual(['browser', 'window']);
+    // "target": "wasm" names no host, so the list's own order stands.
+    expect(entryTargets({ target: 'wasm', targets: ['browser', 'window'] })).toEqual(['browser', 'window']);
+    // Only for the web: LUNA does not load it.
+    expect(entryTargets({ targets: ['wasm'] })).toEqual([]);
+    expect(entryTargets({ target: 'wasm' })).toEqual([]);
+    expect(entryTargets({ target: 'wasm', targets: ['panel'] })).toEqual([]);
+    // ...unless a host target goes with it, or something else is listed.
+    expect(entryTargets({ target: 'window', targets: ['wasm'] })).toEqual(['window']);
+    expect(entryTargets({ targets: ['panel', 'wasm'] })).toEqual(['window']);
   });
 
   it('still rejects a width or height that is present but not a number', () => {

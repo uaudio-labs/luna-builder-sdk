@@ -163,16 +163,18 @@ export class Store {
 
   /**
    * Subscribe to `path` and load it. Refcounted: the wire subscription is shared and released
-   * when the last watcher calls `release`.
+   * when the last watcher calls `release`. `excludedNames` (recursive only) leaves changes
+   * below those names out of the subscription (fact 262); what was loaded still includes them.
    */
-  watch(path: string, options: { recursive?: boolean; load?: GetOptions | false } = {}): { ready: Promise<void>; release: Unsubscribe } {
+  watch(path: string, options: { recursive?: boolean; excludedNames?: readonly string[]; load?: GetOptions | false } = {}): { ready: Promise<void>; release: Unsubscribe } {
     // A closed Store subscribes to nothing: a subscription made now would never be released.
     if (this.closed) return { ready: Promise.resolve(), release: () => {} };
     const recursive = options.recursive === true;
-    const key = `${path}|${recursive ? 1 : 0}`;
+    const excludedNames = recursive ? [...new Set(options.excludedNames ?? [])].sort() : [];
+    const key = `${path}|${recursive ? 1 : 0}|${excludedNames.join(',')}`;
     let watch = this.watches.get(key);
     if (!watch) {
-      const subOptions = recursive ? { recursive: true } : {};
+      const subOptions = recursive ? (excludedNames.length > 0 ? { recursive: true, excludedNames } : { recursive: true }) : {};
       const off = this.port.subscribe(path, (e) => this.onEvent(e), subOptions);
       let subscribed = true;
       const unsubscribe = () => {

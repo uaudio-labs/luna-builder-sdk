@@ -61,7 +61,7 @@ describe('MockEngine / MockPort', () => {
   });
 
   it('pushes a set to other ports but not to the writer', async () => {
-    const engine = new MockEngine();
+    const engine = new MockEngine({ clock: false }); // no derived location pushes from the clock
     engine.addSession('abc');
     const writer = engine.port();
     const other = engine.port();
@@ -86,6 +86,28 @@ describe('MockEngine / MockPort', () => {
     expect(seen).toEqual([]);
     await engine.settled();
     expect(seen).toEqual([{ path: '/sessions/abc/playing', data: true }]);
+  });
+
+  it('leaves out of a recursive subscription what every handler on it excludes (fact 262)', async () => {
+    const engine = new MockEngine();
+    engine.addSession('abc', { tracks: ['Vocal'] });
+    await engine.settled();
+    const port = engine.port();
+    const seen: string[] = [];
+    const off = port.subscribe('/sessions/abc', (e) => seen.push(e.path), { recursive: true, excludedNames: ['meters'] });
+    const meter = '/sessions/abc/tracks/Vocal/outputs/main/meters/level';
+    engine.setValue(meter, 'level', [0.5]);
+    engine.setValue('/sessions/abc/tracks/Vocal', 'name', 'Lead');
+    await engine.settled();
+    expect(seen).toEqual(['/sessions/abc/tracks/Vocal/name']);
+
+    // A second handler that wants everything brings the meters back for both.
+    const all = port.subscribe('/sessions/abc', () => undefined, { recursive: true });
+    engine.setValue(meter, 'level', [0.6]);
+    await engine.settled();
+    expect(seen.at(-1)).toBe(`${meter}/level`);
+    all();
+    off();
   });
 
   it('runs commands and pushes added/removed on the child path', async () => {

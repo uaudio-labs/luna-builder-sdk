@@ -166,7 +166,10 @@ describe.skipIf(!live)('live: files', () => {
     expect(again.id).toBe(first.id);
   });
 
+  // LUNA 3.1.3 checks the path before copying and answers uasrv.filesystem_error (fact 276);
+  // earlier builds failed later, with device.database_error.
   it('importPath of a missing file rejects rather than hanging', async () => {
-    await expect(session.importPath(join(dir, 'no-such-file.wav'), { timeoutMs: 5000 })).rejects.toMatchObject({ code: 'device.database_error' });
+    const err = await session.importPath(join(dir, 'no-such-file.wav'), { timeoutMs: 5000 }).then(() => undefined, (e: unknown) => e);
+    expect(['uasrv.filesystem_error', 'device.database_error']).toContain((err as { code?: string } | undefined)?.code);
   });
 });

@@ -274,6 +274,9 @@ describe.skipIf(!live)('live: editing', () => {
     const chord = await session.musical.addChord(base, 'C');
     await chord.rename('C/E');
     expect(chord.parsed).toEqual({ root: 'C', type: '', bass: 'E' });
+    // LUNA 3.1.3 and later store the chord it read from the name; older builds store none (fact 263).
+    await Luna.settle(() => chord.structure.value !== undefined, 'stored chord', { refresh: () => chords.reload(), timeoutMs: 2000 }).catch(() => undefined);
+    if (chord.structure.value !== undefined) expect(chord.structure.value).toEqual({ kind: 'chord', name: 'C/E', root: 0, bass: 4, intervals: [0, 4, 7], rootFifths: 0, bassFifths: 4 });
     await chord.moveTo(base + 4 * B);
     await chord.delete();
     expect(written()).toEqual([]);

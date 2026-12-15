@@ -6,7 +6,7 @@
 | ------ | ------ | ------ |
 | <a id="engine"></a> `engine?` | `Engine` | Which engine to reach: `'luna'` or `'mock'`. Default: infer from the other options and the page URL. |
 | <a id="host"></a> `host?` | `string` | - |
-| <a id="log"></a> `log?` | [`LogFn`](../type-aliases/LogFn.md) | Where the connection reports status changes, reconnects, timeouts and listener errors. Default: warnings and errors to the console. **Example** `await Luna.connect({ log: (level, message) => level !== 'debug' && console.log(level, message) });` |
+| <a id="log"></a> `log?` | [`LogFn`](../type-aliases/LogFn.md) | Where the connection reports status changes, reconnects, timeouts and listener errors, and the SDK its warnings. Default: warnings and errors to the console. **Example** `await Luna.connect({ log: (level, message) => level !== 'debug' && console.log(level, message) });` |
 | <a id="port"></a> `port?` | `number` | - |
 | <a id="port_"></a> `port_?` | [`Port`](Port.md) | Use this transport instead of opening one. Its status is taken as-is. |
 | <a id="requesttimeoutms"></a> `requestTimeoutMs?` | `number` | Per-request timeout. Default 10 000 ms. |

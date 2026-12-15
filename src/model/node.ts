@@ -8,6 +8,7 @@ import type { Client } from '../client/client';
 import { Cell, writable, type Prop, type WritableProp } from '../store/prop';
 import { Disposed } from '../wire/errors';
 import type { GetOptions, Port, Unsubscribe } from '../wire/port';
+import { forgetOnFailure } from './once';
 
 export abstract class Node {
   private loading: Promise<void> | undefined;
@@ -27,20 +28,26 @@ export abstract class Node {
   }
 
   /**
-   * Fetch this node's properties (and child names) once. Later calls return the same promise.
+   * Fetch this node's properties (and child names) once. Later calls return the same promise,
+   * until it rejects: a call after a failed fetch fetches again.
    * Pushes keep the cells current afterwards as long as an ancestor is watched.
    */
   load(options?: GetOptions): Promise<void> {
-    if (!this.loading) {
-      this.loading = this.client.store.load(this.path, options).then(() => undefined);
-    }
-    return this.loading;
+    if (!this.loading) this.cacheLoad(this.client.store.load(this.path, options).then(() => undefined));
+    return this.loading!;
   }
 
   /** Fetch again, ignoring the once-only cache of {@link load}. */
   reload(options?: GetOptions): Promise<void> {
-    this.loading = this.client.store.load(this.path, options).then(() => undefined);
-    return this.loading;
+    return this.cacheLoad(this.client.store.load(this.path, options).then(() => undefined));
+  }
+
+  /** Keep `load` as what {@link load} returns, until it rejects. */
+  private cacheLoad(load: Promise<void>): Promise<void> {
+    this.loading = forgetOnFailure(load, (failed) => {
+      if (this.loading === failed) this.loading = undefined;
+    });
+    return load;
   }
 
   /**
@@ -50,7 +57,7 @@ export abstract class Node {
    */
   watch(options: { recursive?: boolean } = {}): { ready: Promise<void>; release: Unsubscribe } {
     const w = this.client.store.watch(this.path, { ...(options.recursive !== undefined ? { recursive: options.recursive } : {}), load: { flatvalue: true, commands: false } });
-    this.loading ??= w.ready;
+    if (!this.loading) this.cacheLoad(w.ready);
     return w;
   }
 

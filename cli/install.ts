@@ -4,13 +4,14 @@ import { addOnClashes, addOnsFolder, entryTargets, flagString, installedAddOns, 
 
 /**
  * Put an Add On folder where LUNA looks for it. macOS: a symlink, so edits are live.
- * Windows: a copy (symlinks need elevation); `--force` copies over an installed copy in place.
+ * Windows: a copy (symlinks need elevation); installing again updates that copy in place, and
+ * `--force` replaces a folder that holds a different Add On.
  * LUNA rescans the folder; no restart needed.
  *
  * LUNA keeps an Add On's secrets, allowed servers and web storage for the folder it is
  * installed in, not its id: a new folder starts with nothing, and a removed one has them
  * deleted. So a reinstall must keep the same folder: on macOS the link resolves to the
- * project folder either way, and on Windows `--force` updates the copy's contents instead of
+ * project folder either way, and on Windows a reinstall updates the copy's contents instead of
  * deleting and re-creating it.
  */
 export async function install(args: Args): Promise<number> {
@@ -36,10 +37,12 @@ export async function install(args: Args): Promise<number> {
         return report(entries);
       }
       rmSync(target);
-    } else if (process.platform === 'win32' && args.flags['force'] && st.isDirectory()) {
+    } else if (process.platform === 'win32' && st.isDirectory() && (args.flags['force'] || isOwnCopy(installed, target, entries))) {
       update = true;
+    } else if (process.platform === 'win32' && st.isDirectory()) {
+      throw new Error(`${target} holds a different Add On (no id in common with this one); remove it, or pass --force to replace it`);
     } else {
-      throw new Error(`${target} exists and is not a symlink; remove it or pass --force (Windows copy)`);
+      throw new Error(`${target} exists and is not a symlink; remove it`);
     }
   }
   if (process.platform === 'win32') {
@@ -69,6 +72,16 @@ function prune(dir: string, target: string, copied: (src: string) => boolean): v
   }
 }
 
+/**
+ * Whether the installed copy `target` is an earlier copy of this Add On: its manifest shares
+ * an id with it (ids compare without case, as LUNA does). Then a reinstall updates it without
+ * `--force`; a folder of another Add On needs `--force` to be replaced.
+ */
+export function isOwnCopy(installed: { id: string; entry: string }[], target: string, entries: { id: string }[]): boolean {
+  const ids = new Set(entries.map((e) => e.id.toLowerCase()));
+  return installed.some((a) => a.entry === target && ids.has(a.id.toLowerCase()));
+}
+
 function sameFolder(a: string, b: string): boolean {
   try {
     return realpathSync(a) === realpathSync(b);
@@ -87,6 +100,9 @@ function isDanglingLink(path: string): boolean {
 
 function report(entries: { id: string; name: string; target?: string }[]): number {
   console.log(`LUNA will list:`);
-  for (const e of entries) console.log(`  ${e.name}  (${e.id})  under ${menuFor(entryTargets(e)[0])}`);   // its default host's menu, until swapped
+  for (const e of entries) {
+    const host = entryTargets(e)[0];   // its default host's menu, until swapped; none for an Add On only for the web
+    console.log(`  ${e.name}  (${e.id})  ${host ? `under ${menuFor(host)}` : 'not listed by LUNA (its only target is "wasm")'}`);
+  }
   return 0;
 }

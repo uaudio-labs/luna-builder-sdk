@@ -16,7 +16,7 @@ const what = (await source.analysis.instrument.read())?.instrument;
 
 | Property | Modifier | Type | Description | Inherited from |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Sessions`](Sessions.md).[`client`](Sessions.md#client) |
+| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Session`](Session.md).[`client`](Session.md#client) |
 | <a id="count"></a> `count` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | How many entries the result holds (overview pairs, transients, chord segments, guesses). | [`AnalysisNode`](AnalysisNode.md).[`count`](AnalysisNode.md#count) |
 | <a id="kind"></a> `kind` | `readonly` | [`AnalysisKind`](../type-aliases/AnalysisKind.md) | Which analysis this is. | [`AnalysisNode`](AnalysisNode.md).[`kind`](AnalysisNode.md#kind) |
 | <a id="md5"></a> `md5` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | Digest of the stored result; `null` while a recording still writes it. Key a cache on it. | [`AnalysisNode`](AnalysisNode.md).[`md5`](AnalysisNode.md#md5) |
@@ -138,7 +138,8 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

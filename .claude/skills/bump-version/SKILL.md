@@ -39,8 +39,8 @@ An Update keeps the version: `package.json`, `min_luna_version` and the LUNA it 
 stay the same, and the installer's build number makes each Update a newer
 `3.1.1.<build>` for UA Connect. Use one when the changes still work with that LUNA; when
 they need a newer LUNA, start the next version instead. Semver reads `-uN` as a
-prerelease (below `v3.1.1`), but only the tag carries it, and the GitHub sync publishes
-it as a full release.
+prerelease (below `v3.1.1`), but only the tag carries it. Updates are not synced to
+GitHub (step 7).
 
 Every shipped SDK is `major.minor.patch.<build>`: the installer build
 (`builder/installer/pkg_scripts/build-and-test.py`) stamps the Bamboo build number into a
@@ -192,6 +192,13 @@ git tag v3.1.1-b2
 
 Include the regenerated `docs/api/` files — they are tracked. Do not push (or push the
 tag) unless the user asks; show them the commit and tag so they can review first. When
-they do, push both: `git push origin HEAD v3.1.1-b2`. `builder/github-sync/sync-to-github.sh`
-carries a `v*` tag on the published commit over to GitHub and drafts its release (Dev and
-Beta as pre-releases, Final and Update as full releases).
+they do, push both: `git push origin HEAD v3.1.1-b2`.
+
+## 7. Final only: sync to GitHub
+
+Only a Final goes to GitHub (`uaudio-labs/luna-builder-sdk`). Never sync a Dev, Beta or
+Update, and don't offer to: they stay on Stash. After a Final is pushed to Stash, and when
+the user asks, run `builder/github-sync/sync-to-github.sh v3.1.1` (a dry run: review the
+commit it builds), then again with `--push`. It publishes the snapshot to GitHub's `main`,
+carries the `v3.1.1` tag over and drafts a full release, which the user publishes on GitHub.
+The script refuses to run while `builder/sdk` has untracked or uncommitted files.

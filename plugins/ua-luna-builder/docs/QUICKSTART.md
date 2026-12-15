@@ -10,7 +10,7 @@ npx ua-builder new my-add-on --name "My Add On"
 cd my-add-on && npm install
 npm test                  # mock engine, no LUNA
 npx ua-builder serve      # http://localhost:8790/  (with LUNA running: live data)
-npx ua-builder install    # symlink into LUNA's Add Ons folder -> Add Ons menu
+npx ua-builder install    # link (macOS) or copy (Windows) into LUNA's Add Ons folder
 ```
 
 The scaffold has `index.html`, `logic.js` (engine logic, tested), `main.js` (DOM) and
@@ -95,7 +95,7 @@ Ticks: `Luna.TICKS_PER_BEAT` (96e9), `Luna.WHOLE_NOTE`, `Luna.QUARTER_NOTE`, ...
 session.visibleTracks;                  // user tracks in order (hides LUNA's click/count_in)
 session.master; session.folders;       // the master bus; folder tracks: newFolder(), moveToFolder()
 const track = session.tracks.byId(uid);
-await track.loadStrip();                // track props + main output controls in two requests
+await track.loadStrip();                // track props, its controls (solo), main output controls, destinations
 track.trackType.value; track.color.value; track.recordEnabled.value;
 const [bass] = await session.newTrack({ name: 'Bass', trackType: 'audio', stemFormat: 'mono' });   // the new Track(s)
 await track.delete();
@@ -110,7 +110,7 @@ track.gain.real.value;                  // dB; track.gain.taper.value maps dB �
 await track.gain.real.set(-6);          // one-shot: touch-bracketed for undo/automation
 await track.mute.toggle(); track.mute.on;   // switches
 await track.pan.resetToDefault();       // LUNA's default (centre); for double-click-to-reset
-track.solo;                             // track-level control; mute/gain/pan live on the main output
+track.solo;                             // strip-level control on every track and bus; mute/gain/pan live on the main output
 track.main.pans;                        // [pan] on mono, [pan_left, pan_right] on stereo (fact 84)
 const bus = session.buses.items.find((b) => b.busType.value === 'aux') ?? await session.newBus({ name: 'FX' });
 await track.outputs.load(); const send = track.outputs.byId('send_0');
@@ -149,7 +149,7 @@ const pl = session.playlistFor(track);  // the active take lane
 await pl.clips.load();
 for (const c of pl.clips.items) c.start.value, c.stop.value;     // ticks
 c.sourceStart.value, c.sourceStop.value;                         // nanoseconds into the file
-const clip = await session.insertClip({ trackUid, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });   // the new Clip; copyOf: c copies one
+const clip = await session.insertClip({ trackUid, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });   // the new Clip; an audio clip needs its source span (ns); copyOf: c copies one
 await c.trim(a, b); await c.move(b); await c.split(a); await c.slip(10e6); await c.setMuted(true); await c.delete();   // one undo step each (fact 117)
 await c.setFadeIn(Luna.QUARTER_NOTE, { shape: 'equal_power' }); await c.crossfade(next, Luna.EIGHTH_NOTE); await c.addNote(60, 0, Luna.QUARTER_NOTE);
 await c.addNotes([60, 64, 67].map((pitch) => ({ pitch, tick: 0, lengthTicks: Luna.QUARTER_NOTE })));  // one undo step
@@ -180,7 +180,7 @@ for (const seg of pl.compiledClips.inOrder()) {             // non-overlapping, 
 await luna.plugins.load();
 const comp = luna.plugins.find('1176')[0];          // or byCategory('Compressor')
 const slot = await track.insert(comp.id);           // first empty slot; resolves once loaded, rejects with plugin_error (fact 86); in a batch transaction it does not wait: use session.insertPlugins([{ channel, pluginId }]) for many in one undo step
-slot.loaded.value; slot.params; await slot.setIn(false); // parameters are Controls, touched on write; bypass is setIn, not `enabled`
+slot.loaded.value; slot.params; await slot.setBypassed(true); // parameters are Controls, touched on write; bypass is setBypassed (or setIn), not `enabled`
 const sel = luna.presets.selection(slot.pluginId.value); await sel.ready();   // preset picker; sel.groups = tag chips by group (fact 120)
 await sel.search.set('warm'); await sel.toggleTag('Clean'); await sel.settled(); // filters names + tags, debounced, stale replies dropped
 sel.presets.items; sel.recommendations.items;  // UA Assistant's picks for the text, within the tags: need luna.assistant.enabled and the plugin inserted after it connected (fact 121)
@@ -192,7 +192,7 @@ await slot.loadPreset(sel.presets.items[0].uid); sel.dispose(); await slot.clear
 ```js
 await session.addMarker(Luna.WHOLE_NOTE * 8, 'Chorus'); session.markers.sorted; await marker.delete();
 await marker.rename('Verse'); await marker.moveTo(Luna.WHOLE_NOTE * 12); Luna.formatBarBeat(marker.barBeat.value); marker.seconds.value; // both follow the tempo map
-await session.musical.setChords([{ tick: 0, name: 'C' }, { tick: Luna.WHOLE_NOTE, name: 'Am7/G' }]); // Chord ruler, one undo entry; session.musical.chords.sorted[1].parsed → { root: 'A', type: 'm7', bass: 'G' }
+await session.musical.setChords([{ tick: 0, name: 'C' }, { tick: Luna.WHOLE_NOTE, name: 'Am7/G' }]); // Chord ruler, one undo entry; session.musical.chords.sorted[1].parsed → { root: 'A', type: 'm7', bass: 'G' }; .structure.value → LUNA's reading, { kind: 'chord', root: 9, bass: 7, intervals: [0, 3, 7, 10], ... } (LUNA 3.1.3+)
 await session.musical.setTempo(96); await session.musical.setTimeSignature(3, 4, 5);
 session.focusedTrack.value; session.focusedChannel.value; // track to work on (falls back) | focused track or bus, else undefined
 await session.context.select({ startTick, stopTick, trackUids: [track.id] });
@@ -272,6 +272,7 @@ const session = await luna.session();
 engine.setValue('/sessions/abc', 'playing', true);  // engine-side change
 await engine.settled();                              // pushes delivered
 await luna.settled();                                // listeners notified
+engine.selectTrack('abc', 'Bass');  // a click: selects it and makes it session.focusedChannel
 engine.requests; engine.touches; engine.transactions; engine.fail(path, code);
 ```
 
@@ -279,22 +280,21 @@ Wait in that order, always. After `engine.settled()` pushed values are current, 
 are coalesced to the next frame and a just-added member is still being read; `luna.settled()`
 waits for both. An unchanged value fires no `onChange`; a prop's first value does.
 
-The mock mirrors LUNA (`docs/EVIDENCE.md`). Live tests use `UA_LIVE=1` and restore what they touch.
+The mock mirrors LUNA (`docs/EVIDENCE.md`), its playhead moving while playing too (`{ clock: false }` stops it). Live tests use `UA_LIVE=1` and restore what they touch.
 
 `ua-builder probe <url> [--expr <js>]` checks what a served page renders: headless Chrome waits
-for a connected `Luna` client with its session ready (`--wait <js>` overrides), for the DOM to
-go quiet (`--settle <ms>`, default 250), then prints the expression as JSON. `--mock` runs the
-page on `?engine=mock` with no LUNA: a demo session, or `--mock fixture.js` setting
-`globalThis.LunaMockSetup = (engine) => { ... }`. `--screenshot page.png` saves it once painted.
+for a connected `Luna` client with its session ready (`--wait <js>`), for the DOM to go quiet
+(`--settle <ms>`, default 250), then prints the expression as JSON. `--mock` runs the page on
+`?engine=mock` with no LUNA (a demo session, or `--mock fixture.js` setting
+`globalThis.LunaMockSetup = (engine) => { ... }`). `--screenshot page.png`, `--width`/`--height
+<px>` and `--full-page` are in `ua-builder probe --help`.
 
 ## 15. Inside LUNA vs a browser
 
 LUNA adds `?port=` (`Luna.isEmbeddedInLuna()`); a browser reaches LUNA on localhost, or runs on
-`?engine=mock`. LUNA before 3.1.2 loaded Add Ons from `file://` on Windows: to run there, use the
-script-tag bundle. No WebSocket auth.
-Files differ most ([FILES.md](FILES.md)); so does drawing at playback rate ([DRAWING.md](DRAWING.md)).
+`?engine=mock`. LUNA before 3.1.2 loaded Add Ons from `file://` on Windows: use the script-tag
+bundle there. No WebSocket auth. Files differ most ([FILES.md](FILES.md)); so does drawing at playback rate ([DRAWING.md](DRAWING.md)).
 
 ## 16. Units, in one line
 
-Timeline positions are ticks (96e9 per beat). Source-file offsets are nanoseconds. Lyrics
-are seconds. Meters are 0..1. Colors are packed ARGB integers. The SDK converts nothing.
+Ticks (96e9 per beat) on the timeline, nanoseconds in source files, seconds for lyrics, 0..1 meters, packed ARGB colors. The SDK converts nothing.

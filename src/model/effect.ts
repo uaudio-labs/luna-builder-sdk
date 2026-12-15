@@ -8,25 +8,29 @@
  * the plugin control named by `bypassControl`, with `bypassControlActiveLow` polarity: when it
  * is true a nonzero value means IN, otherwise (false or unreported) zero means IN. It is
  * written through the context command `set_inserts_in_out` so undo, touch and mix groups are
- * handled by the engine. {@link Effect.in} and {@link Effect.setIn} wrap that.
+ * handled by the engine. {@link Effect.in} and {@link Effect.setIn} wrap that. Some plugins
+ * (Apple AUs among them) have no bypass control: LUNA ignores IN/OUT for them (fact 255), so
+ * `setIn` rejects with `Luna.Unsupported` there. {@link Effect.bypassed} and
+ * {@link Effect.setBypassed} work on every loaded plugin, using power where IN/OUT is missing.
  *
  * @example
  * const slot = track.effects.byId('effect_0')!;
  * await slot.setPlugin('com.uaudio.uadx.1176');
  * await slot.waitForPlugin();
  * slot.pluginName.value;                          // '1176 ...'
- * await slot.setIn(false);                        // bypass
+ * await slot.setBypassed(true);                   // bypass (IN/OUT, or power where there is none)
  * slot.controls.items.map((c) => c.name.value);   // plugin parameters
  * await slot.openEditor();                        // the plugin's window in LUNA
  */
 import type { Client } from '../client/client';
 import { derived, type Prop } from '../store/prop';
-import { RequestTimeout, UAError } from '../wire/errors';
+import { RequestTimeout, UAError, Unsupported } from '../wire/errors';
 import { settle } from './settle';
 import type { Control } from './control';
 import { Controls } from './controls';
 import { Node } from './node';
-import type { PluginQueryOptions, PluginRow } from './plugins';
+import type { Plugin, PluginQueryOptions, PluginRow } from './plugins';
+import type { Event } from '../wire/port';
 
 /**
  * An insert slot's name, as LUNA writes it in `insert_type` and in the effect's path.
@@ -37,7 +41,7 @@ export type InsertSlot = 'console' | 'instrument' | 'reserved_0' | `effect_${num
 
 /** Options for {@link Effect.setPlugin} and {@link Channel.insert}. */
 export interface SetPluginOptions {
-  /** The plugin's name, stored with the slot. */
+  /** The plugin's name, stored with the slot. Default: its name in `luna.plugins`, as LUNA's own loads store it (fact 265). */
   pluginName?: string;
   /** A label for the effect; LUNA replaces it with the preset's own name when `presetUid` is given (fact 99). */
   presetName?: string;
@@ -57,6 +61,11 @@ export class Effect extends Node {
   readonly insertType: Prop<InsertSlot>;
   /** Plugin id (for example `com.uaudio.uadx.1176`), or `null` when the slot is empty. */
   readonly pluginId: Prop<string | null>;
+  /**
+   * The plugin's name as stored with the slot. LUNA's own loads store it and so does
+   * {@link setPlugin}; a slot loaded by an older SDK or another client can hold `null` or the
+   * name of the plugin it held before (fact 265): `luna.plugins.byId(id)?.name` has it then.
+   */
   readonly pluginName: Prop<string | null>;
   /** Reported by the engine; not the bypass state. See {@link in}. */
   readonly enabled: Prop<boolean>;
@@ -75,6 +84,17 @@ export class Effect extends Node {
   readonly bypassControlActiveLow: Prop<boolean | null>;
   /** IN (true) or bypassed (false); `undefined` until known or when the plugin has no bypass control. */
   readonly in: Prop<boolean | undefined>;
+  /**
+   * Whether the plugin is bypassed, for any loaded plugin: the IN/OUT state ({@link in}) where
+   * the plugin has a bypass control, and otherwise its power ({@link pluginPower}), which is
+   * how LUNA switches such a plugin off ("Disable All"). `undefined` for an empty slot and
+   * until the slot is known. Write it with {@link setBypassed}.
+   *
+   * @example
+   * button.classList.toggle('bypassed', slot.bypassed.value === true);
+   * slot.bypassed.onChange(() => button.classList.toggle('bypassed', slot.bypassed.value === true));
+   */
+  readonly bypassed: Prop<boolean | undefined>;
   /**
    * The plugin instance id, set once the plugin has loaded (fact 86). `plugin_name` is not a
    * load signal: it can stay null for a loaded plugin; the catalog has the name.
@@ -138,6 +158,16 @@ export class Effect extends Node {
       const nonzero = v !== 0;
       return this.bypassControlActiveLow.value === true ? nonzero : !nonzero;
     });
+    this.bypassed = derived([this.in, this.bypassControl, this.pluginPower, this.pluginId, this.loaded], () => {
+      if (this.isEmpty) return undefined;
+      const name = this.bypassControl.value;
+      if (name === undefined) return undefined;
+      if (name) return this.in.value === undefined ? undefined : !this.in.value;
+      // A loading plugin can report no bypass control yet: only a loaded one has none.
+      if (!this.loaded.value) return undefined;
+      const power = this.pluginPower.value;
+      return power === undefined || power === null ? undefined : !power;
+    });
   }
 
   /**
@@ -186,8 +216,16 @@ export class Effect extends Node {
    * Load a plugin into this slot (replacing any current one) and resolve once it has
    * loaded. `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
    * slot is the proof: an unknown or unusable plugin rejects with the slot's
-   * `plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
-   * to resolve on the reply alone.
+   * `plugin_error` as the code (for example `mixer.missing_plug-in`, or
+   * `mixer.audio_unit_channel_format_mismatch` for a stereo-only plugin on a mono track), and
+   * the slot is cleared again, so it is left empty rather than holding a plugin that did not
+   * load. The outcome waited for is this load's own: a slot that held another plugin, or an
+   * earlier failure, does not decide it (fact 265). Pass `wait: false` to resolve on the reply
+   * alone; the slot is then not checked or cleared.
+   *
+   * The plugin's name from `luna.plugins` is stored with the slot, as LUNA's own loads store it
+   * (`pluginName` overrides it). The `instrument` slot takes only instruments: any other
+   * plugin LUNA lists rejects with `invalid_slot` before anything is sent.
    *
    * Inside a batch {@link Session.transaction} it resolves on the reply: LUNA holds the slot's
    * pushes until the commit (fact 74), so waiting there could only time out. Wait after the
@@ -205,6 +243,14 @@ export class Effect extends Node {
    * await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
    *
    * @example
+   * // Fall back to another plugin when the first cannot load here.
+   * try {
+   *   await slot.setPlugin('com.appl.au.aufx_mrev');
+   * } catch (err) {
+   *   await slot.setPlugin('com.appl.au.aufx_rvb2');
+   * }
+   *
+   * @example
    * // Several slots as one undo step: insert inside the batch, wait after the commit.
    * await session.transaction('Add EQs', async () => {
    *   for (const s of slots) await s.setPlugin('uaudio_qi');
@@ -214,16 +260,143 @@ export class Effect extends Node {
   async setPlugin(pluginId: string, options: SetPluginOptions = {}): Promise<unknown> {
     const batch = this.client.openTransactions.get(this.sessionUid) === 'batch';
     if (batch && options.wait === true) throw new UAError('unavailable', `setPlugin(): cannot wait for ${pluginId} inside a batch transaction, which holds the slot's pushes until the commit; call slot.waitForPlugin() after it`, { path: this.path });
+    const catalog = pluginId ? await this.catalogEntry(pluginId) : undefined;
+    if (catalog && this.id === 'instrument') await this.refuseNonInstrument(pluginId, catalog);
     const insert: Record<string, unknown> = { insert_type: this.id, plugin_id: pluginId };
-    if (options.pluginName !== undefined) insert['plugin_name'] = options.pluginName;
+    const pluginName = options.pluginName ?? catalog?.name.value;
+    if (pluginName !== undefined && pluginName !== null && pluginName !== '') insert['plugin_name'] = pluginName;
     if (options.presetName !== undefined) insert['preset_name'] = options.presetName;
     if (options.presetUid !== undefined) insert['preset_uid'] = options.presetUid;
-    const reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
-    if (options.wait === false || batch) return reply;
-    await this.waitForPlugin(options.timeoutMs, pluginId);
-    const error = this.pluginError.value;
-    if (error) throw new UAError(error, `${pluginId} did not load into ${this.id}: ${error}`, { path: this.path });
+    const waiting = options.wait !== false && !batch;
+    // Know what the slot holds before sending, so the outcome of this load can be told apart
+    // from the one before it.
+    if (waiting && this.pluginId.value === undefined) await this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }).catch(() => undefined);
+    const outcome = waiting && this.pluginId.value !== pluginId ? this.watchLoad(pluginId) : undefined;
+    let reply: unknown;
+    try {
+      reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
+    } catch (err) {
+      outcome?.cancel();
+      throw err;
+    }
+    if (!waiting) return reply;
+    let error: string | null;
+    if (outcome) {
+      error = await outcome.result(options.timeoutMs ?? 10_000);
+    } else {
+      // The same plugin again: LUNA leaves the slot as it is, so its state is the answer.
+      await this.waitForPlugin(options.timeoutMs, pluginId);
+      error = this.pluginError.value ?? null;
+    }
+    if (error) {
+      // Leave the slot empty rather than holding a plugin that did not load.
+      await this.clear().catch(() => undefined);
+      throw new UAError(error, `${pluginId} did not load into ${this.id}: ${error}`, { path: this.path });
+    }
     return reply;
+  }
+
+  /** The catalog entry for `pluginId`, loading the catalog once; `undefined` if LUNA does not list it. */
+  private async catalogEntry(pluginId: string): Promise<Plugin | undefined> {
+    await this.client.plugins.load().catch(() => undefined);
+    return this.client.plugins.byId(pluginId);
+  }
+
+  /**
+   * Reject a plugin LUNA's plugins browser would not offer for the instrument slot: LUNA's
+   * `set_inserts` loads an effect there without complaint (fact 265). A plugin whose manifest
+   * says `instrument` passes at once; others are checked against `/plugins/query`. A plugin
+   * that is not installed, or a LUNA without the query, is left to LUNA.
+   */
+  private async refuseNonInstrument(pluginId: string, catalog: Plugin): Promise<void> {
+    if (catalog.installed.value === false) return;
+    if ((catalog.manifest.value?.effect_type ?? '').split(',').includes('instrument')) return;
+    let rows: PluginRow[];
+    try {
+      rows = await this.client.plugins.query({ insertType: 'instrument' });
+    } catch {
+      return;
+    }
+    if (rows.some((r) => r.pluginId === pluginId)) return;
+    throw new UAError('invalid_slot', `setPlugin(): ${pluginId} is not an instrument, and the instrument slot takes only instruments`, { path: this.path });
+  }
+
+  /**
+   * Follow the slot through the load of `pluginId` and resolve with its outcome: `null` once
+   * it has a new instance, or the `plugin_error` the mixer reports for it. Only what arrives
+   * after the slot shows `pluginId` counts. LUNA's mixer pushes `plugin_error` on every
+   * attempt, even when it repeats the error already there, while the previous instance id and
+   * error stay on the slot until then (fact 265). A new instance id seen in a read also counts,
+   * for a slot nobody subscribed to. Rejects with {@link RequestTimeout}, or with the slot's
+   * error if it shows `pluginId` with one by then.
+   */
+  private watchLoad(pluginId: string): { result(timeoutMs: number): Promise<string | null>; cancel(): void } {
+    const before = this.instanceId.value ?? null;
+    const errorBefore = this.pluginError.value ?? null;
+    let ours = false;
+    let outcome: { error: string | null } | undefined;
+    let wake: (() => void) | undefined;
+    const settleWith = (error: string | null): void => {
+      if (outcome) return;
+      outcome = { error };
+      wake?.();
+    };
+    const consider = (name: string, value: unknown): void => {
+      if (name === 'plugin_id') {
+        ours = value === pluginId;
+        return;
+      }
+      if (!ours) return;
+      if (name === 'plugin_error' && typeof value === 'string' && value !== '') settleWith(value);
+      else if (name === 'external_sdk_instance_id' && value !== null && value !== undefined && value !== before) settleWith(null);
+    };
+    const offEvent = this.client.store.onEvent((e: Event) => {
+      if (e.operation) return;
+      if (e.path.startsWith(`${this.path}/`)) {
+        const name = e.path.slice(this.path.length + 1);
+        if (!name.includes('/')) consider(name, e.data);
+      } else if (e.path === this.path && e.data !== null && typeof e.data === 'object') {
+        const data = e.data as Record<string, unknown>;
+        for (const k of ['plugin_id', 'plugin_error', 'external_sdk_instance_id']) if (k in data) consider(k, data[k]);
+      }
+    });
+    // Stored values: a new instance is ours whether or not its push was seen, and so is an
+    // error on a slot that had none.
+    const check = (): void => {
+      if (this.pluginId.value !== pluginId) return;
+      const instance = this.instanceId.value ?? null;
+      const error = this.pluginError.value ?? null;
+      if (instance !== null && instance !== before && !error) settleWith(null);
+      else if (error && errorBefore === null) settleWith(error);
+    };
+    const offs = [offEvent, this.pluginId.onChange(check), this.instanceId.onChange(check), this.pluginError.onChange(check)];
+    const cancel = (): void => {
+      for (const off of offs) off();
+    };
+    return {
+      cancel,
+      result: (timeoutMs: number) =>
+        new Promise<string | null>((resolve, reject) => {
+          const finish = (): void => {
+            clearTimeout(timer);
+            cancel();
+            resolve(outcome!.error);
+          };
+          const timer = setTimeout(() => {
+            cancel();
+            if (this.pluginId.value === pluginId && this.pluginError.value) resolve(this.pluginError.value);
+            else reject(new RequestTimeout('set_inserts', this.path, timeoutMs));
+          }, timeoutMs);
+          if (outcome) {
+            finish();
+            return;
+          }
+          wake = finish;
+          check();
+          // A push may have been missed or held back; read the slot once in case it already landed.
+          void this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }).then(check, () => {});
+        }),
+    };
   }
 
   /**
@@ -279,8 +452,71 @@ export class Effect extends Node {
     });
   }
 
-  /** Set IN (true) or bypass (false) through the engine's undoable, group-aware path. */
-  setIn(on: boolean, contextType = 'main'): Promise<unknown> {
+  /**
+   * Set IN (true) or bypass (false) through the engine's undoable, group-aware path.
+   *
+   * Rejects with `Luna.Unsupported` when the slot's plugin has no bypass control
+   * ({@link bypassControl} empty, as on Apple AUs): LUNA would answer success and change
+   * nothing (fact 255). Use {@link setBypassed} to bypass any plugin. An empty slot rejects
+   * with `empty_slot`. Inside a batch {@link Session.transaction} the slot is not checked, as
+   * LUNA holds its pushes until the commit (fact 74).
+   *
+   * @example
+   * if (slot.bypassControl.value) await slot.setIn(false);
+   */
+  async setIn(on: boolean, contextType = 'main'): Promise<unknown> {
+    if (this.client.openTransactions.get(this.sessionUid) !== 'batch') {
+      if ((await this.bypassKind('setIn')) === 'power') {
+        throw new Unsupported(`setIn(): ${this.pluginId.value} in ${this.id} has no bypass control, so LUNA has no IN/OUT for it; use setBypassed() or setPower()`);
+      }
+    }
+    return this.postInOut(on, contextType);
+  }
+
+  /**
+   * Bypass (true) or restore (false) the plugin in this slot, whatever kind it is: through
+   * IN/OUT ({@link setIn}) where it has a bypass control, and otherwise by powering it off and
+   * on ({@link setPower}), as LUNA's "Disable All" does. Either way it is one undo step that
+   * follows the channel's mix group. Reads the slot first, so it is safe right after
+   * {@link setPlugin}. An empty slot rejects with `empty_slot`; inside a batch transaction it
+   * rejects with `unavailable`, since the slot cannot be read there (fact 74).
+   *
+   * @example
+   * bypassButton.onclick = () => slot.setBypassed(slot.bypassed.value !== true);
+   */
+  async setBypassed(bypassed: boolean, contextType = 'main'): Promise<void> {
+    if (this.client.openTransactions.get(this.sessionUid) === 'batch') {
+      throw new UAError('unavailable', 'setBypassed(): cannot tell IN/OUT from power inside a batch transaction; use setIn() or setPower()', { path: this.path });
+    }
+    let kind = await this.bypassKind('setBypassed');
+    if (kind === 'unknown') {
+      await this.waitForPlugin();
+      kind = await this.bypassKind('setBypassed');
+    }
+    if (kind === 'power') {
+      await this.setPower(!bypassed, contextType);
+      return;
+    }
+    await this.postInOut(!bypassed, contextType);
+  }
+
+  /**
+   * Read the slot, then say how it is bypassed: `in-out` through its bypass control (or when
+   * LUNA does not report one either way), `power` when a loaded plugin has none, `unknown`
+   * while a plugin with none reported is still loading (it may not have reported it yet,
+   * fact 86). Rejects with `empty_slot` for an empty slot.
+   */
+  private async bypassKind(what: string): Promise<'in-out' | 'power' | 'unknown'> {
+    this.assertLive();
+    await this.client.store.load(this.path, { children: false, commands: false, flatvalue: true });
+    if (this.isEmpty) throw new UAError('empty_slot', `${what}(): ${this.id} has no plugin`, { path: this.path });
+    const name = this.bypassControl.value;
+    // A LUNA that does not report the property: send IN/OUT, as before it was checked.
+    if (name === undefined || name) return 'in-out';
+    return this.loaded.value || this.pluginError.value ? 'power' : 'unknown';
+  }
+
+  private postInOut(on: boolean, contextType: string): Promise<unknown> {
     return this.wire.post(`/sessions/${this.sessionUid}/contexts/${contextType}/commands/set_inserts_in_out`, {
       session_uid: this.sessionUid,
       channel_uid: this.channelUid,

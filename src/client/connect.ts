@@ -15,12 +15,15 @@
  * const luna = await Luna.connect({ engine: 'mock', setup: (e) => e.addSession('s', { tracks: ['Vox'] }) });
  */
 import { bootWasmEngine, type BootOptions } from '../engine/loader';
+import { addDevToolsButton, devToolsRequested } from './devtools';
 import type { LogFn, Port } from '../wire/port';
 import { MockEngine } from '../wire/mock-port';
 import { WasmPort } from '../wire/wasm-port';
 import { DEFAULT_LUNA_PORT, WebSocketPort, type SocketConstructor } from '../wire/websocket-port';
 import { Client, type Engine } from './client';
 import { locationOptions } from './detect';
+import { showReadOnlyNotice } from './read-only-notice';
+import { ensureWebSession, pageWebSession, type WebSessionRequest } from './web-session';
 
 export interface ConnectOptions {
   /** Which engine to reach: `'luna'` or `'mock'`. Default: infer from the other options and the page URL. */
@@ -48,8 +51,33 @@ export interface ConnectOptions {
   /** @hidden */
   wasm?: Omit<BootOptions, 'engineUrl'>;
   /**
-   * Where the connection reports status changes, reconnects, timeouts and listener errors.
-   * Default: warnings and errors to the console.
+   * On the wasm engine with `?debug=1`, add the small floating button that opens the engine
+   * tools. Default true; false for an Add On that opens them from its own menu with
+   * `luna.showDevTools()`.
+   *
+   * @hidden
+   */
+  devToolsButton?: boolean;
+  /**
+   * On the wasm engine, when another tab of this site already saves its work and so this tab
+   * won't (fact 279), show a bar at the top of the page that says so, and that offers a reload
+   * once the other tab closes. Default true; false for an Add On that tells the user itself:
+   * `luna.wasm?.persistStatus()?.mode === 'readonly'` is that state.
+   *
+   * @hidden
+   */
+  readOnlyNotice?: boolean;
+  /**
+   * On the wasm engine, the session to open when the engine has none: by default what the page's
+   * `luna-web-session` meta asks for (`ua-builder eject-wasm` writes it from the manifest's
+   * `"web_session": "new"`), else none. `false` opens none whatever the page says.
+   *
+   * @hidden
+   */
+  webSession?: WebSessionRequest | false;
+  /**
+   * Where the connection reports status changes, reconnects, timeouts and listener errors,
+   * and the SDK its warnings. Default: warnings and errors to the console.
    *
    * @example
    * await Luna.connect({ log: (level, message) => level !== 'debug' && console.log(level, message) });
@@ -58,6 +86,16 @@ export interface ConnectOptions {
 }
 
 export async function connect(options: ConnectOptions = {}): Promise<Client> {
+  const client = await open(options);
+  if (options.log !== undefined) client.log = options.log;
+  if (client.engine === 'wasm' && options.port_ === undefined) {
+    const request = options.webSession === undefined ? pageWebSession() : options.webSession;
+    if (request) await ensureWebSession(client, request);
+  }
+  return client;
+}
+
+async function open(options: ConnectOptions): Promise<Client> {
   if (options.port_) {
     return new Client(options.port_, options.engine ?? 'mock');
   }
@@ -70,11 +108,15 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
     return new Client(engine.port(), 'mock');
   }
   if (options.engine === 'wasm' || (options.engine === undefined && fromLocation.engine === 'wasm')) {
-    const boot: BootOptions = { ...(options.wasm ?? {}) };
+    const tools = devToolsRequested();
+    const boot: BootOptions = { ...(tools ? { keepOutput: true } : {}), ...(options.wasm ?? {}) };
     if (options.engineUrl !== undefined) boot.engineUrl = options.engineUrl;
     else if (fromLocation.engineUrl !== undefined) boot.engineUrl = fromLocation.engineUrl;
+    if (boot.store === undefined && fromLocation.engineStore !== undefined) boot.store = fromLocation.engineStore;
     const engine = await bootWasmEngine(boot);
     const port = new WasmPort(engine, options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {});
+    if (tools && options.devToolsButton !== false) addDevToolsButton(engine);
+    if (options.readOnlyNotice !== false) showReadOnlyNotice(engine);
     return new Client(port, 'wasm');
   }
   const host = options.host ?? fromLocation.host;

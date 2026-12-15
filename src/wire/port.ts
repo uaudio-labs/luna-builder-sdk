@@ -81,6 +81,14 @@ export interface GetOptions {
 export interface SubscribeOptions {
   /** Receive changes for the whole subtree, not just this node and its direct properties. */
   recursive?: boolean;
+  /**
+   * With `recursive`, leave out changes whose path below the subscribed node, or whose
+   * property, has a segment of one of these names: `['meters']` keeps the session's meter
+   * levels off a whole-session subscription (fact 262). Subscribe to a left-out node on its own
+   * to get it. Several handlers on one path share one wire subscription, which leaves out only
+   * the names every one of them leaves out. A LUNA without the option sends everything.
+   */
+  excludedNames?: readonly string[];
 }
 
 /**
@@ -148,6 +156,28 @@ export function getOptionsToParams(options: GetOptions | undefined): Record<stri
     params[WIRE_KEYS[key]] = typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
   }
   return params;
+}
+
+/**
+ * The names a shared recursive wire subscription leaves out: those every handler on it leaves
+ * out, sorted and comma-joined for `excluded_names`. `''` when any handler wants everything.
+ */
+export function sharedExclusions(lists: Iterable<readonly string[]>): string {
+  let shared: Set<string> | undefined;
+  for (const list of lists) {
+    const names = new Set(list.filter((n) => n.length > 0));
+    shared = shared === undefined ? names : new Set([...shared].filter((n) => names.has(n)));
+    if (shared.size === 0) return '';
+  }
+  return shared === undefined ? '' : [...shared].sort().join(',');
+}
+
+/** True when `eventPath`, below `subPath`, has a segment named in `excluded` (a comma list). */
+export function excludedBelow(subPath: string, eventPath: string, excluded: string): boolean {
+  if (excluded === '') return false;
+  const names = excluded.split(',');
+  const rest = subPath === '/' || subPath === '' ? eventPath : eventPath.slice(subPath.length);
+  return rest.split('/').some((segment) => segment !== '' && names.includes(segment));
 }
 
 /** Property updates arrive on `<node>/<prop>/value`; the model addresses `<node>/<prop>`. */

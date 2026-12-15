@@ -159,7 +159,8 @@ await clip.midi.deleteNotes([clip.midi.notes.items[0]!]);
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

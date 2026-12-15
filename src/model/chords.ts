@@ -1,7 +1,8 @@
 /**
  * LUNA's Chord ruler: `/sessions/<uid>/chords/<rowid>`. Each entry is a name (the chord
  * symbol, as typed) at a tick; the ruler holds at most one chord per tick and a chord lasts
- * until the next one (fact 100). Reached as `session.musical.chords`.
+ * until the next one (fact 100). From LUNA 3.1.3 each entry also carries the chord LUNA read
+ * from that name (fact 263), as {@link Chord.structure}. Reached as `session.musical.chords`.
  *
  * @example
  * await session.musical.ready();
@@ -9,9 +10,10 @@
  * await session.musical.addChord(0, 'Cmaj7');
  * await chord.rename('C/E');
  * Luna.parseChord('Am7/G');   // { root: 'A', type: 'm7', bass: 'G' }
+ * chord.structure.value;      // { kind: 'chord', root: 0, bass: 4, intervals: [0, 4, 7], ... }
  */
 import type { Client } from '../client/client';
-import type { Prop } from '../store/prop';
+import { derived, type Prop } from '../store/prop';
 import { UAError } from '../wire/errors';
 import { Collection } from './collection';
 import { Node } from './node';
@@ -70,6 +72,54 @@ export function parseChord(name: string): ParsedChord | undefined {
   return { root: noteName(match[1]!), type: match[2]!, bass: match[3] === undefined ? null : noteName(match[3]) };
 }
 
+/**
+ * The chord LUNA read from a Chord ruler name (fact 263), as {@link Chord.structure} gives it.
+ * `kind` says what LUNA made of the name:
+ *
+ * - `'chord'`: a chord symbol. `root` and `bass` are pitch classes (0 = C ... 11 = B); `bass`
+ *   equals `root` except for a slash chord. `intervals` are ascending semitones from the root,
+ *   starting at 0, and may pass the octave (14 is a 9th). The slash bass is not in them.
+ *   `rootFifths` and `bassFifths` keep the written spelling as a position on the circle of
+ *   fifths (C = 0, G = 1, F = -1, Bb = -2, F# = 6); absent when LUNA has no spelling.
+ * - `'no_chord'`: the `N.C.` marker.
+ * - `'label'`: text that is no chord symbol, such as `Verse riff` or `Chorus`.
+ */
+export type ChordStructure =
+  | { kind: 'chord'; name: string; root: number; bass: number; intervals: number[]; rootFifths?: number; bassFifths?: number }
+  | { kind: 'no_chord'; name: string }
+  | { kind: 'label'; name: string };
+
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
+
+/**
+ * @internal Read the JSON LUNA stores next to a chord's name (fact 263). `undefined` when
+ * there is none (LUNA before 3.1.3), when it does not parse or has only some of the chord
+ * members, and when it was made from another name than `name`: a LUNA older than 3.1.3 that
+ * renamed the chord left it behind, and LUNA itself then reads the name instead. Members it
+ * does not know are ignored, as LUNA ignores them.
+ */
+export function readChordStructure(json: unknown, name: string | undefined): ChordStructure | undefined {
+  if (typeof json !== 'string' || json === '' || name === undefined) return undefined;
+  let doc: unknown;
+  try {
+    doc = JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+  if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) return undefined;
+  const d = doc as Record<string, unknown>;
+  if (typeof d['name'] !== 'string' || d['name'] !== name) return undefined;
+  if (d['no_chord'] === true) return { kind: 'no_chord', name };
+  if (!('root' in d) && !('bass' in d) && !('intervals' in d)) return { kind: 'label', name };
+  const { root, bass, intervals } = d;
+  if (!isInt(root) || !isInt(bass) || root < 0 || root > 11 || bass < 0 || bass > 11) return undefined;
+  if (!Array.isArray(intervals) || intervals.length === 0 || !intervals.every(isInt)) return undefined;
+  const chord: ChordStructure = { kind: 'chord', name, root, bass, intervals: [...intervals] };
+  if (isInt(d['root_fifths'])) chord.rootFifths = d['root_fifths'];
+  if (isInt(d['bass_fifths'])) chord.bassFifths = d['bass_fifths'];
+  return chord;
+}
+
 /** A chord to write with `musical.setChords`. */
 export interface ChordSpec {
   tick: number;
@@ -87,6 +137,23 @@ export class Chord extends Node {
   readonly location: Prop<number>;
   /** The chord symbol as LUNA shows it, e.g. `Am7`, `C/E`. */
   readonly name: Prop<string>;
+  /**
+   * The chord LUNA read from {@link name} (fact 263): root, bass and intervals, or that the
+   * name is `N.C.` or a label. This is LUNA's own reading, the one its playback, Chord Builder
+   * and chord tracks use, so prefer it to {@link parsed} where it is there. `undefined` on LUNA
+   * before 3.1.3, which stores only the name, and for a chord a LUNA before 3.1.3 renamed
+   * since: read {@link parsed} then. It follows renames and undo.
+   *
+   * @example
+   * const s = chord.structure.value;
+   * if (s?.kind === 'chord') {
+   *   const pitchClasses = s.intervals.map((i) => (s.root + i) % 12);   // C/E: [0, 4, 7]
+   *   const bassNote = 36 + s.bass;                                     // E1 for C/E
+   * } else if (s === undefined) {
+   *   const fallback = chord.parsed;   // LUNA before 3.1.3: root, type and bass as text
+   * }
+   */
+  readonly structure: Prop<ChordStructure>;
 
   /** @internal */
   constructor(
@@ -98,13 +165,21 @@ export class Chord extends Node {
     this.rowid = this.prop<number>('rowid');
     this.location = this.prop<number>('location');
     this.name = this.prop<string>('name');
+    // The JSON and the name arrive as two pushes; until both have, the name check hides a stale reading.
+    const stored = this.prop<string | null>('chord');
+    this.structure = derived([this.name, stored], () => readChordStructure(stored.value, this.name.value), { distinct: true });
   }
 
   private get row(): number {
     return this.rowid.value ?? Number(this.id);
   }
 
-  /** {@link name} split into root, type and bass; `undefined` for text that is not a chord. */
+  /**
+   * {@link name} split into root, type and bass by the SDK; `undefined` for text that is not a
+   * chord. It works on every LUNA, but reads names as text and can differ from LUNA: it takes
+   * `Chorus` as a C chord and does not read `C6/9`. Where {@link structure} is there, it is
+   * LUNA's own reading.
+   */
   get parsed(): ParsedChord | undefined {
     return this.name.value === undefined ? undefined : parseChord(this.name.value);
   }

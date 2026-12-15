@@ -20,8 +20,9 @@ import { Context } from './context';
 import { Controls } from './controls';
 import type { Control } from './control';
 import { Warps } from './warps';
-import { derived, type Prop, type WritableProp } from '../store/prop';
+import { derived, writable, type Prop, type WritableProp } from '../store/prop';
 import { MidiClip } from './midi';
+import { float } from '../wire/codec';
 import { Disposed, UAError } from '../wire/errors';
 import { Node } from './node';
 import { midiByte, requireTick, settle } from './settle';
@@ -31,6 +32,11 @@ import type { TransactionMode } from './session';
 export type ClipType = 'audio' | 'video' | 'midi';
 
 const CLIP_TYPES: Record<number, ClipType> = { 0: 'audio', 1: 'video', 2: 'midi' };
+/** The clip gain range LUNA clamps to, dB (fact 228). */
+const CLIP_GAIN_MIN_DB = -144;
+const CLIP_GAIN_MAX_DB = 48;
+/** `separate_and_edit_clips` takes the context as LUNA's integer `EContextType`: the main window is 0. */
+const CONTEXT_TYPE_MAIN = 0;
 
 /** The engine sends clip_type as 0/1/2 or as a string; normalise to the string form. */
 export function clipTypeFrom(raw: unknown): ClipType | undefined {
@@ -122,7 +128,17 @@ export class Clip extends Node {
   readonly sourceStop: Prop<number>;
   /** Uid of the source audio file under the session's workspace `audio` folder. */
   readonly sourceUid: Prop<string>;
-  /** Clip gain in dB. */
+  /**
+   * Clip gain in dB, the static gain LUNA's Clip Gain edit sets (fact 228). `set(dB)` is that
+   * edit: it selects the clip's range on its playlist, sends LUNA's `separate_and_edit_clips`,
+   * puts the user's selection back, and resolves once LUNA reports the new gain. As in LUNA,
+   * the value is clamped to -144..48 dB, any clip-gain line on the clip is cleared, and it is
+   * one undo step. LUNA edits what plays over that range, so a clip that another clip on its
+   * playlist overlaps is refused with `unavailable`: edit {@link gainControl} for such a clip.
+   * A clip not reached through a playlist rejects with `unavailable` too.
+   *
+   * @example await clip.gain.set(-6);
+   */
   readonly gain: WritableProp<number>;
   /** Stacking layer on its playlist; the higher layer plays where clips overlap. */
   readonly layer: Prop<number>;
@@ -163,7 +179,7 @@ export class Clip extends Node {
     this.sourceStart = this.prop<number>('source_start');
     this.sourceStop = this.prop<number>('source_stop');
     this.sourceUid = this.prop<string>('source_uid');
-    this.gain = this.writableProp<number>('gain');
+    this.gain = writable(this.prop<number>('gain'), (dB) => this.setGain(dB));
     this.layer = this.prop<number>('layer');
     const mute = this.prop<unknown>('mute');
     this.muted = derived([mute], () => (mute.value === undefined || mute.value === null ? undefined : mute.value === true || mute.value === 1) as boolean);
@@ -237,7 +253,7 @@ export class Clip extends Node {
   /**
    * The clip gain control (fact 228): its `automation` lane is the clip-gain envelope, in dB,
    * with ticks relative to the clip's start, edited with the usual breakpoint verbs. Its value
-   * follows {@link gain}. {@link clipGainAt} evaluates the lane as LUNA does.
+   * is the static gain: {@link gain}'s `set` sets it and clears the lane. {@link clipGainAt} evaluates the lane as LUNA does.
    *
    * @example
    * await clip.gainControl.load();
@@ -455,6 +471,27 @@ export class Clip extends Node {
     const pieces = () => ticks.map((t, i) => this.siblingList().items.find((c) => c.start.value === t && c.stop.value === (ticks[i + 1] ?? stop)));
     await settle(() => this.stop.value === ticks[0] && pieces().every((p) => p !== undefined), 'split clip', this.settleOptions());
     return [this, ...(pieces() as Clip[])];
+  }
+
+  /**
+   * LUNA's Clip Gain (fact 228). Writing the clip's own `gain` field changes nothing that
+   * plays, so this sends the command LUNA's GUI sends, over the clip's exact range.
+   */
+  private async setGain(dB: number): Promise<void> {
+    const [start, stop] = this.bounds('gain.set');
+    if (typeof dB !== 'number' || !Number.isFinite(dB)) throw new UAError('out_of_range', 'gain.set(): dB must be a finite number', { path: this.path });
+    const value = Math.min(CLIP_GAIN_MAX_DB, Math.max(CLIP_GAIN_MIN_DB, dB));
+    // LUNA splits a clip that crosses the selection's edges and edits every clip inside it.
+    const others = this.siblingList().items.filter((c) => c.id !== this.id && (c.start.value ?? 0) < stop && (c.stop.value ?? 0) > start);
+    if (others.length) {
+      throw new UAError('unavailable', `gain.set(): ${others.length === 1 ? 'another clip overlaps' : `${others.length} other clips overlap`} this one on its playlist, and LUNA's Clip Gain would split or change it; set the clip's gainControl instead`, { path: this.path });
+    }
+    await this.keepingSelection(async () => {
+      await this.context.select({ focus: 'timeline', startTick: start, stopTick: stop, playlistUids: [this.playlistUid] });
+      // LUNA reads a whole-number `value` as 0, so it goes as a float literal (fact 228).
+      await this.contextPost('separate_and_edit_clips', { context_type: CONTEXT_TYPE_MAIN, property: 'gain', value: float(value) });
+    });
+    await settle(() => this.gain.value === value, 'set clip gain', this.refreshingOptions());
   }
 
   /**

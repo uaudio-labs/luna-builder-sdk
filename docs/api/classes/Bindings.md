@@ -131,10 +131,14 @@ input.addEventListener('blur', done, { once: true });
 ### on()
 
 ```ts
-on(prop, listener): Unsubscribe;
+on(
+   prop, 
+   listener, 
+   options): Unsubscribe;
 ```
 
-Subscribe to `prop` for as long as the group lives.
+Subscribe to `prop` for as long as the group lives. With `{ now: true }` the listener
+also runs once straight away, so the first paint needs no separate call.
 
 #### Parameters
 
@@ -142,6 +146,8 @@ Subscribe to `prop` for as long as the group lives.
 | ------ | ------ |
 | `prop` | [`Prop`](../interfaces/Prop.md)\<`unknown`\> |
 | `listener` | () => `void` |
+| `options` | \{ `now?`: `boolean`; \} |
+| `options.now?` | `boolean` |
 
 #### Returns
 
@@ -150,7 +156,7 @@ Subscribe to `prop` for as long as the group lives.
 #### Example
 
 ```ts
-bindings.on(track.name, () => { label.textContent = track.name.value ?? ''; });
+bindings.on(track.name, () => { label.textContent = track.name.value ?? ''; }, { now: true });
 ```
 
 ***

@@ -219,6 +219,20 @@ describe('Luna.bindDrag', () => {
 });
 
 describe('Luna.Bindings', () => {
+  it('runs an on() listener once at once with { now: true }, then on each change', async () => {
+    const { engine, pan, settle } = await strip();
+    const group = new Luna.Bindings();
+    const seen: (string | undefined)[] = [];
+    group.on(pan.display, () => seen.push(pan.display.value), { now: true });
+    expect(seen).toHaveLength(1);
+    engine.setValue(pan.path, 'string_value', 'L10');
+    await settle();
+    expect(seen.at(-1)).toBe('L10');
+    group.dispose();
+    group.on(pan.display, () => seen.push('after dispose'), { now: true });
+    expect(seen).not.toContain('after dispose');
+  });
+
   it('releases every listener and binding it holds on clear, and stays usable', async () => {
     const { engine, gain, pan, settle } = await strip();
     const group = new Luna.Bindings();

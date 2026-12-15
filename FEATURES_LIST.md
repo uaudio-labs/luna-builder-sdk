@@ -29,8 +29,10 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 ## Sessions
 
 - List, open and create sessions, and follow the focused one.
-- Read the session's name, undo state (with the newest entry's uid) and change count; undo and
+- Read the session's name, undo state (with the current entry's uid) and change count; undo and
   redo, resolving once the restored values are in the model; save.
+- Follow the undo history, entries from every client with each one done, current or left to
+  redo (`session.undoHistory`), and undo or redo to any entry in one step (`session.undoTo`).
 - Group many edits into one undo step with `session.transaction()`, or a live gesture with
   `{ continuous: true }`; a transaction is aborted when its page goes away, and
   `session.abortTransaction()` ends one another client left open.
@@ -63,7 +65,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 ## Tracks, buses and mixing
 
-- List tracks in order, the master bus and aux buses; find the track the user is working on.
+- List tracks in order, the master bus, aux buses, and the click and count-in tracks
+  (`session.clickTrack`, `session.countInTrack`); find the track the user is working on.
 - Follow the track or bus LUNA has focused, with no fallback when nothing is focused
   (`session.focusedChannel`).
 - List tracks and buses together in LUNA's order, and reorder them.
@@ -71,8 +74,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Folder tracks: create summing or container folders, create tracks inside a folder, move
   tracks and folders between folders, change a folder's mode, and read the hierarchy.
 - Read and set track name, type, colour and record enable.
-- Gain, pan, mute and solo as controls with real, normalized and display values, and reset to
-  default.
+- Gain, pan, mute, solo and solo safe as controls with real, normalized and display values, and
+  reset to default, on tracks and buses alike.
 - Stereo pans (left and right) as well as mono pan.
 - Fader tapers (`Luna.Taper`, `control.taper`): LUNA's dB ↔ fader-position tables and hash-mark
   dB values, following LUNA when a summing console changes a fader's taper.
@@ -80,9 +83,9 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Sends: assign, unassign, retarget and move, and read where each send goes.
 - Bind sliders, knobs and drag gestures to controls so each user edit is one undo step and one
   automation pass (`Luna.bindRange`, `Luna.bindDrag`, `Luna.bindGesture`).
-- Keep listeners and bindings for rebuilt UI together with `Luna.Bindings`, and rebuild only
-  when no drag is in progress.
-- Rename a track as LUNA's own rename does, and duplicate one to get the new track.
+- Keep listeners and bindings for rebuilt UI together with `Luna.Bindings`, painting once at
+  once with `{ now: true }`, and rebuild only when no drag is in progress.
+- Rename a track or bus as LUNA's own rename does, and duplicate one to get the new track or bus.
 - Delete a bus, or a folder with everything in it, and apply a track preset to a bus.
 - Make tracks from device inputs.
 - Route a track's MIDI to another track, a bus, an effect slot or a MIDI device.
@@ -108,6 +111,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Map a clip's timeline positions to its source file, past its edges too, to see how far a
   trim can go (`clip.sourceRangeAt()`).
 - Compiled clips: what each lane actually plays once overlapping clips are resolved.
+- Copy part of a compiled clip to a new clip, on its lane or another track's, keeping gain and
+  time stretch without fades (`seg.copyRange()`).
 - Fades and crossfades on audio clips, with fade shapes and curves.
 - Take lanes: make new playlists and switch the active one.
 - Select a range across tracks, then duplicate, nudge, move or copy what is selected.
@@ -169,7 +174,10 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 - List installed plugins, find them by name or category, and query LUNA for search text,
   categories, favorites and what a given slot accepts.
-- Insert a plugin, clear a slot and bypass it.
+- Insert a plugin, clear a slot and bypass it, through IN/OUT or, for a plugin without it,
+  power (`slot.bypassed`, `slot.setBypassed()`).
+- Show a parameter's value even where the plugin gives no display text
+  (`control.displayOrValue`).
 - Insert plugins on many tracks or buses as one undo step and wait until all have loaded
   (`session.insertPlugins()`).
 - Read and write a plugin's parameters as controls, following undo and redo of a plugin load.
@@ -193,8 +201,12 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Add, rename, move and delete markers, with bar|beat and seconds that follow the tempo map.
 - Set tempo, time signature and key signature, and read the key in effect at any tick.
 - Read and write LUNA's Chord ruler, and parse chord symbols (`Luna.parseChord`).
+- Read the chord LUNA reads from each Chord ruler name: root, bass and intervals, `N.C.`, or a
+  text label.
 - Convert between ticks, bars and beats, and seconds through the tempo map; reads report a
   tempo map that has not loaded instead of assuming a tempo, and a change event follows tempo edits.
+- List LUNA's grid lines in a range for any grid size and modifier (`timeline.gridTicks`), and
+  read or set the grid modifier.
 
 ## Analysis
 
@@ -231,6 +243,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 - Bounce channels over a range, bounce the main bus over a range to a WAV file of your own
   (`session.bounceMain()`), or run LUNA's export of the whole session.
+- Render a range of one track to a new audio source, ready to place as a clip
+  (`session.bounceRange()`).
 - Follow a render's progress, wait for it, and abort or delete it.
 
 ## Storage and secrets
@@ -239,8 +253,8 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
   undoable or non-undoable edits.
 - Keep API keys and tokens in the OS keychain, scoped to the Add On's install (`luna.secrets`).
 - Read LUNA's own preferences.
-- Keep small JSON values across sessions and launches in a preference context
-  (`luna.preferences.context()`). Contexts are shared, not private to an Add On.
+- Keep small JSON values on the computer across sessions, launches and Add On updates in
+  global storage (`luna.storage.context()`). Contexts are shared, not private to an Add On.
 
 ## LUNA's UI and Add Ons
 
@@ -256,7 +270,9 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 ## Add On types and manifest
 
-- Window, editor (docked under the Timeline), browser and app Add Ons.
+- Window, editor (docked under the Timeline), browser, app and page Add Ons, by `target` or
+  `targets`: an app stands on its own and is listed as an app; a page fills LUNA's window as one
+  more LUNA page.
 - Add Ons the user can move between window, browser and editor (`targets`), read back as
   `Luna.AddOn.targets`, with `Luna.addOnTarget()` naming the host a page was loaded in.
 - Floating windows and windows that open with the session.
@@ -266,8 +282,10 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
   `luna.plugins.unmetRequirements()` let a page check the same.
 - Window size limits (`min_width`, `min_height`, `max_width`, `max_height`), and a page that
   reads and sets its own window's size (`luna.gui.thisInstance()`, `resize()`).
+- Every page of an Add On open in LUNA (`addOn.instances`, followed by
+  `luna.gui.addOns.watch()`), and `addOn.show()` resolving to the page it opened.
 - `show_with_session` windows whose size and open state are saved with each session, and
-  app Add Ons a session keeps and reopens with.
+  app and page Add Ons a session keeps and reopens with.
 - Windows of a fixed size (`fixed_size`), pages that keep running while hidden
   (`run_hidden`), and pages unloaded when closed (`unload_on_close`, which new Add Ons
   declare and LUNA now defaults to unless `run_hidden`).
@@ -279,6 +297,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 ## Escape hatch
 
 - Get, set, post and subscribe to any engine path with `luna.raw`.
+- Subscribe to a whole subtree less the nodes of some names (`excludedNames`, e.g. meters).
 - Read any untyped property or call any command on a node.
 
 ## Errors
@@ -290,11 +309,16 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 - `Luna.MockEngine`, an in-memory LUNA for fast unit tests, with the requests, touches and
   transactions it saw, pushes held inside a batch transaction as LUNA does (`holdBatchPushes`),
-  and an undo stack that records control writes after LUNA's delay (`undoEntryDelayMs`).
+  and an undo history that records control writes after LUNA's delay (`undoEntryDelayMs`), as
+  LUNA lists it (`addUndoEntry` adds one by name).
+- Select a track as a click in LUNA does, so it becomes the focused channel
+  (`engine.selectTrack`).
 - Inject failures and engine-side changes, and wait deterministically for pushes and
   notifications.
 - Run a served page headless and check what it renders, on LUNA or the mock, with screenshots
   (`ua-builder probe`).
+- A moving playhead in `Luna.MockEngine` while playing, looping as LUNA does (`clock: false`
+  to drive it yourself).
 - Mock jobs, groups, lyrics, warps, devices' inputs and outputs, Auto Gain and preference files
   in `Luna.MockEngine`.
 
@@ -303,9 +327,11 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - `new`: scaffold an Add On, in JavaScript or TypeScript (`--template add-on-typescript`).
 - `serve`: serve an Add On for a browser, moving to a free port when needed.
 - `test`: run an Add On's tests.
-- `install`: link an Add On into LUNA's Add Ons folder.
+- `install`: link an Add On into LUNA's Add Ons folder (macOS), or copy it (Windows), where
+  installing again updates the copy.
 - `pack`: build a `.lunaaddon` file to share, leaving out sources and build files.
 - Listing screenshot (`"screenshot"` in the manifest), made by `pack` when missing.
+- Listing icon (`"icon"` in the manifest) made by `pack` when missing, picturing what the Add On does.
 - `probe`: check a served page in headless Chrome.
 - `doctor`: check the setup and print the SDK version.
 - `tree`: print or snapshot the shape of LUNA's nodes.

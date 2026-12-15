@@ -59,13 +59,16 @@ export class Bindings {
   }
 
   /**
-   * Subscribe to `prop` for as long as the group lives.
+   * Subscribe to `prop` for as long as the group lives. With `{ now: true }` the listener
+   * also runs once straight away, so the first paint needs no separate call.
    *
    * @example
-   * bindings.on(track.name, () => { label.textContent = track.name.value ?? ''; });
+   * bindings.on(track.name, () => { label.textContent = track.name.value ?? ''; }, { now: true });
    */
-  on(prop: Prop<unknown>, listener: () => void): Unsubscribe {
-    return this.add(prop.onChange(listener));
+  on(prop: Prop<unknown>, listener: () => void, options: { now?: boolean } = {}): Unsubscribe {
+    const off = this.add(prop.onChange(listener));
+    if (options.now && !this.disposed) listener();
+    return off;
   }
 
   /**

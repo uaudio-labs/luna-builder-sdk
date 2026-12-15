@@ -34,7 +34,7 @@ const source = file
   : await session.importPath(path);             // Path route: luna.gui.chooseFiles() or Luna.onPathDrop(), in LUNA
 
 // Only if and when you want it on a track:
-await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
 ```
 
 Each resolves once the session lists the new source. `session.importFile(path)` is
@@ -55,7 +55,7 @@ different: it runs LUNA's File > Import, which always makes a clip.
 | `luna.gui.addBlessedFolder(path)` / `removeBlessedFolder(path)` | a folder | LUNA asks the user to let every Add On read it / stops letting them; watch `luna.gui.blessedFolders` | `/gui` |
 | `luna.gui.serveMediaFile(addOnId, path)` | any file in a blessed folder, else an audio, video or MIDI file | a URL your page loads it from (`<video src>`, `<img src>`, XMLHttpRequest) | `/gui` |
 
-- Place a source with `session.insertClip({ sourceUid: source.id, ... })`.
+- Place a source with `session.insertClip({ sourceUid: source.id, sourceStopNs: source.length.value, ... })`: an audio clip needs the part of the source it plays, in nanoseconds.
 - A MIDI file: `importFile(path)` from a path, or parse a `File` in the page and write notes
   with `clip.addNotes()`.
 - `uploadFile` of bytes already in the session resolves to the existing source: LUNA stores
@@ -75,7 +75,7 @@ zone.addEventListener('drop', (e) => { e.preventDefault(); load(e.dataTransfer.f
 async function load(file) {
   const audio = await new AudioContext().decodeAudioData(await file.arrayBuffer()); // in the page
   const source = await session.uploadFile({ bytes: file, onProgress: (sent, total) => (bar.value = sent / total) });
-  await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+  await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
 }
 ```
 

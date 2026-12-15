@@ -130,7 +130,7 @@ once when nothing is being fetched.
 #### Example
 
 ```ts
-await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
 await Luna.settle(() => lane.clips.items.length > before, 'insert clip');
 await lane.clips.membersReady();
 lane.clips.items.at(-1).start.value;   // loaded, not undefined

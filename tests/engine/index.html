@@ -120,6 +120,31 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     const a = luna.wasm.audio();
     return JSON.stringify(a);
   });
+  await step('serveMediaFile serves a bounce from the engine file system (fact 266)', async () => {
+    // A 1 s stereo 16-bit tone, uploaded, on a track, bounced through the Main Output.
+    const sr = 48000, n = sr, b = new ArrayBuffer(44 + n * 4), v = new DataView(b);
+    const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 4, true);
+    for (let i = 0; i < n; i++) { const x = Math.sin((i * 2 * Math.PI * 220) / sr) * 9000; v.setInt16(44 + i * 4, x, true); v.setInt16(46 + i * 4, x, true); }
+    const source = await session.uploadFile({ bytes: b, name: 'lane-tone.wav' });
+    const [tone] = await session.newTrack({ name: 'Lane Tone', stemFormat: 'stereo' });
+    await session.insertClip({ trackUid: tone.id, sourceUid: source.id, startTick: 0, stopTick: 2 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
+    const outputPath = '/home/web_user/engine-lane-bounce.wav';
+    const { render } = await session.bounceMain({ outputPath, range: { startTick: 0, stopTick: 2 * Luna.TICKS_PER_BEAT } });
+    await render.done();
+    const url = await luna.gui.serveMediaFile('com.example.lane', outputPath);
+    assert(url.startsWith('blob:'), 'url ' + url);
+    const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+    const tag = (at) => String.fromCharCode(...bytes.subarray(at, at + 4));
+    assert(tag(0) === 'RIFF' && tag(8) === 'WAVE', 'header ' + tag(0) + tag(8));
+    assert(bytes.length > 100000, 'only ' + bytes.length + ' bytes: an empty render?');
+    let code = '';
+    try { await luna.gui.serveMediaFile('com.example.lane', '/home/web_user/nothing-here.wav'); } catch (e) { code = e.code; }
+    assert(code === 'uasrv.filesystem_error', 'missing file code ' + code);
+    await tone.delete();
+    return bytes.length + ' bytes';
+  });
   await step('missing path answers {} as on native (fact 10)', async () => {
     let code = '';
     let got;

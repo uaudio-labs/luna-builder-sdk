@@ -7,6 +7,8 @@ const define = { __PACKAGE_VERSION__: JSON.stringify(JSON.parse(readFileSync('pa
 // Outputs:
 //   dist/index.{js,cjs} + dist/wire/index.{js,cjs}  — module consumers, `import { Luna } from '@uaudio/luna-builder-sdk'`
 //   dist/luna.global.js                                — script-tag consumers, `globalThis.Luna`
+//   dist/luna-devtools.js                              — the dev tools panel, loaded from beside the wasm engine
+//                                                        only when a page asks for it (src/client/devtools.ts)
 // The IIFE has its own entry because `export * as Luna` would otherwise put everything under Luna.Luna.
 // Windows loads Add Ons from file://, where module scripts are blocked, so the IIFE is not optional.
 //
@@ -34,6 +36,15 @@ export default defineConfig([
     entry: { luna: 'src/global.ts' },
     format: ['iife'],
     globalName: 'Luna',
+    sourcemap: true,
+    define,
+    target: 'es2022',
+    platform: 'browser',
+  },
+  {
+    entry: { 'luna-devtools': 'src/devtools/index.ts' },
+    format: ['iife'],
+    outExtension: () => ({ js: '.js' }),
     sourcemap: true,
     define,
     target: 'es2022',

@@ -28,7 +28,7 @@ const status = await luna.raw.get('/status', { propfilter: 'version', children: 
 console.log(`LUNA ${status?.properties?.version} · engine ${luna.engine}`);
 
 await luna.sessions.ready();
-const open = luna.sessions.items.items;
+const open = luna.sessions.items;
 if (open.length && !flag('--replace')) {
   console.error(`A session is open ("${open[0].name.value ?? open[0].uid}"). LUNA is single-session: creating a new one closes it.`);
   console.error('Re-run with --replace to do that anyway. Its state is kept on disk and can be reopened from LUNA.');

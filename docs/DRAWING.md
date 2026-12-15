@@ -27,7 +27,9 @@ alone brought it back to 60 with meters stepping every 33 ms, LUNA's own rate.
 4. **Write the DOM only when the value moved.** `if (el.textContent !== text) el.textContent
    = text;` for counters and readouts; a rewrite that changes nothing can still repaint.
 5. **Listen only to what is shown.** `meter.onChange` subscribes the meter while it has a
-   listener; release it when the strip goes away (`Luna.Bindings` does this).
+   listener; release it when the strip goes away (`Luna.Bindings` does this). LUNA sends a
+   meter only to pages that use it: a meter subscribes while it has a listener, and for two
+   seconds after its level is read.
 6. **In your own frame loop, read values, not listener state.** A prop's `value` moves as soon
    as the push lands, and its `onChange` listeners run at the next frame. A
    `requestAnimationFrame` loop can therefore see `playing.value === true` before a

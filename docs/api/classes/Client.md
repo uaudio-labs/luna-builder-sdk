@@ -22,6 +22,7 @@
 | <a id="secrets"></a> `secrets` | `readonly` | [`Secrets`](Secrets.md) | API keys and tokens in the OS credential store, scoped to this Add On (page memory outside LUNA). |
 | <a id="sessions"></a> `sessions` | `readonly` | [`Sessions`](Sessions.md) | Open sessions and the commands that create or open them. |
 | <a id="status"></a> `status` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`PortStatus`](../type-aliases/PortStatus.md)\> | Connection status as a [Prop](../interfaces/Prop.md). |
+| <a id="storage"></a> `storage` | `readonly` | [`GlobalStorage`](GlobalStorage.md) | Global storage: small JSON values kept on this computer across sessions, launches and updates of the Add On (facts 232, 267). Shared: any Add On can read any context. **Example** `const store = luna.storage.context('com.example.my-add-on'); await store.set('presets', presets);` |
 | <a id="store"></a> `store` | `readonly` | [`Store`](Store.md) | The path-keyed mirror the domain objects read from. |
 | <a id="workspace"></a> `workspace` | `readonly` | [`Workspace`](Workspace.md) | Session packages on disk and the workspace query. |
 

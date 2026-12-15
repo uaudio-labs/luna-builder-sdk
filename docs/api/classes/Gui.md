@@ -8,7 +8,7 @@
 
 | Property | Modifier | Type | Description | Inherited from |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="addons"></a> `addOns` | `readonly` | [`Collection`](Collection.md)\<[`AddOn`](AddOn.md)\> | Installed Add Ons, by manifest id in lowercase (`byId('com.example.foo')`). | - |
+| <a id="addons"></a> `addOns` | `readonly` | [`Collection`](Collection.md)\<[`AddOn`](AddOn.md)\> | Installed Add Ons, by manifest id in lowercase (`byId('com.example.foo')`). Its `watch()` is recursive unless given `{ recursive: false }`, so each Add On's [AddOn.instances](AddOn.md#instances) loads with it and follows the pages LUNA opens and closes (fact 270). **Example** `await luna.gui.addOns.watch().ready; const open = luna.gui.addOns.items.filter((a) => a.instances.items.length > 0);` | - |
 | <a id="armmode"></a> `armMode` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | Record-arm mode of LUNA's transport bar. | - |
 | <a id="blessedfolders"></a> `blessedFolders` | `readonly` | [`Prop`](../interfaces/Prop.md)\<readonly `string`[] \| `undefined`\> | The blessed folders (fact 133): the folders the user lets every Add On read, as absolute paths with links resolved. [listFiles](#listfiles) and [listAllFiles](#listallfiles) list anything in them, and [serveMediaFile](#servemediafile) gives a URL for any file in them, of any type, but hidden ones. The user manages them in LUNA's Settings > Add Ons > FOLDERS; a page asks for one with [addBlessedFolder](#addblessedfolder). `undefined` until known, and on a LUNA without them. Follows LUNA once [watchBlessedFolders](#watchblessedfolders) has run. | - |
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
@@ -543,7 +543,8 @@ for (const entry of folder ? await luna.gui.listFiles(folder) : []) {
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

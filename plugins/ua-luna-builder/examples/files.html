@@ -291,7 +291,7 @@ async function start() {
     // or the connection dropped) is an unhandled rejection.
     const rebind = () => void bindSession().catch((e) => { $('status').textContent = `${e.code ?? ''} ${e.message}`; });
     luna.sessions.focused.onChange(rebind);
-    luna.sessions.items.onChange(rebind);
+    luna.sessions.onChange(rebind);
     await bindSession();
   } catch (e) { $('status').textContent = `${e.code ?? ''} ${e.message}`; }
 }

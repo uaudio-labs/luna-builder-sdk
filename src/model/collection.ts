@@ -16,6 +16,7 @@ import type { Client } from '../client/client';
 import type { List } from '../store/prop';
 import type { GetOptions, Unsubscribe } from '../wire/port';
 import type { Node } from './node';
+import { forgetOnFailure } from './once';
 
 export class Collection<T extends Node> implements List<T> {
   private members = new Map<string, T>();
@@ -88,7 +89,7 @@ export class Collection<T extends Node> implements List<T> {
    * once when nothing is being fetched.
    *
    * @example
-   * await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+   * await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
    * await Luna.settle(() => lane.clips.items.length > before, 'insert clip');
    * await lane.clips.membersReady();
    * lane.clips.items.at(-1).start.value;   // loaded, not undefined
@@ -100,10 +101,25 @@ export class Collection<T extends Node> implements List<T> {
 
   /** Fetch the member list (and, with the default `levels: 2`, each member's properties). */
   load(): Promise<void> {
-    if (!this.loading) {
-      this.loading = this.client.store.load(this.path, this.loadOptions).then(() => undefined);
-    }
-    return this.loading;
+    if (!this.loading) this.cacheLoad(this.client.store.load(this.path, this.loadOptions).then(() => undefined));
+    return this.loading!;
+  }
+
+  /** Keep `load` as what {@link load} returns, until it rejects: a call after a failed read reads again. */
+  private cacheLoad(load: Promise<void>): Promise<void> {
+    this.loading = forgetOnFailure(load, (failed) => {
+      if (this.loading === failed) this.loading = undefined;
+    });
+    return load;
+  }
+
+  /**
+   * @internal Treat the folder as loaded by a read of a node above it (a recursive watch), so
+   * members the engine adds later are fetched and announced as they would be after {@link load}.
+   */
+  markLoaded(): void {
+    this.loading ??= Promise.resolve();
+    this.sync();
   }
 
   /**
@@ -114,8 +130,7 @@ export class Collection<T extends Node> implements List<T> {
    * await session.tracks.reload();
    */
   async reload(): Promise<void> {
-    this.loading = this.client.store.load(this.path, this.loadOptions).then(() => undefined);
-    await this.loading;
+    await this.cacheLoad(this.client.store.load(this.path, this.loadOptions).then(() => undefined));
     this.sync();
   }
 
@@ -135,7 +150,7 @@ export class Collection<T extends Node> implements List<T> {
       ...(options.recursive !== undefined ? { recursive: options.recursive } : {}),
       load: this.loadOptions,
     });
-    this.loading ??= w.ready;
+    if (!this.loading) this.cacheLoad(w.ready);
     return { ready: w.ready.then(() => { this.sync(); }), release: w.release };
   }
 

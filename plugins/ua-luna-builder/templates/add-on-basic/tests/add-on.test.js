@@ -12,7 +12,7 @@ async function connected() {
   await engine.settled();
   const luna = await Luna.connect({ port_: engine.port() });
   const session = await luna.session();
-  await Promise.all(session.tracks.items.map((t) => Promise.all([t.loadStrip(), t.controls.load()])));
+  await Promise.all(session.tracks.items.map((t) => t.loadStrip()));
   return { engine, luna, session };
 }
 

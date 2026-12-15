@@ -14,6 +14,7 @@
 - [`AudioSource`](AudioSource.md)
 - [`Effect`](Effect.md)
 - [`Marker`](Marker.md)
+- [`UndoEntry`](UndoEntry.md)
 - [`Lyric`](Lyric.md)
 - [`ErrorNotice`](ErrorNotice.md)
 - [`Group`](Group.md)
@@ -157,7 +158,8 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

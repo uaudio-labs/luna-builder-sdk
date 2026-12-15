@@ -70,6 +70,10 @@ Make a test prove something:
 - Transactions: `new Luna.MockEngine({ holdBatchPushes: true })` holds a session's pushes until
   the commit, as LUNA does, so code that waits for a push inside `session.transaction()` fails
   as it would live. `engine.transactions` lists begin/commit/abort.
+- Transport: while playing, the mock moves `location` from the play start every 100 ms and
+  goes back to it on stop. Test a playhead with `vi.useFakeTimers({ toFake: ['setInterval',
+  'clearInterval', 'Date'] })` and `vi.advanceTimersByTime(ms)`, or pass `{ clock: false }`
+  and set `location` yourself with `engine.locationAt(sessionPath, tick)`.
 - Undo: a touched control write is one entry; `new Luna.MockEngine({ undoEntryDelayMs: 100 })`
   records it as late as LUNA does (fact 251), and `engine.undoEntries(uid)` lists them.
 - Presets: `engine.addPreset(pluginId, name, { tags })`, `engine.addPresetTagGroup(pluginId,

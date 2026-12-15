@@ -55,11 +55,19 @@ export function selectedNotes(value: unknown): readonly SelectedNotes[] {
   return Object.freeze(out);
 }
 
+/**
+ * A grid size as `context.grid` holds it (fact 273). `'ruler'` follows LUNA's zoom.
+ */
+export type GridValue = 'bar' | 'beat' | 'ruler' | '1_2' | '1_4' | '1_8' | '1_16' | '1_32' | '1_64';
+
+/** A grid modifier as `context.gridModifier` holds it (fact 273). */
+export type GridModifier = 'normal' | 'dotted' | 'triplet' | 'swing';
+
 export class Context extends Node {
   readonly contextType: Prop<ContextType>;
   /**
    * Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection
-   * property as the string `"null"` (fact 246); these four props read it as `null`.
+   * property as the string `"null"` (fact 246); these props and {@link selectionNotes} read it as `null`.
    */
   readonly selectionStart: WritableProp<number | null>;
   readonly selectionStop: WritableProp<number | null>;
@@ -89,8 +97,19 @@ export class Context extends Node {
    */
   readonly timelineViewStartTick: WritableProp<number>;
   readonly gridEnable: WritableProp<boolean>;
-  /** Grid size such as `1_4`, `1_8`, `bar`. */
+  /**
+   * Grid size: one of {@link GridValue}, such as `1_4`, `1_8`, `bar`. `timeline.gridTicks()`
+   * lists its lines.
+   */
   readonly grid: WritableProp<string>;
+  /**
+   * How the grid's note value is played (fact 273): `'normal'`, `'dotted'`, `'triplet'` or
+   * `'swing'`. LUNA rejects any other value with `uasrv.invalid_value`.
+   *
+   * @example
+   * const cuts = session.musical.timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+   */
+  readonly gridModifier: WritableProp<GridModifier>;
   readonly linkEditAndPlay: WritableProp<boolean>;
   /**
    * LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected
@@ -127,7 +146,7 @@ export class Context extends Node {
     this.selectionStop = this.nullableProp<number>('selection_stop');
     this.selectionTracks = this.nullableProp<string[]>('selection_tracks');
     this.selectionPlaylists = this.nullableProp<string[]>('selection_playlists');
-    this.selectionNotes = this.writableProp<SelectedNotes[] | null>('selection_notes');
+    this.selectionNotes = this.nullableProp<SelectedNotes[]>('selection_notes');
     this.lastSelectedTrack = this.writableProp<string | null>('last_selected_track');
     this.collapsedFolders = this.writableProp<string[] | null>('collapsed_folders');
     this.pinnedTracks = this.prop<string[] | null>('pinned_tracks');
@@ -136,6 +155,7 @@ export class Context extends Node {
     this.timelineViewStartTick = this.writableProp<number>('timeline_view_start_tick');
     this.gridEnable = this.writableProp<boolean>('grid_enable');
     this.grid = this.writableProp<string>('grid');
+    this.gridModifier = this.writableProp<GridModifier>('grid_modifier');
     this.linkEditAndPlay = this.writableProp<boolean>('link_edit_and_play');
     this.selectionGrouping = this.writableProp<boolean>('selection_grouping');
     this.focus = this.prop<string>('focus');
@@ -153,7 +173,9 @@ export class Context extends Node {
 
   /**
    * Set range, tracks, playlists and/or focus in one go; omitted parts are left alone. `focus`
-   * is what LUNA's selection commands act on: `timeline` for clips (fact 117).
+   * is what LUNA's selection commands act on: `timeline` for clips (fact 117). Selecting tracks
+   * does not make one LUNA's focused channel (`session.focusedChannel`), as a click in LUNA
+   * does: set {@link lastSelectedTrack} too for that (fact 282).
    *
    * @example
    * await ctx.select({ startTick: 0, stopTick: Luna.WHOLE_NOTE, playlistUids: [lane.id], focus: 'timeline' });

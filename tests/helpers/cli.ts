@@ -1,8 +1,10 @@
 /** Shared helpers for the `ua-builder` command tests. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { vi } from 'vitest';
+import { engineIdOf } from '../../cli/engine-build';
 import { newAddOn } from '../../cli/new';
 import { parseArgs } from '../../cli/util';
 
@@ -47,9 +49,26 @@ export function fakeEngine(engineId = 'abc123', wasm: string | Buffer = Buffer.f
   writeFileSync(join(dir, 'luna-engine.js'), 'var createLunaEngineModule = () => {};');
   writeFileSync(join(dir, 'luna-engine.wasm'), wasm);
   writeFileSync(join(dir, 'build.json'), JSON.stringify({ config: 'Release', engine_id: engineId }));
-  mkdirSync(join(dir, 'plugins', 'uaudio_luna_channel'), { recursive: true });
-  writeFileSync(join(dir, 'plugins', 'uaudio_luna_channel', 'plugin.wasm'), 'p');
+  mkdirSync(join(dir, 'plugins', 'uaudio_luna_channel.lunacomponent'), { recursive: true });
+  writeFileSync(join(dir, 'plugins', 'uaudio_luna_channel.lunacomponent', 'plugin.wasm'), 'p');
   writeFileSync(join(dir, 'plugins', '.DS_Store'), 'x');
   for (const f of ['index.html', 'serve.py', 'serve_lan.py', 'wasm_socket.js', 'wasm_uanet_link.js']) writeFileSync(join(dir, f), f);
+  return dir;
+}
+
+/**
+ * {@link fakeEngine} as the engine build writes it since its `build.json` has `files`: `extra`
+ * (path to content) added beside the engine, and a `build.json` listing the engine, its plugin
+ * and `extra`, with the `engine_id` of exactly those files.
+ */
+export function listingEngine(extra: Record<string, string> = {}): string {
+  const dir = fakeEngine();
+  for (const [path, data] of Object.entries(extra)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), data);
+  }
+  const files = ['luna-engine.js', 'luna-engine.wasm', 'plugins/uaudio_luna_channel.lunacomponent/plugin.wasm', ...Object.keys(extra)].sort();
+  const hashes = Object.fromEntries(files.map((f) => [f, createHash('sha256').update(readFileSync(join(dir, f))).digest('hex')]));
+  writeFileSync(join(dir, 'build.json'), JSON.stringify({ config: 'Release', engine_id: engineIdOf(hashes), files }));
   return dir;
 }

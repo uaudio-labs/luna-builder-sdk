@@ -17,7 +17,7 @@
 | <a id="commandstatus"></a> `commandStatus` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | - | - |
 | <a id="context"></a> `context` | `readonly` | [`Context`](Context.md) | The `main` edit context: selection, zoom and the context edit commands. | - |
 | <a id="contexts"></a> `contexts` | `readonly` | [`Collection`](Collection.md)\<[`Context`](Context.md)\> | Edit contexts (`main`, `editor`, `alt_<n>`). | - |
-| <a id="focusedchannel"></a> `focusedChannel` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Track`](Track.md) \| [`Bus`](Bus.md)\> | LUNA's focused channel, the one its Focus channel strip shows: the main context's `lastSelectedTrack` resolved to a [Track](Track.md) or a [Bus](Bus.md). `undefined` when nothing has been focused or the channel is gone. Unlike [focusedTrack](#focusedtrack) it covers buses and never falls back to another channel, so it suits an action that should touch only the channel the user picked. LUNA keeps the focus when the selection is cleared (fact 248): check `context.selectionTracks` too if the channel must still be selected. **Example** `const muteFocused = async () => { const channel = session.focusedChannel.value; if (!channel) return; // nothing focused: do nothing rather than guess await channel.mute.set(!channel.mute.value); }; session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));` | - |
+| <a id="focusedchannel"></a> `focusedChannel` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Track`](Track.md) \| [`Bus`](Bus.md)\> | LUNA's focused channel, the one its Focus channel strip shows: the main context's `lastSelectedTrack` resolved to a [Track](Track.md) or a [Bus](Bus.md). `undefined` when nothing has been focused or the channel is gone. Unlike [focusedTrack](#focusedtrack) it covers buses and never falls back to another channel, so it suits an action that should touch only the channel the user picked. LUNA keeps the focus when the selection is cleared (fact 248): check `context.selectionTracks` too if the channel must still be selected. **Example** `const muteFocused = async () => { const channel = session.focusedChannel.value; if (!channel) return; // nothing focused: do nothing rather than guess await channel.mute.toggle(); // or channel.mute.real.set(true) for an explicit state }; session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));` | - |
 | <a id="focusedtrack"></a> `focusedTrack` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Track`](Track.md)\> | The track the user is working on: the main context's `lastSelectedTrack`, else the first selected track, else the first visible track. `undefined` only when the session has no visible track. Notifies when the answer moves to a different track, not on every selection write. The last fallback follows tracks being added and removed, not a reorder. For an action that must touch only the channel the user picked, use [focusedChannel](#focusedchannel). **Example** `const draw = () => (label.textContent = session.focusedTrack.value?.name.value ?? 'No track'); session.focusedTrack.onChange(draw); draw();` | - |
 | <a id="groups"></a> `groups` | `readonly` | [`Groups`](Groups.md) | Mix, edit, plugin and send groups (facts 215-218). Not loaded by `ready()`: `await session.groups.load()`. | - |
 | <a id="loaded"></a> `loaded` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
@@ -37,7 +37,7 @@
 | <a id="tracks"></a> `tracks` | `readonly` | [`Collection`](Collection.md)\<[`Track`](Track.md)\> | - | - |
 | <a id="transport"></a> `transport` | `readonly` | [`Transport`](Transport.md) | - | - |
 | <a id="uid"></a> `uid` | `readonly` | `string` | - | - |
-| <a id="undouid"></a> `undoUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the newest undo entry, `null` when there is none: it moves when an edit is recorded and on every undo or redo. A touched control write's entry is recorded about 100 ms after the write resolves (fact 251). | - |
+| <a id="undouid"></a> `undoUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the current undo entry, the one the next undo would undo: it moves to a new entry when an edit is recorded, and back and forth on every undo or redo. `null` with no entry to undo. A touched control write's entry is recorded about 100 ms after the write resolves (fact 251). Read-only: LUNA refuses a write (fact 281); use [undoTo](#undoto). | - |
 
 ## Accessors
 
@@ -81,6 +81,56 @@ for (const ch of session.channelsInOrder) console.log('  '.repeat(depth(ch)) + c
 ##### Returns
 
 ([`Track`](Track.md) \| [`Bus`](Bus.md))[]
+
+***
+
+### clickTrack
+
+#### Get Signature
+
+```ts
+get clickTrack(): Track | undefined;
+```
+
+LUNA's click (metronome) track, once tracks are loaded: the system track with
+`trackType` `'click'`. `undefined` before then. Its outputs are the click's main and
+cue sends.
+
+##### Example
+
+```ts
+await session.tracks.load();
+const click = session.clickTrack;
+label.textContent = click ? `${click.name.value}: ${click.outputs.items.length} outputs` : 'No click track';
+```
+
+##### Returns
+
+[`Track`](Track.md) \| `undefined`
+
+***
+
+### countInTrack
+
+#### Get Signature
+
+```ts
+get countInTrack(): Track | undefined;
+```
+
+LUNA's count-in track, once tracks are loaded: the system track with `trackType`
+`'count_in'`. `undefined` before then.
+
+##### Example
+
+```ts
+await session.tracks.load();
+label.textContent = session.countInTrack?.name.value ?? '';
+```
+
+##### Returns
+
+[`Track`](Track.md) \| `undefined`
 
 ***
 
@@ -213,6 +263,31 @@ The kind of [transaction](#transaction) open now, or `undefined` outside one.
 ##### Returns
 
 [`TransactionMode`](../type-aliases/TransactionMode.md) \| `undefined`
+
+***
+
+### undoHistory
+
+#### Get Signature
+
+```ts
+get undoHistory(): Collection<UndoEntry>;
+```
+
+The undo history, origin first in rowid order: the applied entries and those an undo
+left to redo, each with its [UndoEntry.state](UndoEntry.md#state) (fact 281). Entries from every client
+appear. `await session.undoHistory.load()` before the first read.
+
+##### Example
+
+```ts
+await session.undoHistory.load();
+session.undoHistory.items.map((e) => `${e.state.value === 'current' ? '>' : ' '} ${e.name.value}`);
+```
+
+##### Returns
+
+[`Collection`](Collection.md)\<[`UndoEntry`](UndoEntry.md)\>
 
 ***
 
@@ -370,6 +445,39 @@ const { render, file } = await session.bounceMain({
   range: { startTick: marker.location.value!, stopTick: next.location.value! },
 });
 await render.done();
+```
+
+***
+
+### bounceRange()
+
+```ts
+bounceRange(options): Promise<AudioSource>;
+```
+
+Render `track` (a track or bus) from `startTick` to `stopTick` into a new audio source in
+this session, and resolve to it once the render has finished and the workspace lists it
+(fact 274). The source is the range's length; no track or clip is made, so pass its `id`
+to [insertClip](#insertclip) to place it. A wrapper of [bounce](#bounce): the timeline selection is
+set for the render and put back after. A render that is aborted or fails rejects as
+`render.done()` does.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `options` | [`BounceRangeOptions`](../interfaces/BounceRangeOptions.md) |
+
+#### Returns
+
+`Promise`\<[`AudioSource`](AudioSource.md)\>
+
+#### Example
+
+```ts
+const B = Luna.TICKS_PER_BEAT;
+const source = await session.bounceRange({ track: vocal, startTick: 4 * B, stopTick: 12 * B, name: 'Vocal bars 2-3' });
+await session.insertClip({ trackUid: copy.id, sourceUid: source.id, startTick: 0, stopTick: 8 * B, sourceStopNs: source.length.value! });
 ```
 
 ***
@@ -683,7 +791,7 @@ track and clip.
 const [path] = await luna.gui.chooseFiles({ filters: ['*.wav'] });
 if (path) {
   const source = await session.importPath(path);
-  await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+  await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value! });
 }
 const midi = await session.importPath('/Users/me/groove.mid', { type: 'midi' });   // { uid, type: 'midi', name }
 ```
@@ -726,7 +834,7 @@ track and clip.
 const [path] = await luna.gui.chooseFiles({ filters: ['*.wav'] });
 if (path) {
   const source = await session.importPath(path);
-  await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+  await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value! });
 }
 const midi = await session.importPath('/Users/me/groove.mid', { type: 'midi' });   // { uid, type: 'midi', name }
 ```
@@ -745,13 +853,20 @@ loaded. LUNA answers the clip's uid. Timeline position is in ticks; source offse
 nanoseconds (fact 16).
 
 `sourceUid` is required for every clip type, MIDI included: LUNA answers
-`uasrv.invalid_property` without one (fact 112). To start a MIDI clip of your own, write
+`uasrv.invalid_property` without one (fact 112). An audio or video clip also needs the part
+of its source it plays: `sourceStopNs` (and `sourceStartNs` when not 0), nanoseconds into
+the file, `source.length.value` for all of it. LUNA would store a missing span as 0..0, a
+clip that plays but never draws its waveform, so the SDK rejects the call with
+`out_of_range` before sending it (fact 264). To start a MIDI clip of your own, write
 its notes with [Playlist.createNotes](Playlist.md#createnotes), which makes the clip. With `copyOf` the new
 clip is a copy of another (its gain, fades, warps and MIDI), and the source, its offsets
 and the name default to that clip's (fact 135).
 
 Inside a batch [transaction](#transaction) this resolves at once to the clip with its `id` set
 and its props `undefined` until the commit, as [newTrack](#newtrack) does.
+For a track made in that same batch, give `playlistUid` or make the track before the batch:
+otherwise the SDK asks LUNA for the clip's playlist with `get_clip_info`, which can hang
+LUNA 3.1.2 and earlier until it is force quit (fact 258).
 
 #### Parameters
 
@@ -766,7 +881,7 @@ and its props `undefined` until the commit, as [newTrack](#newtrack) does.
 #### Examples
 
 ```ts
-const clip = await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+const clip = await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: source.length.value! });
 clip.start.value; // 0
 ```
 
@@ -823,7 +938,8 @@ slots[0].params.map((p) => p.name.value);
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -1078,7 +1194,7 @@ bass.name.value; // 'Bass'
 // A track and its clip as one undo entry.
 await session.transaction('Add loop', async () => {
   const [track] = await session.newTrack({ name: 'Loop', stemFormat: 'stereo' });
-  await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+  await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
 });
 ```
 
@@ -1309,7 +1425,9 @@ second later, so this waits for the source to be listed too — the take is draw
 
 LUNA punches in only when the punch point lies inside `loop_start..loop_stop`, looping on
 or not; outside it the transport rolls, the count-in completes and nothing is captured.
-The marks are therefore widened around the punch and put back afterwards.
+It also stops capturing at `loop_stop` (fact 271). The marks are therefore widened from the
+punch to past the longest take the pass can make (`seconds`, capped by `maxSeconds`, at the
+session's tempo), and put back once the transport has stopped.
 
 The capture is always stopped and the track disarmed, even on error.
 
@@ -1682,6 +1800,38 @@ track.gain.real.value; // 0 again
 
 ***
 
+### undoTo()
+
+```ts
+undoTo(uid): Promise<void>;
+```
+
+Undo or redo until `uid` is the current entry, in one `undo` or `redo` command, as clicking
+a line of LUNA's undo history does (fact 281). Loads [undoHistory](#undohistory) if needed. Resolves
+once [undoUid](#undouid) is `uid` and LUNA has pushed what changed; nothing is sent when it
+already is. Rejects with `not_found` for a uid not in the history, and with `undo_stopped`
+(naming the entry LUNA stopped on) when LUNA ends elsewhere.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `uid` | `string` |
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Example
+
+```ts
+await session.undoHistory.load();
+const steps = session.undoHistory.items;
+await session.undoTo(steps[steps.length - 3]!.id);   // two steps back, in one command
+```
+
+***
+
 ### uploadFile()
 
 ```ts
@@ -1728,7 +1878,7 @@ const source = await session.uploadFile({
   bytes: fileInput.files[0],
   onProgress: (sent, total) => (bar.value = sent / total),
 });
-await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value! });
 ```
 
 ***

@@ -19,6 +19,7 @@ import type { Client } from '../client/client';
 import type { PluginRequirement } from './plugins';
 import { derived, type Prop, type WritableProp } from '../store/prop';
 import { RequestTimeout, UAError, Unsupported } from '../wire/errors';
+import { serveWasmMediaFile } from '../engine/media-file';
 import { Collection } from './collection';
 import { Node } from './node';
 import { settle } from './settle';
@@ -49,7 +50,13 @@ export interface SetPageOptions {
    */
   route?: string;
 }
-export type AddOnTarget = 'window' | 'app' | 'browser' | 'editor';
+/**
+ * Where an Add On opens. `'app'` and `'page'` both fill LUNA's main window: an app stands on its
+ * own (it manages its own sessions and needs no Timeline or Mixer), so LUNA's dashboard lists it
+ * with the apps; a page is one more LUNA page beside the Timeline and Mixer and
+ * relies on them, and always goes with the open session. The developer chooses; LUNA does not check.
+ */
+export type AddOnTarget = 'window' | 'app' | 'page' | 'browser' | 'editor';
 /** Where an installed Add On lives: see {@link AddOn.installedFrom}. */
 export type AddOnInstalledFrom = 'folder' | 'link' | 'built_in';
 
@@ -73,7 +80,7 @@ export class AddOn extends Node {
   readonly icon: Prop<string>;
   /** The manifest's `floating`: `true` unless it says `false`. Meaningful for `'window'` only. */
   readonly floating: Prop<boolean>;
-  /** The manifest's `show_with_session`: `false` unless it says `true`. Meaningful for `'window'` only. */
+  /** The manifest's `show_with_session`: `false` unless it says `true`. Meaningful for `'window'` only (a `'page'` always goes with the open session). */
   readonly showWithSession: Prop<boolean>;
   /**
    * The manifest's `fixed_size`: `false` unless it says `true`. Meaningful for `'window'` only.
@@ -166,10 +173,12 @@ export class AddOn extends Node {
   readonly requiresPlugins: Prop<PluginRequirement[]>;
   /**
    * Its pages open in LUNA right now, by `add_on_inst` (fact 143): one per window, browser
-   * panel, editor panel or app page showing it. Use {@link Gui.thisInstance} for your own page.
+   * panel, editor panel or app page showing it. Loaded, and following the pages LUNA opens and
+   * closes, once `luna.gui.addOns.watch()` or {@link show} has run (fact 270); `instances.load()`
+   * reads it once. Use {@link Gui.thisInstance} for your own page.
    *
    * @example
-   * await addOn.instances.load();
+   * await luna.gui.addOns.watch().ready;
    * addOn.instances.items.map((i) => `${i.target.value} ${i.width.value}x${i.height.value}`);
    */
   readonly instances: Collection<AddOnInstance>;
@@ -201,11 +210,90 @@ export class AddOn extends Node {
     this.requiresPlugins = this.prop<PluginRequirement[]>('requires_plugins');
   }
 
-  /** Show it in LUNA in the host it is in now (one of {@link targets}): navigate to an `'app'`,
-   *  open a `'window'` (toggling it like its menu item), show a `'browser'` in the secondary
-   *  browser, or an `'editor'` in the Timeline's editor panel (never toggling either closed). */
-  show(): Promise<unknown> {
-    return this.wire.post('/gui/show_add_on', { id: this.id });
+  private instancesWatch: Promise<void> | undefined;
+
+  /**
+   * Show it in LUNA in the host it is in now (one of {@link targets}): navigate to an `'app'`
+   * or `'page'` (a `'page'` rejects with code `uasrv.not_permitted` while no session is open,
+   * fact 261), open a `'window'` (toggling it like its menu item), show a `'browser'` in the
+   * secondary browser, or an `'editor'` in the Timeline's editor panel (never toggling either
+   * closed).
+   *
+   * LUNA answers before it shows the page (fact 270), so this waits for {@link instances} to
+   * follow and resolves to the page's {@link AddOnInstance}: the one LUNA opened, or, when
+   * nothing changed within `timeoutMs` (default 2000 ms), the one already showing it. It
+   * resolves `undefined` when the call closed a window (the toggle), when nothing shows it,
+   * and on a LUNA without instances. LUNA does not publish whether a window is visible: a
+   * window kept loaded while hidden keeps its instance, so the one returned after a timeout
+   * may be hidden.
+   *
+   * @example
+   * const page = await addOn.show();
+   * if (page) console.log(page.target.value, page.width.value, page.height.value);
+   */
+  async show(options: { timeoutMs?: number } = {}): Promise<AddOnInstance | undefined> {
+    const timeoutMs = options.timeoutMs ?? 2000;
+    await this.watchInstances();
+    const before = new Set(this.instances.items.map((i) => i.id));
+    const opened = (): AddOnInstance | undefined => this.instances.items.find((i) => !before.has(i.id));
+    let stop: () => void = () => undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Listen before posting, so a push that beats the reply is not missed. Done when a page
+    // is added, or when the last one went (a window toggled closed). A page replaced by
+    // another is removed before its successor is added, so a removal alone keeps waiting.
+    const done = new Promise<void>((resolve) => {
+      stop = this.instances.onChange(() => {
+        if (opened() || this.instances.items.length === 0) resolve();
+      });
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await this.wire.post('/gui/show_add_on', { id: this.id });
+      await done;
+      const items = this.instances.items;
+      const added = opened();
+      if (added) return added;
+      // One went and none came: the call closed its window.
+      if (items.length < before.size) return undefined;
+      return items[0];
+    } finally {
+      stop();
+      clearTimeout(timer);
+    }
+  }
+
+  /** Follow {@link instances} for the life of the connection, so a page LUNA opens is pushed. */
+  private watchInstances(): Promise<void> {
+    this.instancesWatch ??= this.instances.watch().ready.catch(() => {
+      this.instancesWatch = undefined; // a dropped connection is not an answer
+    });
+    return this.instancesWatch;
+  }
+}
+
+/**
+ * The installed Add Ons. Its `watch()` is recursive by default, so each Add On's
+ * {@link AddOn.instances} is loaded with it and follows the pages LUNA opens and closes.
+ */
+class AddOnList extends Collection<AddOn> {
+  private followingInstances = false;
+
+  override watch(options: { recursive?: boolean } = {}): { ready: Promise<void>; release: () => void } {
+    const recursive = options.recursive ?? true;
+    const w = super.watch({ recursive });
+    const ready = recursive ? w.ready.then(() => this.followInstances()) : w.ready;
+    return { ready, release: w.release };
+  }
+
+  /** The recursive read filled every `instances` folder: treat them as loaded. */
+  private followInstances(): void {
+    const mark = (): void => {
+      for (const addOn of this.items) addOn.instances.markLoaded();
+    };
+    mark();
+    if (this.followingInstances) return;
+    this.followingInstances = true;
+    this.onChange(mark);
   }
 }
 
@@ -313,7 +401,15 @@ export interface ProgressTask {
 }
 
 export class Gui extends Node {
-  /** Installed Add Ons, by manifest id in lowercase (`byId('com.example.foo')`). */
+  /**
+   * Installed Add Ons, by manifest id in lowercase (`byId('com.example.foo')`). Its `watch()`
+   * is recursive unless given `{ recursive: false }`, so each Add On's {@link AddOn.instances}
+   * loads with it and follows the pages LUNA opens and closes (fact 270).
+   *
+   * @example
+   * await luna.gui.addOns.watch().ready;
+   * const open = luna.gui.addOns.items.filter((a) => a.instances.items.length > 0);
+   */
   readonly addOns: Collection<AddOn>;
   /** Windows by context type; `main` is the arrangement window. */
   readonly windows: Collection<GuiWindow>;
@@ -352,7 +448,7 @@ export class Gui extends Node {
   /** @internal */
   constructor(client: Client) {
     super(client, '/gui');
-    this.addOns = new Collection<AddOn>(client, '/gui/add_ons', (p) => new AddOn(client, p), { levels: 2, commands: false, flatvalue: true });
+    this.addOns = new AddOnList(client, '/gui/add_ons', (p) => new AddOn(client, p), { levels: 2, commands: false, flatvalue: true });
     this.windows = new Collection<GuiWindow>(client, '/gui/windows', (p) => new GuiWindow(client, p), { levels: 2, commands: false, flatvalue: true });
     this.armMode = client.store.cell<boolean>('/gui/transport', 'arm_mode') as unknown as WritableProp<boolean>;
     this.armMode = {
@@ -830,6 +926,10 @@ export class Gui extends Node {
    * if (path) video.src = await luna.gui.serveMediaFile('com.example.my-add-on', path);
    */
   async serveMediaFile(addOnId: string, path: string): Promise<string> {
+    // The wasm engine has no /gui and no LUNA to serve files: the SDK reads the file out of the
+    // engine and answers with a blob: URL (fact 266).
+    const wasm = this.client.wasm;
+    if (wasm) return serveWasmMediaFile(wasm.module.FS, addOnId, path);
     const reply = await this.post<{ url?: string } | null>('serve_media_file', { add_on_id: addOnId, path }).catch(olderLuna('serveMediaFile', 'serve_media_file'));
     if (typeof reply?.url !== 'string') throw new UAError('uasrv.default_error', 'serve_media_file: LUNA replied no url', { cmd: 'post', path: '/gui/serve_media_file' });
     return reply.url;

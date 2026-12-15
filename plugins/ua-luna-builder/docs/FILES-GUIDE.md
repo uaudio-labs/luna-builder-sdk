@@ -107,6 +107,7 @@ optionally uploads it into the session.
       sourceUid: source.id,
       startTick: 0,
       stopTick: 4 * Luna.TICKS_PER_BEAT,
+      sourceStopNs: source.length.value, // the whole file, in nanoseconds
     });
   }
 </script>
@@ -141,7 +142,7 @@ async function importFromDialog() {
 
   for (const path of paths) {
     const source = await session.importPath(path);   // a source, no clip
-    await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+    await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
   }
 }
 ```
@@ -311,7 +312,7 @@ else zone.addEventListener('drop', handleFileDrop);   // HTML drops in a browser
 | `fetch(path)` fails on a path from `chooseFiles` | The page cannot read paths | Use `importPath`, or `serveMediaFile` to play it |
 | Dropping a file does nothing in a browser | No `preventDefault()` on `dragover` | Add `zone.addEventListener('dragover', e => e.preventDefault())` |
 | HTML drop gets no files inside LUNA | A path-drop handler is registered and claims file drags | Handle the drop in `onPathDrop`, or call its `stop()` |
-| `importPath` succeeds but nothing is on the timeline | It makes a source, not a clip | Call `session.insertClip({ sourceUid: source.id, ... })`, or use `importFile` |
+| `importPath` succeeds but nothing is on the timeline | It makes a source, not a clip | Call `session.insertClip({ sourceUid: source.id, sourceStopNs: source.length.value, ... })`, or use `importFile` |
 | `Luna.Unsupported` from `chooseFiles` | No `/gui` (headless engine, mock with `gui: false`) or an older LUNA | Check `luna.gui.available()` first; fall back to the File route |
 | `uasrv.not_permitted` from `listFiles` | The folder is not blessed, is hidden (`.git`) inside a blessed one, or the user removed it in Settings > Add Ons > FOLDERS | Ask with `chooseFolders()` or `addBlessedFolder()` |
 | `uasrv.not_permitted` from `addBlessedFolder` | The folder is too broad (a disk's root, the home folder, `~/Library`), or the user refused it this session | Ask for a narrower folder; the user can add any folder in Settings > Add Ons > FOLDERS |

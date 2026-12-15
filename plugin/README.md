@@ -29,6 +29,10 @@ codex plugin marketplace add uaudio-labs/luna-builder-sdk
 codex plugin add ua-luna-builder@luna-builder-sdk
 ```
 
+For the standard LUNA look, also install the `ua-ui-kit` plugin from
+[uaudio-labs/luna-ui-kit](https://github.com/uaudio-labs/luna-ui-kit); its `apply-style` skill
+styles the pages this plugin builds.
+
 ## Skills
 
 | Skill | For |

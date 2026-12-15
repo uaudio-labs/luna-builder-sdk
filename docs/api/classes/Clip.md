@@ -11,7 +11,7 @@
 | <a id="bypass"></a> `bypass` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
 | <a id="cliptype"></a> `clipType` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`ClipType`](../type-aliases/ClipType.md) \| `undefined`\> | - | - |
-| <a id="gain"></a> `gain` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number`\> | Clip gain in dB. | - |
+| <a id="gain"></a> `gain` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`number`\> | Clip gain in dB, the static gain LUNA's Clip Gain edit sets (fact 228). `set(dB)` is that edit: it selects the clip's range on its playlist, sends LUNA's `separate_and_edit_clips`, puts the user's selection back, and resolves once LUNA reports the new gain. As in LUNA, the value is clamped to -144..48 dB, any clip-gain line on the clip is cleared, and it is one undo step. LUNA edits what plays over that range, so a clip that another clip on its playlist overlaps is refused with `unavailable`: edit [gainControl](#gaincontrol) for such a clip. A clip not reached through a playlist rejects with `unavailable` too. **Example** `await clip.gain.set(-6);` | - |
 | <a id="layer"></a> `layer` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | Stacking layer on its playlist; the higher layer plays where clips overlap. | - |
 | <a id="midisourcestart"></a> `midiSourceStart` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | For a MIDI clip: the MIDI table tick that sits at this clip's start (fact 41). 0 for rows created in place; the clip's start tick for an imported MIDI file. | - |
 | <a id="muted"></a> `muted` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | Whether the clip is muted (`mute`, reported as a boolean or 0/1). | - |
@@ -83,7 +83,7 @@ get gainControl(): Control;
 
 The clip gain control (fact 228): its `automation` lane is the clip-gain envelope, in dB,
 with ticks relative to the clip's start, edited with the usual breakpoint verbs. Its value
-follows [gain](#gain). [clipGainAt](../functions/clipGainAt.md) evaluates the lane as LUNA does.
+is the static gain: [gain](#gain)'s `set` sets it and clears the lane. [clipGainAt](../functions/clipGainAt.md) evaluates the lane as LUNA does.
 
 ##### Example
 
@@ -440,7 +440,8 @@ const again = await clip.duplicate();
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

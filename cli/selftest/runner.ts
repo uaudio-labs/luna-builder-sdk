@@ -150,8 +150,8 @@ export async function runSelfTest(options: RunOptions): Promise<RunReport> {
   const { luna } = options;
   const started = new Date();
   await luna.sessions.ready();
-  if (luna.sessions.items.items.length > 0) {
-    const names = (await Promise.all(luna.sessions.items.items.map(async (s) => {
+  if (luna.sessions.items.length > 0) {
+    const names = (await Promise.all(luna.sessions.items.map(async (s) => {
       const read = (await luna.raw.get(`${s.path}/name`).catch(() => undefined)) as { value?: unknown } | undefined;
       return typeof read?.value === 'string' ? `"${read.value}"` : s.uid;
     }))).join(', ');
@@ -159,7 +159,7 @@ export async function runSelfTest(options: RunOptions): Promise<RunReport> {
   }
   const status = (await luna.raw.get('/status', { properties: true }).catch(() => undefined)) as { properties?: Record<string, { value?: unknown }> } | undefined;
   const info = { name: status?.properties?.['name']?.value as string | undefined, version: status?.properties?.['version']?.value as string | undefined };
-  const sessionName = options.sessionName ?? `SDK self-test ${started.toISOString().slice(0, 19).replace(/[T:]/g, '-')}`;
+  const sessionName = options.sessionName ?? `SDK self-test ${localStamp(started)}`;
   const session = await luna.sessions.create({ name: sessionName, timeoutMs: 60_000 });
   await session.ready();
   const results: CheckResult[] = [];
@@ -223,4 +223,10 @@ export function toJUnit(report: RunReport): string {
   }
   lines.push('</testsuites>');
   return lines.join('\n') + '\n';
+}
+
+/** `2026-11-25-14-03-29`: the run's start in the computer's own time zone, as people read a clock. */
+export function localStamp(at: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}-${pad(at.getHours())}-${pad(at.getMinutes())}-${pad(at.getSeconds())}`;
 }

@@ -1,5 +1,6 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import * as nodePath from 'node:path';
+import { join, resolve } from 'node:path';
 import { ADD_ON_CATEGORIES, suggestAddOnCategories } from '../src/model/add-on-categories';
 import { addOnClashes, bundlePath, categoryList, flagNumber, flagString, installedAddOns, isWindow, menuFor, packageRoot, sdkVersion, type Args } from './util';
 
@@ -45,9 +46,11 @@ function walk(dir: string): string[] {
  * it and the SDK (a home folder, a synced drive), moves. Cross-drive on Windows has no
  * relative form; only then is the absolute path written.
  */
-function builderPath(dir: string): string {
-  const rel = relative(dir, packageRoot());
-  return isAbsolute(rel) ? packageRoot() : rel.split(sep).join('/');
+export function builderPath(dir: string, root: string = packageRoot(), paths: Pick<typeof nodePath, 'relative' | 'isAbsolute' | 'sep'> = nodePath): string {
+  const rel = paths.relative(dir, root);
+  // Forward slashes either way: npm reads them on Windows too, and a raw `C:\Users` written
+  // into package.json is invalid JSON (`\U` is no escape).
+  return (paths.isAbsolute(rel) ? root : rel).split(paths.sep).join('/');
 }
 
 /** Copy the vendored script-tag bundle into an Add On folder. */
@@ -59,10 +62,17 @@ export function vendorBundle(target: string): void {
   if (existsSync(`${src}.map`)) cpSync(`${src}.map`, join(target, 'vendor', 'luna.global.js.map'));
 }
 
+/** What `ua-builder install` does on this platform, for the next-steps text. */
+export function installNote(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32'
+    ? "copy into LUNA's Add Ons folder; run it again after each change"
+    : "link into LUNA's Add Ons folder, so edits are live";
+}
+
 export async function newAddOn(args: Args): Promise<number> {
   const name = args.positional[0];
   if (!name) {
-    console.error('usage: ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"] [--target window|app|browser|editor] [--no-floating] [--show-with-session] [--width N --height N] [--template add-on-basic|add-on-typescript] [--dir path]\n  --no-floating, --show-with-session, --width and --height apply to --target window only');
+    console.error('usage: ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"] [--target window|app|page|browser|editor] [--no-floating] [--show-with-session] [--width N --height N] [--template add-on-basic|add-on-typescript] [--dir path]\n  --no-floating, --show-with-session, --width and --height apply to --target window only\n  app: stands on its own (its own sessions, no Timeline or Mixer needed); page: fills the LUNA window, relies on the rest of LUNA and always goes with the open session');
     return 2;
   }
   const dir = resolve(flagString(args, 'dir') ?? process.cwd(), name);
@@ -71,8 +81,8 @@ export async function newAddOn(args: Args): Promise<number> {
     return 1;
   }
   const target = flagString(args, 'target') ?? 'window';
-  if (!['window', 'app', 'browser', 'editor'].includes(target)) {
-    console.error(`unknown --target "${target}"; use window, app, browser or editor`);
+  if (!['window', 'app', 'page', 'browser', 'editor'].includes(target)) {
+    console.error(`unknown --target "${target}"; use window, app, page, browser or editor`);
     return 2;
   }
   const templates = join(packageRoot(), 'templates');
@@ -140,6 +150,9 @@ export async function newAddOn(args: Args): Promise<number> {
     writeFileSync(dest, text);
   }
   vendorBundle(dir);
+  if (target === 'page') {
+    console.log('A "page" always goes with the open session: the session reopens on it, closing the session closes it, and it is disabled with no session open. Use --target app for an Add On that stands on its own.\n');
+  }
   if (!categories) {
     const guess = suggestAddOnCategories(`${displayName} ${description ?? ''}`);
     console.log(`No --categories given, so manifest.json has none. Add a "categories" array with one or more of
@@ -156,7 +169,7 @@ Next:
   npm test                    # runs against Luna.MockEngine, no LUNA needed
   npm run build               # src/ -> dist/main.js, the classic script index.html loads
   npx ua-builder serve        # http://localhost:8790/ (LUNA must be running for live data)
-  npx ua-builder install      # link into LUNA's Add Ons folder; it appears under ${menuFor(target)}
+  npx ua-builder install      # ${installNote()}; it appears under ${menuFor(target)}
   npm run pack                # build, then a .lunaaddon without sources or source maps
 
 Edit src/main.ts for the UI and src/logic.ts for the parts tests exercise; run npm run dev to
@@ -170,7 +183,7 @@ Next:
   npm install                 # vitest + the SDK for tests
   npm test                    # runs against Luna.MockEngine, no LUNA needed
   npx ua-builder serve        # http://localhost:8790/ (LUNA must be running for live data)
-  npx ua-builder install      # link into LUNA's Add Ons folder; it appears under ${menuFor(target)}
+  npx ua-builder install      # ${installNote()}; it appears under ${menuFor(target)}
 
 Edit main.js for the UI and logic.js for the parts tests exercise. See docs/QUICKSTART.md.`);
   return 0;

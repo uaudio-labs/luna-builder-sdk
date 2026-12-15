@@ -227,6 +227,35 @@ describe.skipIf(!live)('live: mixer', () => {
     }
   });
 
+  it('ignores IN/OUT for a plugin with no bypass control, so bypass goes through power (facts 255-256)', async () => {
+    await mono.effects.load();
+    const slot = mono.effectSlots.filter((e) => e.isEmpty).at(-1);
+    if (!slot) return console.log('fact 255 skipped: no empty insert slot on the mono track');
+    try {
+      await slot.setPlugin(PLUGIN);
+      await slot.controls.load();
+      if (slot.bypassControl.value) return console.log(`fact 255 skipped: ${PLUGIN} has bypass control ${slot.bypassControl.value}`);
+      console.log(`fact 255: ${PLUGIN} bypass_control ${JSON.stringify(slot.bypassControl.value)}`);
+      // LUNA answers set_inserts_in_out with success and changes nothing; record any undo entry.
+      const row = await lastRow();
+      const reply = await luna.raw.post(`/sessions/${session.uid}/contexts/main/commands/set_inserts_in_out`, { session_uid: session.uid, channel_uid: mono.uid.value, inserts: [slot.id], value: false });
+      await sleep(300);
+      console.log(`fact 255: in_out reply ${JSON.stringify(reply)}, undo entries ${JSON.stringify(await entriesSince(row))}`);
+      expect(slot.pluginPower.value).toBe(true);
+      await expect(slot.setIn(false)).rejects.toBeInstanceOf(Luna.Unsupported);
+      expect(slot.bypassed.value).toBe(false);
+      await slot.setBypassed(true);
+      expect([slot.pluginPower.value, slot.bypassed.value]).toEqual([false, true]);
+      await slot.setBypassed(false);
+      expect(slot.bypassed.value).toBe(false);
+      const blank = slot.params.filter((p) => !p.display.value);
+      console.log(`fact 256: ${blank.length} of ${slot.params.length} parameters have an empty display`, blank.slice(0, 3).map((p) => [p.name.value, p.real.value, p.displayOrValue.value]));
+      for (const p of slot.params) expect(p.displayOrValue.value).not.toBe('');
+    } finally {
+      await slot.clear().catch(() => undefined);
+    }
+  });
+
   it('meters a stereo channel with two streams, subscribed only while listened to', async () => {
     const meter = session.master!.meter;
     const stop = meter.onChange(() => undefined);

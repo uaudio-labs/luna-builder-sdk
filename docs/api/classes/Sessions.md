@@ -1,8 +1,22 @@
 # Class: Sessions
 
+The open sessions, and the commands that open and create them. A list like
+`session.tracks`: `items` is the array, with `byId`, `onChange` and `onAnyChange` beside it.
+
+## Example
+
+```ts
+await luna.sessions.ready();
+luna.sessions.onChange(() => (list.textContent = luna.sessions.items.map((s) => s.name.value).join(', ')));
+```
+
 ## Extends
 
 - [`Node`](Node.md)
+
+## Implements
+
+- [`List`](../interfaces/List.md)\<[`Session`](Session.md)\>
 
 ## Properties
 
@@ -11,7 +25,6 @@
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
 | <a id="focused"></a> `focused` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`Session`](Session.md) \| `undefined`\> | The focused Session object, when it is among the open ones. | - |
 | <a id="focuseduid"></a> `focusedUid` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string` \| `null`\> | Uid of the focused session, writable; `null` when no session is open (LUNA reports 32 zeros then, fact 245). | - |
-| <a id="items"></a> `items` | `readonly` | [`Collection`](Collection.md)\<[`Session`](Session.md)\> | Open sessions. | - |
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
 
 ## Accessors
@@ -55,7 +68,83 @@ Last path segment: the uid or name the engine addresses this node by.
 
 [`Node`](Node.md).[`id`](Node.md#id)
 
+***
+
+### items
+
+#### Get Signature
+
+```ts
+get items(): SessionItems;
+```
+
+The open sessions, in LUNA's order. Read after [ready](#ready).
+
+##### Example
+
+```ts
+luna.sessions.items.map((s) => s.name.value);
+```
+
+##### Returns
+
+[`SessionItems`](../type-aliases/SessionItems.md)
+
+#### Implementation of
+
+[`List`](../interfaces/List.md).[`items`](../interfaces/List.md#items)
+
+***
+
+### value
+
+#### Get Signature
+
+```ts
+get value(): readonly Session[];
+```
+
+The open sessions, as [items](#items): what makes `luna.sessions` a `Luna.List`.
+
+##### Returns
+
+readonly [`Session`](Session.md)[]
+
+#### Implementation of
+
+[`List`](../interfaces/List.md).[`value`](../interfaces/List.md#value)
+
 ## Methods
+
+### byId()
+
+```ts
+byId(id): Session | undefined;
+```
+
+The open session with uid `id`, or `undefined`.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `id` | `string` |
+
+#### Returns
+
+[`Session`](Session.md) \| `undefined`
+
+#### Example
+
+```ts
+const s = luna.sessions.byId(uid);
+```
+
+#### Implementation of
+
+[`List`](../interfaces/List.md).[`byId`](../interfaces/List.md#byid)
+
+***
 
 ### byPackageUid()
 
@@ -242,11 +331,23 @@ session.sessionPackageUid.value;   // the copy's own package, to reopen later wi
 current(): Session | undefined;
 ```
 
-The focused session or, failing that, the first open one. Not yet `ready()`.
+The focused session or, failing that, the first open one; `undefined` when no session is
+open. Call it after `await luna.sessions.ready()`: before that the list is not read, so it
+reads `undefined` even with a session open, and warns once through `connect()`'s `log`. `focused`
+and `items` read empty before `ready()` too, without a warning. `await luna.session()`
+does both steps and rejects with `Luna.NoSessionOpen` when none is open.
 
 #### Returns
 
 [`Session`](Session.md) \| `undefined`
+
+#### Example
+
+```ts
+await luna.sessions.ready();
+const session = luna.sessions.current();
+if (!session) console.log('no session open');
+```
 
 ***
 
@@ -256,7 +357,8 @@ The focused session or, failing that, the first open one. Not yet `ready()`.
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -293,6 +395,99 @@ loadSession(uid, timeoutMs): Promise<Session>;
 #### Returns
 
 `Promise`\<[`Session`](Session.md)\>
+
+***
+
+### member()
+
+```ts
+member(id): Session;
+```
+
+The Session for uid `id`, made now if LUNA has not listed it yet (see `Collection.member`).
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `id` | `string` |
+
+#### Returns
+
+[`Session`](Session.md)
+
+***
+
+### membersReady()
+
+```ts
+membersReady(): Promise<void>;
+```
+
+Resolves once every open session's own properties have been read.
+
+#### Returns
+
+`Promise`\<`void`\>
+
+***
+
+### onAnyChange()
+
+```ts
+onAnyChange(listener, options): Unsubscribe;
+```
+
+Called when a session opens or closes, or when any of the named props of an open session
+changes (see `Collection.onAnyChange`).
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `listener` | () => `void` |
+| `options` | \{ `props?`: readonly [`PropKey`](../type-aliases/PropKey.md)\<[`Session`](Session.md)\>[]; \} |
+| `options.props?` | readonly [`PropKey`](../type-aliases/PropKey.md)\<[`Session`](Session.md)\>[] |
+
+#### Returns
+
+[`Unsubscribe`](../type-aliases/Unsubscribe.md)
+
+#### Example
+
+```ts
+luna.sessions.onAnyChange(() => render(luna.sessions.items), { props: ['name'] });
+```
+
+***
+
+### onChange()
+
+```ts
+onChange(listener): Unsubscribe;
+```
+
+Called when a session opens or closes.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `listener` | () => `void` |
+
+#### Returns
+
+[`Unsubscribe`](../type-aliases/Unsubscribe.md)
+
+#### Example
+
+```ts
+luna.sessions.onChange(() => render(luna.sessions.items));
+```
+
+#### Implementation of
+
+[`List`](../interfaces/List.md).[`onChange`](../interfaces/List.md#onchange)
 
 ***
 
@@ -450,6 +645,20 @@ Fetch again, ignoring the once-only cache of [load](Node.md#load).
 #### Inherited from
 
 [`Node`](Node.md).[`reload`](Node.md#reload)
+
+***
+
+### reloadList()
+
+```ts
+reloadList(): Promise<void>;
+```
+
+Read the list of open sessions again, ignoring what [ready](#ready) read.
+
+#### Returns
+
+`Promise`\<`void`\>
 
 ***
 

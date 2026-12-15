@@ -22,6 +22,9 @@
  * engine.audio().contextState; // 1 once the user has clicked or pressed a key
  */
 import { UAError } from '../wire/errors';
+import { EngineOutput } from '../client/devtools';
+import type { WasmDownload } from './session-zip';
+import type { WasmFS } from './media-file';
 
 /**
  * Lifecycle states reported by the engine.
@@ -38,10 +41,18 @@ export type WasmState = 'loading' | 'booting' | 'running' | 'stopping' | 'stoppe
 export interface WasmModule {
   ccall(name: string, returnType: string | null, argTypes: string[], args: unknown[]): unknown;
   UAPersist?: {
+    /** The Web Lock this tab's store is written under; engines from before site stores lack it. */
+    STORE_LOCK?: string;
+    /** The shared store's lock, in every engine with persistence. */
+    LOCK_NAME?: string;
     status(): { mode: string; [k: string]: unknown };
     list?(): Promise<unknown>;
     erase?(): Promise<void>;
   };
+  /** Session packing (fact 257), in every engine since August 2026. */
+  UADownload?: WasmDownload;
+  /** The engine's Emscripten file system (fact 266), read by `luna.gui.serveMediaFile()`. */
+  FS?: WasmFS;
 }
 
 /**
@@ -62,6 +73,13 @@ export interface BootOptions {
   engineUrl?: string;
   /** Persist the workspace to OPFS between page loads. Default true. */
   persist?: boolean;
+  /**
+   * The site whose OPFS store the engine persists to (`luna-engine-sites/<store>/`, under a lock
+   * of its own), so tabs of different sites on one origin each save. Letters, digits, `.`, `_`
+   * and `-`. Default: the store every page without one shares. An ejected page names it in
+   * `<meta name="luna-engine-store">`.
+   */
+  store?: string;
   /** Ask the server for a DWARF-stripped `.wasm` (`?strip=1`, honoured by the engine's own serve scripts). */
   strip?: boolean;
   /** Engine stdout/stderr. Default: `console.debug` / `console.warn`. */
@@ -77,6 +95,11 @@ export interface BootOptions {
   audioInputOnRecord?: boolean;
   /** Listen for gestures on this target instead of `document` (tests). */
   gestureTarget_?: EventTarget;
+  /**
+   * Keep the engine's output from boot, for the dev tools (`?debug=1`). Without it the
+   * output is kept only from the first time the tools open.
+   */
+  keepOutput?: boolean;
   /** Already-loaded module factory (tests, or a page that loaded the script itself). */
   factory_?: ModuleFactory;
   /** Install hooks on this object instead of `globalThis.WasmDeviced` (tests). */
@@ -114,6 +137,10 @@ export class WasmEngine {
   private inputWanted = false;
   /** @internal Ask for the microphone when a track or the session is record-armed. */
   audioInputOnRecord = true;
+  /** @internal The engine's output, once something has asked to keep it (see {@link keepOutput}). */
+  output: EngineOutput | undefined;
+  /** Requests sent with {@link rawRequest}: their replies go back to them, not to the port. */
+  private readonly rawReplies = new Map<number, (error: string, json: string) => void>();
 
   /** @internal */
   constructor(
@@ -147,10 +174,48 @@ export class WasmEngine {
     return Number(this.module.ccall('wasmd_send_export', 'number', ['number', 'string', 'string'], [method, path, bodyJson]));
   }
 
+  /**
+   * @internal Keep the engine's output from now on (from boot when the loader was asked to),
+   * and return it.
+   */
+  keepOutput(): EngineOutput {
+    this.output ??= new EngineOutput();
+    return this.output;
+  }
+
+  /**
+   * @internal Send one request straight to the engine, past the port, for the dev tools.
+   * Resolves with the reply's data (parsed when it is JSON); rejects with an `Error` when the
+   * engine is not running, or with `{ error, data }` when the server answers with an error.
+   */
+  rawRequest(method: number, path: string, body: string): Promise<unknown> {
+    if (this.currentState !== 'running') return Promise.reject(new Error('the engine is not running'));
+    const id = this.send(method, path, body);
+    if (!id) return Promise.reject(new Error('the engine refused the request'));
+    return new Promise((resolve, reject) => {
+      this.rawReplies.set(id, (error, json) => {
+        let data: unknown = json;
+        try {
+          data = json ? JSON.parse(json) : null;
+        } catch {
+          // not JSON: passed on as it came
+        }
+        if (error) reject({ error, data });
+        else resolve(data);
+      });
+    });
+  }
+
   /** @internal The hooks object installed on the page. */
   hooks(): WasmHooks {
     return {
-      onReply: (id, error, json) => this.replyHandler?.(id, error, json),
+      onReply: (id, error, json) => {
+        const raw = this.rawReplies.get(id);
+        if (raw) {
+          this.rawReplies.delete(id);
+          raw(error, json);
+        } else this.replyHandler?.(id, error, json);
+      },
       onUpdate: (path, json) => this.updateHandler?.(path, json),
       onState: (state, detail) => this.setState(state as WasmState, detail),
     };
@@ -235,6 +300,15 @@ export class WasmEngine {
     return this.module.UAPersist?.status();
   }
 
+  /**
+   * The Web Lock the tab that saves this page's store holds (fact 279): the site's own, or on an
+   * engine from before site stores the shared one. Undefined without persistence.
+   */
+  storeLock(): string | undefined {
+    const persist = this.module.UAPersist;
+    return persist?.STORE_LOCK ?? persist?.LOCK_NAME;
+  }
+
   /** Stop the engine. Terminal: reload the page to boot again. */
   shutdown(): void {
     this.setState('stopping');
@@ -258,7 +332,14 @@ export function bootWasmEngine(options: BootOptions = {}): Promise<WasmEngine> {
 
 async function doBoot(options: BootOptions): Promise<WasmEngine> {
   const engineUrl = (options.engineUrl ?? '/__engine/').replace(/\/?$/, '/');
-  const log = options.log ?? ((line, level) => (level === 'err' ? console.warn('[wasm]', line) : console.debug('[wasm]', line)));
+  const userLog = options.log ?? ((line, level) => (level === 'err' ? console.warn('[wasm]', line) : console.debug('[wasm]', line)));
+  // The dev tools' feed: kept from here on ?debug=1, else from the tools' first opening.
+  const bootOutput = options.keepOutput ? new EngineOutput() : undefined;
+  const output = (): EngineOutput | undefined => engine?.output ?? bootOutput;
+  const log = (line: string, level: 'out' | 'err'): void => {
+    output()?.push(level === 'err' ? 'error' : 'print', line);
+    userLog(line, level);
+  };
   const factory = options.factory_ ?? (await loadFactory(engineUrl));
   const target = options.hooksTarget_ ?? (globalThis as { WasmDeviced?: WasmHooks });
 
@@ -273,8 +354,12 @@ async function doBoot(options: BootOptions): Promise<WasmEngine> {
   const pending: { state: string; detail: string }[] = [];
   target.WasmDeviced = {
     onReply: (id, error, json) => engine?.hooks().onReply(id, error, json),
-    onUpdate: (path, json) => engine?.hooks().onUpdate(path, json),
+    onUpdate: (path, json) => {
+      output()?.push('update', `${path}  ${json}`);
+      engine?.hooks().onUpdate(path, json);
+    },
     onState: (state, detail) => {
+      output()?.push('state', state + (detail ? `: ${detail}` : ''));
       if (engine) engine.hooks().onState(state, detail);
       else pending.push({ state, detail });
       if (state === 'running') resolveRunning();
@@ -304,9 +389,11 @@ async function doBoot(options: BootOptions): Promise<WasmEngine> {
       },
       locateFile: (path: string, prefix: string) => `${prefix || engineUrl}${path}${options.strip && path.endsWith('.wasm') ? '?strip=1' : ''}`,
       UAPersistDisabled: options.persist === false,
+      ...(options.store !== undefined ? { UAPersistStore: options.store } : {}),
       UAPersistLog: (t: string) => log(`persist ${t}`, 'out'),
     });
     engine = new WasmEngine(module, engineUrl);
+    engine.output = bootOutput;
     engine.audioInputOnRecord = options.audioInputOnRecord !== false;
     for (const p of pending) engine.setState(p.state as WasmState, p.detail);
     await running;

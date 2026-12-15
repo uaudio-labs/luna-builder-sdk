@@ -88,6 +88,18 @@ describe('Session.focusedChannel', () => {
     await luna.close();
   });
 
+  it('follows engine.selectTrack, which selects and focuses like a click (fact 282)', async () => {
+    const { engine, luna, session } = await connected();
+    await session.context.select({ trackUids: ['Bass'] });
+    await engine.settled();
+    expect(session.focusedChannel.value).toBeUndefined(); // a selection write alone does not focus
+    engine.selectTrack('abc', 'Keys');
+    await engine.settled();
+    expect(session.focusedChannel.value).toBe(session.tracks.byId('Keys'));
+    expect(session.context.selectionTracks.value).toEqual(['Keys']);
+    await luna.close();
+  });
+
   it('keeps the focus when the selection is cleared (fact 248)', async () => {
     const { engine, luna, session } = await connected();
     const main = '/sessions/abc/contexts/main';
@@ -129,7 +141,7 @@ describe('Collection: a member the engine adds', () => {
     // A second client makes the edit, so this page learns of the clip only from the push (fact 7).
     const other = await Luna.connect({ port_: ctx.engine.port() });
     const otherSession = await other.session();
-    const insert = () => otherSession.insertClip({ trackUid: 'Vocal', sourceUid: 'src1', startTick: 0, stopTick: Luna.WHOLE_NOTE, name: 'Take 1' });
+    const insert = () => otherSession.insertClip({ trackUid: 'Vocal', sourceUid: 'src1', sourceStartNs: 0, sourceStopNs: 1e9, startTick: 0, stopTick: Luna.WHOLE_NOTE, name: 'Take 1' });
     return { ...ctx, lane, other, insert };
   }
 

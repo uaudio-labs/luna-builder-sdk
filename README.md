@@ -35,8 +35,8 @@ in one, only in the Add Ons you scaffold from it. A scaffold's `.npmrc` sets
 
 ## Build an Add On
 
-Read `docs/QUICKSTART.md` first, then `docs/RECIPES.md` for thirteen Add Ons worth asking an
-agent for. An Add On that loads the user's files should read `docs/FILES.md`: a `File` for the
+Read `docs/CAPABILITIES.md` to see what an Add On can and cannot do, `docs/QUICKSTART.md` to
+start, then `docs/RECIPES.md` for thirteen Add Ons worth asking an agent for. An Add On that loads the user's files should read `docs/FILES.md`: a `File` for the
 page and a path for LUNA are two separate routes, and LUNA 3.1.0.4589 has no working file
 picker. An Add On that draws or edits clips and fades should read `docs/CLIPS.md` first:
 draw LUNA's compiled clips, not the overlapping raw ones, and edit them the way LUNA does.
@@ -51,7 +51,7 @@ npx ua-builder new my-add-on --name "My Add On"   # scaffold: manifest, page, lo
 cd my-add-on && npm install && npm test             # tests run against Luna.MockEngine, no LUNA
 npx ua-builder serve                                # http://localhost:8790/
 npx ua-builder probe http://localhost:8790/         # read the served page's live DOM as JSON
-npx ua-builder install                              # link into LUNA's Add Ons folder -> Add Ons menu
+npx ua-builder install                              # link (macOS) or copy (Windows) into LUNA's Add Ons folder
 npx ua-builder pack                                 # .lunaaddon file (a zip) for distribution
 npx ua-builder doctor                               # what is reachable from here
 npx ua-builder feedback bug --title "..." --body "..."   # tell UA: improvement, bug, feature or feedback
@@ -112,6 +112,21 @@ distributed SDK packages already include it.
 The plugin carries both `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`.
 Installing from this folder is not a release: the package is not published to npm, and nothing
 here is listed in either host's public directory.
+
+### The LUNA look
+
+The SDK builds and connects Add Ons; the companion `ua-ui-kit` plugin, from
+[uaudio-labs/luna-ui-kit](https://github.com/uaudio-labs/luna-ui-kit), styles them. Its
+`apply-style` skill gives a page the standard LUNA look, or general web controls, with design
+tokens and working examples. Install it next to this plugin:
+
+```bash
+claude plugin marketplace add uaudio-labs/luna-ui-kit
+claude plugin install ua-ui-kit@luna-ui-kit
+
+codex plugin marketplace add uaudio-labs/luna-ui-kit
+codex plugin add ua-ui-kit@luna-ui-kit
+```
 
 ## Use
 

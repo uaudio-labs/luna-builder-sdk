@@ -19,6 +19,17 @@ Open the page in a browser (or `npx ua-builder install` and open it from LUNA's 
 menu). It must show connected and the session's name. If it does not, use the
 `debug-connection` skill.
 
+To open an installed Add On from a script and confirm its page opened, use the instance
+`show()` resolves to: `undefined` means LUNA closed it (a window toggles) or shows nothing.
+In a script, read sessions only after `await luna.sessions.ready()` (or use `luna.session()`):
+before it, `luna.sessions.current()` reads `undefined` even with a session open.
+
+```js
+await luna.gui.addOns.watch().ready;
+const page = await luna.gui.addOns.byId('com.example.my-add-on')?.show();
+console.log(page ? `${page.target.value} ${page.width.value}x${page.height.value}` : 'not shown');
+```
+
 ## 2. Change LUNA from a second client; the page must follow
 
 Write a short Node script next to the Add On. It is an independent client, so what the
@@ -48,7 +59,13 @@ placeholder "connecting..." reads from a scaffold still binding its session.
 npx ua-builder probe http://localhost:8790/ --expr "document.querySelector('.gain').textContent"
 npx ua-builder probe http://localhost:8790/   # default: document.body.innerText
 npx ua-builder probe http://localhost:8790/ --screenshot page.png   # also save what it drew
+npx ua-builder probe http://localhost:8790/ --width 320 --screenshot narrow.png   # a narrow panel
+npx ua-builder probe http://localhost:8790/ --screenshot all.png --full-page      # the whole page height
 ```
+
+`--width <px>` and `--height <px>` size the viewport before the page loads, so `--expr` reads
+the layout at that size too. `--full-page` captures the document's whole scroll height; a page
+that scrolls inside its own panel needs a taller `--height` instead.
 
 `--mock [fixture.js]` probes the page on `?engine=mock` instead of LUNA, which is useful for
 checking layout offline. It is not proof that the page works with LUNA.
@@ -69,11 +86,18 @@ Do the same for every value the page shows: a mute, a send's destination, a clip
 
 ## 3. Use the page; LUNA must record each edit once
 
-For each control on the page, operate it, then read the session's undo queue from the
-script:
+For each control on the page, operate it, then read what it added to the session's undo
+history (`session.undoHistory`, fact 281) from the script. LUNA records an entry about 100 ms
+after the edit (fact 251), so wait for it rather than reading at once:
 
 ```js
-const q = await luna.raw.get(`${session.path}/undo_queues`, { children: true, levels: 2, commands: false, flatvalue: true, propfilter: ['rowid', 'name'] });
+await session.undoHistory.load();
+const mark = Math.max(...session.undoHistory.items.map((e) => e.rowid.value ?? 0));
+// ... operate the control ...
+const added = () => session.undoHistory.items.filter((e) => (e.rowid.value ?? 0) > mark);
+await Luna.settle(() => added().length > 0, 'undo entry');
+await new Promise((r) => setTimeout(r, 300));           // give a second, unwanted entry time to show
+console.log(added().map((e) => e.name.value));          // expect exactly one, e.g. ['Mute Change']
 ```
 
 - A click is one entry; a whole drag is one entry, not one per move (see "Touch" in
@@ -91,6 +115,10 @@ Search the Add On for `localStorage`, `sessionStorage`, `indexedDB` and `documen
 any API key, token or password stored there, or written into the manifest or a shipped file,
 fails the check: move it to `luna.secrets` (docs/MANIFEST.md, "Secrets"). Inside LUNA, save a
 key, close and reopen the Add On, and confirm it is still there.
+
+In the same search, look for presets, settings or mappings kept in web storage: an update of
+the Add On can empty it. Move them to `luna.storage` unless other Add Ons must not read them
+(docs/MANIFEST.md, "Keeping data across updates").
 
 ## 4. Leave the session as you found it
 

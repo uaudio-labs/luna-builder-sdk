@@ -16,7 +16,7 @@
 | <a id="floating"></a> `floating` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | The manifest's `floating`: `true` unless it says `false`. Meaningful for `'window'` only. | - |
 | <a id="icon"></a> `icon` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | Absolute file path of the icon, or `''`. | - |
 | <a id="installedfrom"></a> `installedFrom` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`AddOnInstalledFrom`](../type-aliases/AddOnInstalledFrom.md)\> | Where it is installed (fact 131): `'folder'`, a folder in LUNA's Add Ons folder (from a `.lunaaddon`, the showcase, or copied there); `'link'`, a symlink there, as `ua-builder install` makes on macOS; `'built_in'`, bundled with LUNA. [Gui.uninstallAddOn](Gui.md#uninstalladdon) removes `'folder'` and `'link'` ones (a link loses only the link) and refuses `'built_in'`. `undefined` on a LUNA older than the property. **Example** `const removable = addOn.installedFrom.value === 'folder' || addOn.installedFrom.value === 'link';` | - |
-| <a id="instances"></a> `instances` | `readonly` | [`Collection`](Collection.md)\<[`AddOnInstance`](AddOnInstance.md)\> | Its pages open in LUNA right now, by `add_on_inst` (fact 143): one per window, browser panel, editor panel or app page showing it. Use [Gui.thisInstance](Gui.md#thisinstance) for your own page. **Example** `await addOn.instances.load(); addOn.instances.items.map((i) => `${i.target.value} ${i.width.value}x${i.height.value}`);` | - |
+| <a id="instances"></a> `instances` | `readonly` | [`Collection`](Collection.md)\<[`AddOnInstance`](AddOnInstance.md)\> | Its pages open in LUNA right now, by `add_on_inst` (fact 143): one per window, browser panel, editor panel or app page showing it. Loaded, and following the pages LUNA opens and closes, once `luna.gui.addOns.watch()` or [show](#show) has run (fact 270); `instances.load()` reads it once. Use [Gui.thisInstance](Gui.md#thisinstance) for your own page. **Example** `await luna.gui.addOns.watch().ready; addOn.instances.items.map((i) => `${i.target.value} ${i.width.value}x${i.height.value}`);` | - |
 | <a id="manufacturer"></a> `manufacturer` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | The manifest's `manufacturer`, or `''` when it has none. | - |
 | <a id="maxheight"></a> `maxHeight` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number` \| `null`\> | - | - |
 | <a id="maxwidth"></a> `maxWidth` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number` \| `null`\> | - | - |
@@ -28,7 +28,7 @@
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
 | <a id="requiresplugins"></a> `requiresPlugins` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`PluginRequirement`](../interfaces/PluginRequirement.md)[]\> | The manifest's `requires_plugins` as LUNA read it (fact 148): the plugins the Add On needs, each with every `plugin_id` it accepts (always an array), its `min_version` (`''` for any) and whether it is `optional`; `[]` when it has none. Whether each is met is not here, since it changes with the installed plugins: ask [Plugins.unmetRequirements](Plugins.md#unmetrequirements). LUNA lists an Add On whose non-optional requirement is unmet disabled, with the plugin it needs, and will not open it. `undefined` on a LUNA older than the property. **Example** `await luna.plugins.load(); const missing = luna.plugins.unmetRequirements(addOn.requiresPlugins.value ?? []); if (missing.length) banner.textContent = `Install ${missing.map((r) => r.name).join(', ')}`;` | - |
 | <a id="runhidden"></a> `runHidden` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | The manifest's `run_hidden`: `false` unless it says `true`. With `true` LUNA keeps the page running at full speed while it is hidden. `undefined` on a LUNA older than the property. | - |
-| <a id="showwithsession"></a> `showWithSession` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | The manifest's `show_with_session`: `false` unless it says `true`. Meaningful for `'window'` only. | - |
+| <a id="showwithsession"></a> `showWithSession` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | The manifest's `show_with_session`: `false` unless it says `true`. Meaningful for `'window'` only (a `'page'` always goes with the open session). | - |
 | <a id="targets"></a> `targets` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`AddOnTarget`](../type-aliases/AddOnTarget.md)[]\> | Every host the Add On can be shown in, default first (fact 144): the manifest's `targets`, such as `['window', 'browser']`, or a one-entry list from its single `target`. The user can swap an Add On with more than one between them from its header. The host a page is in now is its [AddOnInstance.target](AddOnInstance.md#target). `undefined` on a LUNA older than the property. **Example** `const canBePanel = addOn.targets.value?.includes('browser') ?? false; const defaultHost = addOn.targets.value?.[0];` | - |
 | <a id="unloadonclose"></a> `unloadOnClose` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | Whether closing the Add On unloads its page (`unload_on_close`): LUNA then loads it fresh when it is opened again, instead of keeping it running hidden. The manifest's value, else LUNA's default: `true` unless the Add On sets `run_hidden` (LUNA 3.1.2 and earlier: `false`). Meaningful for `'window'`, `'browser'` and `'editor'`. `undefined` on a LUNA older than the property. | - |
 | <a id="version"></a> `version` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | The manifest's `version`, or `''` when it has none. Follows a replace (fact 131). | - |
@@ -147,7 +147,8 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -261,16 +262,40 @@ Fetch again, ignoring the once-only cache of [load](Node.md#load).
 ### show()
 
 ```ts
-show(): Promise<unknown>;
+show(options): Promise<AddOnInstance | undefined>;
 ```
 
-Show it in LUNA in the host it is in now (one of [targets](#targets)): navigate to an `'app'`,
- open a `'window'` (toggling it like its menu item), show a `'browser'` in the secondary
- browser, or an `'editor'` in the Timeline's editor panel (never toggling either closed).
+Show it in LUNA in the host it is in now (one of [targets](#targets)): navigate to an `'app'`
+or `'page'` (a `'page'` rejects with code `uasrv.not_permitted` while no session is open,
+fact 261), open a `'window'` (toggling it like its menu item), show a `'browser'` in the
+secondary browser, or an `'editor'` in the Timeline's editor panel (never toggling either
+closed).
+
+LUNA answers before it shows the page (fact 270), so this waits for [instances](#instances) to
+follow and resolves to the page's [AddOnInstance](AddOnInstance.md): the one LUNA opened, or, when
+nothing changed within `timeoutMs` (default 2000 ms), the one already showing it. It
+resolves `undefined` when the call closed a window (the toggle), when nothing shows it,
+and on a LUNA without instances. LUNA does not publish whether a window is visible: a
+window kept loaded while hidden keeps its instance, so the one returned after a timeout
+may be hidden.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `options` | \{ `timeoutMs?`: `number`; \} |
+| `options.timeoutMs?` | `number` |
 
 #### Returns
 
-`Promise`\<`unknown`\>
+`Promise`\<[`AddOnInstance`](AddOnInstance.md) \| `undefined`\>
+
+#### Example
+
+```ts
+const page = await addOn.show();
+if (page) console.log(page.target.value, page.width.value, page.height.value);
+```
 
 ***
 

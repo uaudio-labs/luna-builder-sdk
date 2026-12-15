@@ -13,6 +13,8 @@
  *   ua-builder probe http://localhost:8790/ --mock               # no LUNA: the demo mock session
  *   ua-builder probe http://localhost:8790/ --mock fixture.js    # no LUNA: fixture.js sets LunaMockSetup
  *   ua-builder probe http://localhost:8790/ --screenshot page.png
+ *   ua-builder probe http://localhost:8790/ --width 320 --screenshot narrow.png   # a narrow panel
+ *   ua-builder probe http://localhost:8790/ --screenshot all.png --full-page      # the whole scroll height
  *   ua-builder probe http://localhost:8790/ --mock --expr "LunaProbe.dropFiles(['loop.wav'], '#zone')"
  *   ua-builder probe http://localhost:8790/ --luna-bridge --expr "LunaProbe.dropPaths(['/Users/me/loop.wav'])"
  *
@@ -159,10 +161,47 @@ export function mockUrl(url: string): string {
   return u.toString();
 }
 
+/** The largest `--width`/`--height` the probe accepts, in CSS pixels. */
+export const MAX_VIEWPORT = 16384;
+
+/** What `--width`, `--height` and `--full-page` ask for, or why they are wrong. */
+export interface ViewportRequest {
+  width?: number;
+  height?: number;
+  fullPage: boolean;
+}
+
+/**
+ * Reads `--width <px>`, `--height <px>` and `--full-page`. Width and height size the browser
+ * viewport before the page loads, so media queries, layout and `--expr` all see that size, not
+ * only the screenshot; one given alone keeps Chrome's default for the other. `--full-page`
+ * needs `--screenshot`. Returns an error message for a bad value.
+ */
+export function viewportRequest(args: Args): ViewportRequest | string {
+  const request: ViewportRequest = { fullPage: args.flags['full-page'] === true };
+  for (const key of ['width', 'height'] as const) {
+    const raw = args.flags[key];
+    if (raw === undefined) continue;
+    const n = typeof raw === 'string' ? Number(raw) : NaN;
+    if (!Number.isInteger(n) || n < 1 || n > MAX_VIEWPORT) {
+      return `probe: --${key} needs a whole number of CSS pixels from 1 to ${MAX_VIEWPORT}, for example --${key} ${key === 'width' ? 320 : 800}`;
+    }
+    request[key] = n;
+  }
+  const stray = args.flags['full-page'];
+  if (typeof stray === 'string') {
+    return `probe: --full-page takes no value (it read "${stray}"): put it last or before another flag, for example --screenshot page.png --full-page`;
+  }
+  if (request.fullPage && flagString(args, 'screenshot') === undefined) {
+    return 'probe: --full-page only changes a screenshot: add --screenshot <file.png>';
+  }
+  return request;
+}
+
 export async function probe(args: Args): Promise<number> {
   const url = args.positional[0];
   if (!url) {
-    console.error('usage: ua-builder probe <url> [--expr <js>] [--wait <js>] [--settle <ms>] [--timeout <ms>] [--mock [setup.js]] [--luna-bridge] [--screenshot <file.png>] [--chrome <path>]');
+    console.error('usage: ua-builder probe <url> [--expr <js>] [--wait <js>] [--settle <ms>] [--timeout <ms>] [--mock [setup.js]] [--luna-bridge] [--screenshot <file.png> [--full-page]] [--width <px>] [--height <px>] [--chrome <path>]');
     return 2;
   }
   const mock = args.flags['mock'];
@@ -174,6 +213,11 @@ export async function probe(args: Args): Promise<number> {
   const screenshot = flagString(args, 'screenshot');
   if (args.flags['screenshot'] === true) {
     console.error('probe: --screenshot needs a file name, for example --screenshot page.png');
+    return 2;
+  }
+  const viewport = viewportRequest(args);
+  if (typeof viewport === 'string') {
+    console.error(viewport);
     return 2;
   }
   const target = mock ? mockUrl(url) : url;
@@ -196,6 +240,14 @@ export async function probe(args: Args): Promise<number> {
     const page = await openPage(tab.webSocketDebuggerUrl);
     try {
       await page.send('Page.enable');
+      if (viewport.width !== undefined || viewport.height !== undefined) {
+        // Before navigating, so the page's first layout (and its media queries) is at this size.
+        const current = (await page.evalJson('[innerWidth, innerHeight]')) as [number, number] | undefined;
+        const width = viewport.width ?? current?.[0] ?? 800;
+        const height = viewport.height ?? current?.[1] ?? 600;
+        await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+        console.error(`probe: viewport ${width}x${height}`);
+      }
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: FILE_HELPERS });
       if (args.flags['luna-bridge']) await page.send('Page.addScriptToEvaluateOnNewDocument', { source: FAKE_LUNA_BRIDGE });
       if (mockSetup !== undefined) await page.send('Page.addScriptToEvaluateOnNewDocument', { source: readFileSync(mockSetup, 'utf8') });
@@ -240,7 +292,7 @@ export async function probe(args: Args): Promise<number> {
       }
       if (screenshot !== undefined) {
         await page.evaluate(PAINTED);
-        const shot = (await page.send('Page.captureScreenshot', { format: 'png' })) as { result?: { data?: string } };
+        const shot = (await page.send('Page.captureScreenshot', viewport.fullPage ? await fullPageCapture(page) : { format: 'png' })) as { result?: { data?: string } };
         if (!shot.result?.data) {
           console.error('probe: Chrome returned no screenshot');
           return 1;
@@ -272,6 +324,22 @@ export async function probe(args: Args): Promise<number> {
   }
 }
 
+/**
+ * Capture parameters for the whole document, not just the viewport: the scrollable content
+ * size, captured beyond the viewport. A page that scrolls inside its own element (a
+ * `height: 100vh` body with an `overflow: auto` panel) has no taller document to capture; size
+ * the viewport with `--height` instead.
+ */
+async function fullPageCapture(page: Page): Promise<object> {
+  const metrics = (await page.send('Page.getLayoutMetrics')).result as { cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } } | undefined;
+  const size = metrics?.cssContentSize ?? metrics?.contentSize;
+  if (!size) return { format: 'png' };
+  // The content width leaves out a vertical scrollbar; the capture has none, so keep the full viewport width.
+  const viewportWidth = Number(await page.evalJson('innerWidth')) || 0;
+  const width = Math.ceil(Math.max(size.width, viewportWidth));
+  return { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width, height: Math.ceil(size.height), scale: 1 } };
+}
+
 /** Shared with tests/engine/run.mjs by convention; a probe has no reason to differ. */
 function findChrome(): string | undefined {
   const candidates = [
@@ -286,12 +354,18 @@ function findChrome(): string | undefined {
   return candidates.find((c) => existsSync(c));
 }
 
-async function devtoolsPort(profile: string, timeoutMs: number): Promise<number> {
+export async function devtoolsPort(profile: string, timeoutMs: number): Promise<number> {
   const file = join(profile, 'DevToolsActivePort');
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     if (existsSync(file)) {
-      const port = Number(readFileSync(file, 'utf8').split('\n')[0]);
+      let text = '';
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch {
+        // Windows: Chrome may still hold the file open (EBUSY) while writing it; try again.
+      }
+      const port = Number(text.split('\n')[0]);
       if (Number.isFinite(port) && port > 0) return port;
     }
     await sleep(100);

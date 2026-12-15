@@ -6,15 +6,16 @@
 
 ## Properties
 
-| Property | Modifier | Type | Description | Inherited from |
-| ------ | ------ | ------ | ------ | ------ |
-| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
-| <a id="clip"></a> `clip` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | Clip indicator per stream (0/1). | - |
-| <a id="enabled"></a> `enabled` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
-| <a id="level"></a> `level` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | Current level per stream, 0..1. | - |
-| <a id="numstreams"></a> `numStreams` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | - | - |
-| <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
-| <a id="peak"></a> `peak` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | Held peak per stream, 0..1. | - |
+| Property | Modifier | Type | Default value | Description | Inherited from |
+| ------ | ------ | ------ | ------ | ------ | ------ |
+| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | `undefined` | - | [`Node`](Node.md).[`client`](Node.md#client) |
+| <a id="clip"></a> `clip` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Clip indicator per stream (0/1). | - |
+| <a id="enabled"></a> `enabled` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | `undefined` | - | - |
+| <a id="level"></a> `level` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Current level per stream, 0..1. | - |
+| <a id="numstreams"></a> `numStreams` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | `undefined` | - | - |
+| <a id="path"></a> `path` | `readonly` | `string` | `undefined` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
+| <a id="peak"></a> `peak` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Held peak per stream, 0..1. | - |
+| <a id="read_lease_ms"></a> `READ_LEASE_MS` | `readonly` | `2000` | `2000` | How long reading a meter's `level`, `peak` or `clip` keeps it subscribed with no listener, in milliseconds. Each read extends it. | - |
 
 ## Accessors
 
@@ -168,7 +169,8 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

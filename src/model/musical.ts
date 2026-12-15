@@ -18,8 +18,10 @@ import { UAError } from '../wire/errors';
 import { Chord, Chords, checkChordSpecs, normalizeChordName, type ChordSpec } from './chords';
 import { Collection } from './collection';
 import { Node } from './node';
+import { forgetOnFailure } from './once';
 import { requireTick, settle } from './settle';
 import { TICKS_PER_BEAT, formatBarBeat, type BarBeat } from './ticks';
+import type { GridModifier, GridValue } from './context';
 import type { Unsubscribe } from '../wire/port';
 
 export class TempoEvent extends Node {
@@ -271,6 +273,59 @@ export class Timeline {
     return formatBarBeat(tick === undefined ? undefined : this.barBeat(tick));
   }
 
+  /**
+   * LUNA's grid lines (fact 273) from `startTick` up to but not including `stopTick`, in tick
+   * order: the cut points for `grid`, which takes the values of `context.grid` (`'bar'`,
+   * `'beat'`, `'1_2'` … `'1_64'`), and `modifier`, those of `context.gridModifier`. As in LUNA,
+   * the lines start again at every bar: a note grid steps from the bar line and the last step is
+   * cut short at the next bar, `'beat'` is the time signature's beat (an eighth in 6/8), and
+   * dotted and triplet change a note grid's step (they leave `'bar'` and `'beat'` alone).
+   * `'swing'` spaces lines as `'triplet'` does, as LUNA's grid does. `'ruler'` follows LUNA's
+   * zoom, so it has no lines of its own: it throws `out_of_range`, as does a span of over
+   * 1,000,000 lines.
+   *
+   * @example
+   * const ctx = session.context;
+   * const cuts = timeline.gridTicks(ctx.selectionStart.value!, ctx.selectionStop.value!, '1_8');
+   * // At the grid the user picked:
+   * timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+   */
+  gridTicks(startTick: number, stopTick: number, grid: GridValue, modifier: GridModifier = 'normal'): number[] {
+    requireTick(startTick, 'startTick');
+    requireTick(stopTick, 'stopTick');
+    const note = GRID_NOTE_TICKS[grid as keyof typeof GRID_NOTE_TICKS];
+    if (grid !== 'bar' && grid !== 'beat' && note === undefined) {
+      throw new UAError('out_of_range', `gridTicks(): grid ${JSON.stringify(grid)} has no lines of its own; give bar, beat or 1_2 to 1_64`);
+    }
+    if (!GRID_MODIFIERS.includes(modifier)) throw new UAError('out_of_range', `gridTicks(): modifier ${JSON.stringify(modifier)} is not one of ${GRID_MODIFIERS.join(', ')}`);
+    const lines: number[] = [];
+    if (stopTick <= startTick) return lines;
+    // Dotted and triplet change only a note grid (UAGrid::GetGridTicks); swing is a triplet step
+    // in LUNA as shipped (its swing pattern is behind a developer feature key).
+    const step = note === undefined ? undefined : modifier === 'dotted' ? note + note / 2 : modifier === 'normal' ? note : (note * 2) / 3;
+    for (let bar = this.barBeat(startTick).bar; ; bar++) {
+      const barStart = this.tickAtBar(bar);
+      if (barStart >= stopTick) break;
+      const nextBar = this.tickAtBar(bar + 1);
+      const every = grid === 'bar' ? nextBar - barStart : grid === 'beat' ? (TICKS_PER_BEAT * 4) / this.signatureAtBar(bar).d : step!;
+      for (let tick = barStart; tick < nextBar && tick < stopTick; tick += every) {
+        if (tick >= startTick) lines.push(Math.round(tick));
+        if (lines.length > MAX_GRID_LINES) throw new UAError('out_of_range', `gridTicks(): more than ${MAX_GRID_LINES} lines; give a shorter span or a coarser grid`);
+      }
+    }
+    return lines;
+  }
+
+  /** The time signature in effect at `bar`. */
+  private signatureAtBar(bar: number): { tick: number; bar: number; n: number; d: number } {
+    let sig = { tick: 0, bar: 1, n: 4, d: 4 };
+    for (const s of this.sortedSignatures()) {
+      if (s.bar <= bar) sig = s;
+      else break;
+    }
+    return sig;
+  }
+
   /** Tick at the start of `bar` (1-based). */
   tickAtBar(bar: number): number {
     const sigs = this.sortedSignatures();
@@ -283,6 +338,19 @@ export class Timeline {
     return sig.tick + (bar - sig.bar) * barTicks;
   }
 }
+
+/** Step of each note grid, in ticks (`UAGrid::GridNoteTicks`). */
+const GRID_NOTE_TICKS = {
+  '1_2': TICKS_PER_BEAT * 2,
+  '1_4': TICKS_PER_BEAT,
+  '1_8': TICKS_PER_BEAT / 2,
+  '1_16': TICKS_PER_BEAT / 4,
+  '1_32': TICKS_PER_BEAT / 8,
+  '1_64': TICKS_PER_BEAT / 16,
+} as const;
+const GRID_MODIFIERS: readonly string[] = ['normal', 'dotted', 'triplet', 'swing'];
+/** Most lines {@link Timeline.gridTicks} returns. */
+const MAX_GRID_LINES = 1_000_000;
 
 /** The musical structure of one session. */
 export class Musical {
@@ -340,7 +408,12 @@ export class Musical {
 
   /** Load the three maps and the Chord ruler. Idempotent. */
   ready(): Promise<void> {
-    this.readyPromise ??= Promise.all([this.tempoMap.load(), this.timeSignatures.load(), this.keySignatures.load(), this.chords.load()]).then(() => undefined);
+    this.readyPromise ??= forgetOnFailure(
+      Promise.all([this.tempoMap.load(), this.timeSignatures.load(), this.keySignatures.load(), this.chords.load()]).then(() => undefined),
+      (failed) => {
+        if (this.readyPromise === failed) this.readyPromise = undefined;
+      },
+    );
     return this.readyPromise;
   }
 

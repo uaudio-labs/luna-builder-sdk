@@ -27,11 +27,11 @@ if (source.analysis.tempo.count.value) console.log(await source.analysis.tempo.r
 
 | Property | Modifier | Type | Description | Inherited from |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Sessions`](Sessions.md).[`client`](Sessions.md#client) |
+| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Session`](Session.md).[`client`](Session.md#client) |
 | <a id="count"></a> `count` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | How many entries the result holds (overview pairs, transients, chord segments, guesses). | - |
 | <a id="kind"></a> `kind` | `readonly` | [`AnalysisKind`](../type-aliases/AnalysisKind.md) | Which analysis this is. | - |
 | <a id="md5"></a> `md5` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | Digest of the stored result; `null` while a recording still writes it. Key a cache on it. | - |
-| <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Sessions`](Sessions.md).[`path`](Sessions.md#path) |
+| <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Session`](Session.md).[`path`](Session.md#path) |
 | <a id="version"></a> `version` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | - | - |
 | <a id="versionminor"></a> `versionMinor` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | - | - |
 
@@ -149,7 +149,8 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

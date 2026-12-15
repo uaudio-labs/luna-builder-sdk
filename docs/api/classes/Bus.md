@@ -21,11 +21,12 @@
 | <a id="frozen"></a> `frozen` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | [`Channel`](Channel.md).[`frozen`](Channel.md#frozen) |
 | <a id="main"></a> `main` | `readonly` | [`Output`](Output.md) | The `main` output, always present. | [`Channel`](Channel.md).[`main`](Channel.md#main) |
 | <a id="name"></a> `name` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`\> | - | [`Channel`](Channel.md).[`name`](Channel.md#name) |
+| <a id="namemodified"></a> `nameModified` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | True once the name was set as the user's own (LUNA's rename, or [rename](Channel.md#rename)): a track preset loaded later keeps it (facts 165, 269). `name.set` leaves it as it is. | [`Channel`](Channel.md).[`nameModified`](Channel.md#namemodified) |
 | <a id="order"></a> `order` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | - | [`Channel`](Channel.md).[`order`](Channel.md#order) |
 | <a id="outputs"></a> `outputs` | `readonly` | [`Collection`](Collection.md)\<[`Output`](Output.md)\> | - | [`Channel`](Channel.md).[`outputs`](Channel.md#outputs) |
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Channel`](Channel.md).[`path`](Channel.md#path) |
-| <a id="presetname"></a> `presetName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | That preset's name, or null. | - |
-| <a id="presetuid"></a> `presetUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the track preset last applied to this bus, or null (fact 169). | - |
+| <a id="presetname"></a> `presetName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | That preset's name, or null. | [`Channel`](Channel.md).[`presetName`](Channel.md#presetname) |
+| <a id="presetuid"></a> `presetUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the track preset (or, on a track, instrument plugin preset) the channel was made from or last had applied, or null (facts 132, 169). | [`Channel`](Channel.md).[`presetUid`](Channel.md#presetuid) |
 | <a id="sessionuid"></a> `sessionUid` | `readonly` | `string` | Uid of the owning session, for session-level commands that name this channel. | [`Channel`](Channel.md).[`sessionUid`](Channel.md#sessionuid) |
 | <a id="stemformat"></a> `stemFormat` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`StemFormat`](../type-aliases/StemFormat.md)\> | - | [`Channel`](Channel.md).[`stemFormat`](Channel.md#stemformat) |
 | <a id="uid"></a> `uid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | - | [`Channel`](Channel.md).[`uid`](Channel.md#uid) |
@@ -221,6 +222,66 @@ Main output pan.
 
 [`Channel`](Channel.md).[`pan`](Channel.md#pan)
 
+***
+
+### solo
+
+#### Get Signature
+
+```ts
+get solo(): Control;
+```
+
+Solo, a strip-level control (`controls/solo`), unlike mute, which is on the main output.
+Every track and bus has one, the master and the cue buses included (fact 268).
+
+##### Example
+
+```ts
+await channel.loadStrip();
+channel.solo.on;              // a track or a bus alike
+await channel.solo.toggle();
+```
+
+##### Returns
+
+[`Control`](Control.md)
+
+#### Inherited from
+
+[`Channel`](Channel.md).[`solo`](Channel.md#solo)
+
+***
+
+### soloSafe
+
+#### Get Signature
+
+```ts
+get soloSafe(): Control | undefined;
+```
+
+Solo safe (`controls/solo_safe`), which keeps the channel playing while others are soloed,
+or `undefined` where the channel has none. Every bus has one, and so do audio, instrument
+and multi-output tracks; LUNA's click and count-in tracks have it on. Video and MIDI matrix
+tracks have none (fact 268). Known once [controls](Channel.md#controls) has loaded ([loadStrip](Channel.md#loadstrip)
+loads it); `undefined` before then.
+
+##### Example
+
+```ts
+await channel.loadStrip();
+channel.soloSafe?.on;
+```
+
+##### Returns
+
+[`Control`](Control.md) \| `undefined`
+
+#### Inherited from
+
+[`Channel`](Channel.md).[`soloSafe`](Channel.md#solosafe)
+
 ## Methods
 
 ### command()
@@ -315,6 +376,10 @@ const fx = await session.newBus({ name: 'Scratch FX' });
 await fx.delete();
 ```
 
+#### Overrides
+
+[`Channel`](Channel.md).[`delete`](Channel.md#delete)
+
 ***
 
 ### deleteWithContents()
@@ -342,6 +407,42 @@ know it).
 const drums = session.folders.find((f) => f.name.value === 'Drums');
 await drums?.deleteWithContents();
 ```
+
+***
+
+### duplicate()
+
+```ts
+duplicate(options): Promise<Bus>;
+```
+
+Duplicate this bus; see [Channel.duplicate](Channel.md#duplicate) (facts 166, 269). LUNA names the copy
+after it, with " copy " appended.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `options` | [`DuplicateOptions`](../interfaces/DuplicateOptions.md) |
+
+#### Returns
+
+`Promise`\<`Bus`\>
+
+#### Throws
+
+`invalid_value` for the master bus, which LUNA does not duplicate.
+
+#### Example
+
+```ts
+const copy = await bus.duplicate({ includeContent: false });
+copy.busType.value; // 'aux'
+```
+
+#### Overrides
+
+[`Channel`](Channel.md).[`duplicate`](Channel.md#duplicate)
 
 ***
 
@@ -390,7 +491,8 @@ await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -417,7 +519,7 @@ loadPreset(preset): Promise<void>;
 
 Apply a track preset to this bus in one undo step, as LUNA's bus header PRESETS > Assign
 does: `/presets/devices/track/load` with `is_bus` (fact 169). The preset's plugins, sends
-and mixer settings replace the bus's; [presetUid](#presetuid) follows. A plugin's preset is
+and mixer settings replace the bus's; [presetUid](Channel.md#presetuid) follows. A plugin's preset is
 refused on a bus (`uasrv.invalid_type`).
 
 #### Parameters
@@ -437,6 +539,10 @@ const [row] = await luna.presets.query({ deviceTypeId: 'track', tags: ['Bus'] })
 await bus.loadPreset(row);
 ```
 
+#### Overrides
+
+[`Channel`](Channel.md).[`loadPreset`](Channel.md#loadpreset)
+
 ***
 
 ### loadStrip()
@@ -445,12 +551,26 @@ await bus.loadPreset(row);
 loadStrip(): Promise<void>;
 ```
 
-Load this strip's properties, the main output's controls, and its destinations, so
-`main.assigned` and `main.destination` are right when it resolves.
+Load this strip's properties, its strip-level [controls](Channel.md#controls) (solo, solo safe, trims),
+the main output's controls, and its destinations, so the fader, pan, mute and solo are
+readable and `main.assigned` and `main.destination` are right when it resolves.
+
+Inserts and sends are not loaded: a strip that shows them also needs
+`await channel.effects.load()` (slots and their plugins) and `await channel.outputs.load()`
+(the sends and cue outputs, each send's own controls with `send.controls.load()`). They are
+left out because a mixer of many channels would otherwise read every slot and send of every
+channel whether it shows them or not.
 
 #### Returns
 
 `Promise`\<`void`\>
+
+#### Example
+
+```ts
+await Promise.all(session.channelsInOrder.map((c) => c.loadStrip()));
+await Promise.all(session.channelsInOrder.map((c) => c.effects.load())); // only if inserts are shown
+```
 
 #### Inherited from
 
@@ -547,6 +667,38 @@ Fetch again, ignoring the once-only cache of [load](Node.md#load).
 #### Inherited from
 
 [`Channel`](Channel.md).[`reload`](Channel.md#reload)
+
+***
+
+### rename()
+
+```ts
+rename(name): Promise<void>;
+```
+
+Rename the bus as LUNA's own rename does; see [Channel.rename](Channel.md#rename). A bus ignores the
+request parameter that marks a track's name, so the mark is a second write here (fact 269).
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `name` | `string` |
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Example
+
+```ts
+await bus.rename('Drum Bus');
+bus.nameModified.value; // true
+```
+
+#### Overrides
+
+[`Channel`](Channel.md).[`rename`](Channel.md#rename)
 
 ***
 

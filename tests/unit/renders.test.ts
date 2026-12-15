@@ -164,3 +164,63 @@ describe('Luna.Renders', () => {
     expect(luna.renders.refresh().map((r) => r.id)).not.toContain(render.id);
   });
 });
+
+describe('Luna.Session.bounceRange', () => {
+  const B = Luna.TICKS_PER_BEAT;
+
+  /** Finish each render as soon as it starts running. */
+  function finishRunning(engine: InstanceType<typeof Luna.MockEngine>, state: 'completed' | 'failed' = 'completed') {
+    const timer = setInterval(() => {
+      for (const uid of engine.children('/renders')) {
+        if (engine.value(`/renders/${uid}`, 'state') === 'running') engine.finishRender(uid, { state });
+      }
+    }, 5);
+    return () => clearInterval(timer);
+  }
+
+  it('renders a range of one track to a new source as long as the range, and puts the selection back', async () => {
+    const { engine, session } = await connected();
+    const ctx = session.context;
+    await session.contexts.load();
+    await ctx.select({ startTick: B, stopTick: 2 * B });
+    const stop = finishRunning(engine);
+    try {
+      const source = await session.bounceRange({ track: session.tracks.byId('Vocal')!, startTick: 2 * B, stopTick: 6 * B, name: 'Vocal slice' });
+      expect(session.sources?.byId(source.id)).toBe(source);
+      expect(source.length.value).toBe(2e9); // 4 beats at 120 BPM
+      expect(source.name.value).toBe('Vocal slice');
+      // No track was added, and the selection is what it was.
+      expect(session.tracks.items.map((t) => t.id)).toEqual(['Vocal', 'Bass']);
+      expect([ctx.selectionStart.value, ctx.selectionStop.value]).toEqual([B, 2 * B]);
+    } finally {
+      stop();
+    }
+  });
+
+  it('takes a uid, and refuses an empty range before rendering', async () => {
+    const { engine, session } = await connected();
+    await expect(session.bounceRange({ track: 'Bass', startTick: B, stopTick: B })).rejects.toMatchObject({ code: 'out_of_range' });
+    expect(engine.children('/renders')).toEqual([]);
+    const stop = finishRunning(engine);
+    try {
+      const source = await session.bounceRange({ track: 'Bass', startTick: 0, stopTick: B });
+      expect(source.length.value).toBe(0.5e9);
+      expect(source.name.value).toBe('Bounce');
+    } finally {
+      stop();
+    }
+  });
+
+  it('rejects when the render fails, filing nothing', async () => {
+    const { engine, session } = await connected();
+    await session.loadSources();
+    const before = session.sources!.items.length;
+    const stop = finishRunning(engine, 'failed');
+    try {
+      await expect(session.bounceRange({ track: 'Vocal', startTick: 0, stopTick: B })).rejects.toMatchObject({ code: 'failed' });
+      expect(session.sources!.items.length).toBe(before);
+    } finally {
+      stop();
+    }
+  });
+});

@@ -1,8 +1,13 @@
-# Variable: RECORD\_LOOP\_MARGIN\_TICKS
+# ~~Variable: RECORD\_LOOP\_MARGIN\_TICKS~~
 
 ```ts
 const RECORD_LOOP_MARGIN_TICKS: number;
 ```
 
-How far past the punch point [Session.record](../classes/Session.md#record) widens `loop_stop` when it has to.
-One bar of 4/4 at any tempo is plenty: the gate is on the punch point, not the take's end.
+No longer used: [Session.record](../classes/Session.md#record) now widens `loop_stop` past the longest take the pass
+can make, because LUNA stops capturing at `loop_stop` (fact 271). The gate is on the take's
+end as well as the punch point, so a fixed one-bar margin cut takes short.
+
+## Deprecated
+
+Kept so code that imports it still builds; it will be removed.

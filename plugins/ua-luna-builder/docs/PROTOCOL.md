@@ -17,8 +17,12 @@ text line, `verb path?params payload`, and every reply is a JSON object
 get /sessions?properties=0&commands=0&ua_id=r1
 set /sessions/abc/looping?ua_id=r2 true
 post /sessions/abc/new_track?ua_id=r3 {"uid":"abc","name":"Vocal"}
-subscribe /sessions/abc?recursive=1&ignore_response=1
+subscribe /sessions/abc?recursive=1&excluded_names=meters&ignore_response=1
 ```
+
+`excluded_names` keeps changes below nodes of those names off a recursive subscription; the
+SDK's session subscription leaves out `meters`, and each `Luna.Meter` subscribes its own node
+while it is listened to or read (fact 262).
 
 ## Correlation and pushes
 

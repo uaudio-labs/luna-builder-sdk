@@ -2,8 +2,8 @@
  * What {@link connect} returns: one engine connection with its Store and (from Phase 2) the
  * domain objects. `raw` is the only escape hatch to paths; prefer a typed member when one exists.
  */
-import type { Port, PortStatus, Unsubscribe } from '../wire/port';
-import { NoSessionOpen, RequestTimeout } from '../wire/errors';
+import { consoleLog, type LogFn, type Port, type PortStatus, type Unsubscribe } from '../wire/port';
+import { NoSessionOpen, RequestTimeout, Unsupported } from '../wire/errors';
 import { Cell, type Prop } from '../store/prop';
 import { Store } from '../store/store';
 import type { Session } from '../model/session';
@@ -11,6 +11,7 @@ import { Sessions } from '../model/sessions';
 import { Plugins } from '../model/plugins';
 import { Assistant, Presets } from '../model/presets';
 import { Workspace } from '../model/workspace';
+import { GlobalStorage } from '../model/global-storage';
 import { Devices, Drivers, Jobs, MidiDevices, Preferences, Renders, type AudioInput } from '../model/system';
 import { Gui } from '../model/gui';
 import { ActiveAudioEngine } from '../model/devices';
@@ -18,6 +19,8 @@ import { AutoGain } from '../model/auto-gain';
 import { ErrorNotices } from '../model/error-notices';
 import { Secrets } from './secrets';
 import type { WasmEngine } from '../engine/loader';
+import { showDevTools } from './devtools';
+import { zipSession, type ZipSessionOptions, type SessionZip } from '../engine/session-zip';
 import { WasmPort } from '../wire/wasm-port';
 import { MockPort, type MockEngine } from '../wire/mock-port';
 
@@ -29,6 +32,8 @@ export class Client {
   readonly raw: Port;
   /** The path-keyed mirror the domain objects read from. */
   readonly store: Store;
+  /** @internal Where the SDK's own warnings go: `connect()`'s `log`, else the console. */
+  log: LogFn = consoleLog;
   /** Which engine this client is talking to: `'luna'` or `'mock'`. */
   readonly engine: Engine;
   /** Connection status as a {@link Prop}. */
@@ -60,6 +65,15 @@ export class Client {
    */
   readonly errors: ErrorNotices;
   readonly preferences: Preferences;
+  /**
+   * Global storage: small JSON values kept on this computer across sessions, launches and
+   * updates of the Add On (facts 232, 267). Shared: any Add On can read any context.
+   *
+   * @example
+   * const store = luna.storage.context('com.example.my-add-on');
+   * await store.set('presets', presets);
+   */
+  readonly storage: GlobalStorage;
   readonly renders: Renders;
   readonly jobs: Jobs;
   /** LUNA's host surface (dialogs, pages, Add Ons). Only present inside LUNA. */
@@ -96,6 +110,7 @@ export class Client {
     this.autoGain = new AutoGain(this);
     this.errors = new ErrorNotices(this);
     this.preferences = new Preferences(this);
+    this.storage = new GlobalStorage(this);
     this.renders = new Renders(this);
     this.jobs = new Jobs(this);
     this.gui = new Gui(this);
@@ -144,7 +159,7 @@ export class Client {
             stopFocus();
             resolve(found);
           };
-          const stopItems = this.sessions.items.onChange(check);
+          const stopItems = this.sessions.onChange(check);
           const stopFocus = this.sessions.focused.onChange(check);
           check();
         }),
@@ -209,6 +224,60 @@ export class Client {
    */
   get wasm(): WasmEngine | undefined {
     return this.raw instanceof WasmPort ? this.raw.engine : undefined;
+  }
+
+  /**
+   * Open the dev tools: a floating panel with a Console (raw requests, the engine's output)
+   * and Files (the engine's file system). For an Add On that offers them from its own debug
+   * menu; on `?debug=1` the SDK also adds a button that opens them (`devToolsButton`).
+   * Loads the panel's script from beside the engine on first use. Rejects with
+   * `Luna.Unsupported` off the wasm engine.
+   *
+   * @example
+   * if (luna.engine === 'wasm' && new URLSearchParams(location.search).get('debug') === '1') {
+   *   menu.add('Dev tools…', () => void luna.showDevTools());
+   * }
+   *
+   * @hidden
+   */
+  async showDevTools(): Promise<void> {
+    const engine = this.wasm;
+    if (!engine) throw new Unsupported('the dev tools need the wasm engine');
+    await showDevTools(engine);
+  }
+
+  /**
+   * Pack an open session into a ZIP the user can keep: its `.luna` package folder. On the
+   * wasm engine the session lives only in the
+   * browser, so this is how a user takes it away (fact 257). The engine writes the session's
+   * database out first, so the ZIP is current. Resolves with the ZIP in memory; call its
+   * `save()` to download it.
+   *
+   * Rejects with `Luna.Unsupported` off the wasm engine (LUNA saves its own sessions) or on an
+   * engine too old to zip one, and with a `Luna.Error` coded `too_large` (more than
+   * `maxBytes`), `incomplete` (a file could not be read) or the engine's own error.
+   *
+   * `save()` must run inside a click: zip ahead of time, or check
+   * `navigator.userActivation.isActive` after zipping and ask for a second click when the
+   * first no longer counts.
+   *
+   * @example
+   * downloadButton.hidden = luna.engine !== 'wasm';
+   * downloadButton.onclick = async () => {
+   *   const zip = await luna.zipSession(session);
+   *   zip.save();
+   * };
+   *
+   * @hidden
+   */
+  async zipSession(session: Session, options: ZipSessionOptions = {}): Promise<SessionZip> {
+    const engine = this.wasm;
+    if (!engine) throw new Unsupported('zipping a session needs the wasm engine');
+    return zipSession(engine.module.UADownload, {
+      uid: session.uid,
+      name: session.name.value,
+      packageUid: session.sessionPackageUid.value,
+    }, options);
   }
 
   /**

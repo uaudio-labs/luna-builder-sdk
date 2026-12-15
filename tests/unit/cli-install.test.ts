@@ -76,7 +76,17 @@ describe.skipIf(process.platform === 'win32')('ua-builder install (Windows copy,
   beforeEach(() => { Object.defineProperty(process, 'platform', { value: 'win32' }); });
   afterEach(() => { Object.defineProperty(process, 'platform', { value: platform }); });
 
-  it('--force updates the installed copy in place, keeping its folder', async () => {
+  it('refuses a folder of another Add On without --force, and replaces it with --force', async () => {
+    addOn(addOns, 'Mine', { id: 'com.x.someone-else', name: 'Else' });
+    const src = mkdtempSync(join(tmpdir(), 'ua-src-'));
+    dirs.push(src);
+    const dir = addOn(src, 'mine', { package_name: 'Mine', id: 'com.x.mine', name: 'Mine' });
+    await expect(run(dir)).rejects.toThrow('holds a different Add On');
+    expect(await run(dir, '--force')).toBe(0);
+    expect(JSON.parse(readFileSync(join(addOns, 'Mine', 'manifest.json'), 'utf8')).id).toBe('com.x.mine');
+  });
+
+  it('installing again updates its own copy in place, keeping its folder', async () => {
     const src = mkdtempSync(join(tmpdir(), 'ua-src-'));
     dirs.push(src);
     const dir = addOn(src, 'mine', { package_name: 'Mine', id: 'com.x.mine', name: 'Mine' });
@@ -92,14 +102,13 @@ describe.skipIf(process.platform === 'win32')('ua-builder install (Windows copy,
     const ino = statSync(target).ino;
     expect(existsSync(join(target, 'node_modules'))).toBe(false);
 
-    await expect(run(dir)).rejects.toThrow('pass --force');
     rmSync(join(dir, 'old.js'));
     rmSync(join(dir, 'lib', 'gone.js'));
     writeFileSync(join(dir, 'lib', 'a.js'), 'a2');
     rmSync(join(dir, 'swap'), { recursive: true });
     writeFileSync(join(dir, 'swap'), 'now a file');
     writeFileSync(join(target, 'stray.txt'), 'left by hand');
-    expect(await run(dir, '--force')).toBe(0);
+    expect(await run(dir)).toBe(0); // its own copy (same id): no --force needed
 
     expect(statSync(target).ino).toBe(ino);
     expect(readFileSync(join(target, 'lib', 'a.js'), 'utf8')).toBe('a2');

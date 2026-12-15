@@ -17,6 +17,7 @@ import { ConnectionLost, RequestTimeout, UAError } from './errors';
 import {
   eventMatches,
   getOptionsToParams,
+  sharedExclusions,
   stripValueSuffix,
   type Event,
   type EventHandler,
@@ -47,6 +48,10 @@ interface Subscription {
   path: string;
   recursive: boolean;
   handlers: Set<EventHandler>;
+  /** Each handler's `excludedNames` (recursive only). */
+  excluded: Map<EventHandler, readonly string[]>;
+  /** `excluded_names` as last sent: the names every handler leaves out. */
+  wireExcluded: string;
 }
 
 export interface WasmPortOptions {
@@ -130,12 +135,15 @@ export class WasmPort implements Port {
     const recursive = options?.recursive === true;
     const key = `${path}|${recursive ? 1 : 0}`;
     let sub = this.subscriptions.get(key);
+    const created = !sub;
     if (!sub) {
-      sub = { path, recursive, handlers: new Set() };
+      sub = { path, recursive, handlers: new Set(), excluded: new Map(), wireExcluded: '' };
       this.subscriptions.set(key, sub);
-      if (this.connected) void this.request('subscribe', recursive ? appendParams(path, { recursive: '1' }) : path, '').catch(() => undefined);
     }
     sub.handlers.add(handler);
+    sub.excluded.set(handler, recursive ? (options?.excludedNames ?? []) : []);
+    // A new subscription, or one whose shared exclusions changed: the engine replaces them.
+    if (this.updateExclusions(sub) || created) this.sendSubscribe(sub);
     let active = true;
     return () => {
       if (!active) return;
@@ -143,11 +151,29 @@ export class WasmPort implements Port {
       const current = this.subscriptions.get(key);
       if (!current) return;
       current.handlers.delete(handler);
+      current.excluded.delete(handler);
       if (current.handlers.size === 0) {
         this.subscriptions.delete(key);
         if (this.connected) void this.request('unsubscribe', current.path, '').catch(() => undefined);
+      } else if (this.updateExclusions(current)) {
+        this.sendSubscribe(current);
       }
     };
+  }
+
+  private sendSubscribe(sub: Subscription): void {
+    if (!this.connected) return;
+    const params: Record<string, string> = sub.recursive ? { recursive: '1' } : {};
+    if (sub.wireExcluded !== '') params['excluded_names'] = sub.wireExcluded;
+    void this.request('subscribe', appendParams(sub.path, params), '').catch(() => undefined);
+  }
+
+  /** Recompute what `sub` leaves out; true when it changed. */
+  private updateExclusions(sub: Subscription): boolean {
+    const next = sub.recursive ? sharedExclusions(sub.excluded.values()) : '';
+    if (next === sub.wireExcluded) return false;
+    sub.wireExcluded = next;
+    return true;
   }
 
   onStatus(listener: StatusListener): Unsubscribe {

@@ -18,7 +18,7 @@ async function withClips() {
   const bass = session.tracks.byId('Bass')!;
   engine.addSource('pkg1', 'src1', { lengthNs: 60e9 });
   await engine.settled();
-  await session.insertClip({ trackUid: vocal.id, sourceUid: 'src1', startTick: 0, stopTick: 4 * W });
+  await session.insertClip({ trackUid: vocal.id, sourceUid: 'src1', sourceStartNs: 0, sourceStopNs: 1e9, startTick: 0, stopTick: 4 * W });
   const lane = (t: Luna.Track) => session.playlistFor(t)!;
   await Promise.all([lane(vocal).clips.load(), lane(bass).clips.load()]);
   const spans = async (t: Luna.Track) => {
@@ -91,7 +91,7 @@ describe('timeline edits on the selection', () => {
 
   it('selects all of the selected tracks\' clips, keeping the tracks', async () => {
     const { engine, luna, session, vocal, bass, spans } = await withClips();
-    await session.insertClip({ trackUid: bass.id, sourceUid: 'src1', startTick: 6 * W, stopTick: 9 * W });
+    await session.insertClip({ trackUid: bass.id, sourceUid: 'src1', sourceStartNs: 0, sourceStopNs: 1e9, startTick: 6 * W, stopTick: 9 * W });
     await spans(bass);
     await session.selectTimeline({ tracks: [vocal], startTick: W, stopTick: W });
     await session.context.selectAll();

@@ -5,15 +5,18 @@
  * @example
  * await luna.sessions.ready();
  * luna.sessions.items.map((s) => s.name.value);
+ * luna.sessions.onChange(() => render(luna.sessions.items));
  * luna.sessions.focused.value?.uid;
  * const s = await luna.sessions.create({ name: 'Demo' });   // created, loaded, ready
  * const t = await luna.sessions.createFromTemplate({ templatePackageUid: uid, name: 'Song' });
  */
 import type { Client } from '../client/client';
-import { derived, writable, type Prop, type WritableProp } from '../store/prop';
+import { derived, writable, type List, type Prop, type WritableProp } from '../store/prop';
 import { RequestTimeout } from '../wire/errors';
-import { Collection } from './collection';
+import type { Unsubscribe } from '../wire/port';
+import { Collection, type PropKey } from './collection';
 import { Node } from './node';
+import { forgetOnFailure } from './once';
 import { Session } from './session';
 
 /**
@@ -77,9 +80,57 @@ function newSessionUid(): string {
   return uuid.replaceAll('-', '');
 }
 
-export class Sessions extends Node {
-  /** Open sessions. */
-  readonly items: Collection<Session>;
+/**
+ * `luna.sessions.items`: the open sessions, an array like `session.tracks.items`. Before 3.1.3 it
+ * was the sessions' {@link Collection}, so it still carries that Collection's methods
+ * ({@link LegacySessionItems}) for code written then; use the same methods on `luna.sessions`
+ * instead.
+ */
+export type SessionItems = readonly Session[] & LegacySessionItems;
+
+/**
+ * The Collection methods `luna.sessions.items` still carries from before 3.1.3, when it was the
+ * Collection. Each is deprecated: use the same method on `luna.sessions`.
+ */
+export interface LegacySessionItems {
+  /** @deprecated `luna.sessions.items` is the array itself. */
+  readonly items: readonly Session[];
+  /** @deprecated Use `luna.sessions.items`. */
+  readonly value: readonly Session[];
+  /** @deprecated Use `luna.sessions.byId()`. */
+  byId(id: string): Session | undefined;
+  /** @deprecated Use `luna.sessions.member()`. */
+  member(id: string): Session;
+  /** @deprecated Use `luna.sessions.onChange()`. */
+  onChange(listener: () => void): Unsubscribe;
+  /** @deprecated Use `luna.sessions.onAnyChange()`. */
+  onAnyChange(listener: () => void, options?: { props?: ReadonlyArray<PropKey<Session>> }): Unsubscribe;
+  /** @deprecated Use `luna.sessions.ready()`, which loads the list. */
+  load(): Promise<void>;
+  /** @deprecated Use `luna.sessions.reloadList()`. */
+  reload(): Promise<void>;
+  /** @deprecated Use `luna.sessions.ready()`, which follows the list. */
+  watch(options?: { recursive?: boolean }): { ready: Promise<void>; release: Unsubscribe };
+  /** @deprecated Use `luna.sessions.membersReady()`. */
+  membersReady(): Promise<void>;
+}
+
+/** Collection members carried by {@link SessionItems} for code that read `luna.sessions.items` as the Collection. */
+const LEGACY_ITEMS_MEMBERS = ['byId', 'member', 'onChange', 'onAnyChange', 'load', 'reload', 'watch', 'membersReady'] as const;
+
+/**
+ * The open sessions, and the commands that open and create them. A list like
+ * `session.tracks`: `items` is the array, with `byId`, `onChange` and `onAnyChange` beside it.
+ *
+ * @example
+ * await luna.sessions.ready();
+ * luna.sessions.onChange(() => (list.textContent = luna.sessions.items.map((s) => s.name.value).join(', ')));
+ */
+export class Sessions extends Node implements List<Session> {
+  /** The open sessions' Collection. */
+  private readonly list: Collection<Session>;
+  /** {@link items} for the list it was made from, so the array stays the same until the list changes. */
+  private itemsCache: { from: readonly Session[]; items: SessionItems } | undefined;
   /**
    * Uid of the focused session, writable; `null` when no session is open (LUNA reports 32
    * zeros then, fact 245).
@@ -89,20 +140,100 @@ export class Sessions extends Node {
   readonly focused: Prop<Session | undefined>;
 
   private readyPromise: Promise<void> | undefined;
+  /** True once {@link ready} has resolved: before it, the list and focus are not read yet. */
+  private isReady = false;
+  private warnedNotReady = false;
 
   /** @internal */
   constructor(client: Client) {
     super(client, '/sessions');
-    this.items = new Collection<Session>(client, '/sessions', (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
+    this.list = new Collection<Session>(client, '/sessions', (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
     const rawFocus = this.writableProp<string | null>('focused_session');
     this.focusedUid = writable(
       derived<string | null>([rawFocus], () => (rawFocus.value === NO_SESSION_UID ? null : rawFocus.value)),
       (uid) => rawFocus.set(uid),
     );
-    this.focused = derived([this.focusedUid, this.items], () => {
+    this.focused = derived([this.focusedUid, this.list], () => {
       const uid = this.focusedUid.value;
-      return uid ? this.items.byId(uid) : undefined;
+      return uid ? this.list.byId(uid) : undefined;
     });
+  }
+
+  /**
+   * The open sessions, in LUNA's order. Read after {@link ready}.
+   *
+   * @example
+   * luna.sessions.items.map((s) => s.name.value);
+   */
+  get items(): SessionItems {
+    const from = this.list.items;
+    if (this.itemsCache?.from === from) return this.itemsCache.items;
+    const items = [...from] as Session[] & Record<string, unknown>;
+    const list = this.list;
+    const extra: PropertyDescriptorMap = {
+      items: { get: () => list.items },
+      value: { get: () => list.items },
+    };
+    for (const name of LEGACY_ITEMS_MEMBERS) {
+      const fn = list[name] as (...args: unknown[]) => unknown;
+      extra[name] = { value: (...args: unknown[]) => fn.apply(list, args) };
+    }
+    Object.defineProperties(items, extra);
+    Object.freeze(items);
+    const result = items as unknown as SessionItems;
+    this.itemsCache = { from, items: result };
+    return result;
+  }
+
+  /** The open sessions, as {@link items}: what makes `luna.sessions` a `Luna.List`. */
+  get value(): readonly Session[] {
+    return this.list.items;
+  }
+
+  /**
+   * The open session with uid `id`, or `undefined`.
+   *
+   * @example
+   * const s = luna.sessions.byId(uid);
+   */
+  byId(id: string): Session | undefined {
+    return this.list.byId(id);
+  }
+
+  /** The Session for uid `id`, made now if LUNA has not listed it yet (see `Collection.member`). */
+  member(id: string): Session {
+    return this.list.member(id);
+  }
+
+  /**
+   * Called when a session opens or closes.
+   *
+   * @example
+   * luna.sessions.onChange(() => render(luna.sessions.items));
+   */
+  onChange(listener: () => void): Unsubscribe {
+    return this.list.onChange(listener);
+  }
+
+  /**
+   * Called when a session opens or closes, or when any of the named props of an open session
+   * changes (see `Collection.onAnyChange`).
+   *
+   * @example
+   * luna.sessions.onAnyChange(() => render(luna.sessions.items), { props: ['name'] });
+   */
+  onAnyChange(listener: () => void, options: { props?: ReadonlyArray<PropKey<Session>> } = {}): Unsubscribe {
+    return this.list.onAnyChange(listener, options);
+  }
+
+  /** Resolves once every open session's own properties have been read. */
+  membersReady(): Promise<void> {
+    return this.list.membersReady();
+  }
+
+  /** Read the list of open sessions again, ignoring what {@link ready} read. */
+  reloadList(): Promise<void> {
+    return this.list.reload();
   }
 
   /**
@@ -113,13 +244,20 @@ export class Sessions extends Node {
   ready(): Promise<void> {
     if (!this.readyPromise) {
       const watch = this.client.store.watch('/sessions', { load: { flatvalue: true, commands: false } });
-      this.readyPromise = watch.ready.then(async () => {
-        this.items.refresh();
-        await Promise.all(this.items.items.map((s) => this.readHeader(s)));
-        this.items.onChange(() => {
-          for (const s of this.items.items) void this.readHeader(s);
+      const ready = watch.ready.then(async () => {
+        this.list.refresh();
+        await Promise.all(this.list.items.map((s) => this.readHeader(s)));
+        this.list.onChange(() => {
+          for (const s of this.list.items) void this.readHeader(s);
           this.refreshFocus();
         });
+        this.isReady = true;
+      });
+      // A failed read (a timeout while LUNA loads a big session) is tried again by the next call.
+      this.readyPromise = forgetOnFailure(ready, (failed) => {
+        if (this.readyPromise !== failed) return;
+        watch.release();
+        this.readyPromise = undefined;
       });
     }
     return this.readyPromise;
@@ -132,7 +270,7 @@ export class Sessions extends Node {
    */
   private refreshFocus(): void {
     const uid = this.focusedUid.value;
-    if (!uid || this.items.byId(uid)) return;
+    if (!uid || this.list.byId(uid)) return;
     void this.client.store.load(`${this.path}/focused_session`).catch(() => undefined);
   }
 
@@ -162,7 +300,7 @@ export class Sessions extends Node {
   byPackageUid(packageUid: string): Session | undefined {
     const want = normalizePackageUid(packageUid);
     if (!want) return undefined;
-    return this.items.items.find((s) => normalizePackageUid(s.sessionPackageUid.value) === want);
+    return this.list.items.find((s) => normalizePackageUid(s.sessionPackageUid.value) === want);
   }
 
   /**
@@ -180,9 +318,25 @@ export class Sessions extends Node {
     return open;
   }
 
-  /** The focused session or, failing that, the first open one. Not yet `ready()`. */
+  /**
+   * The focused session or, failing that, the first open one; `undefined` when no session is
+   * open. Call it after `await luna.sessions.ready()`: before that the list is not read, so it
+   * reads `undefined` even with a session open, and warns once through `connect()`'s `log`. `focused`
+   * and `items` read empty before `ready()` too, without a warning. `await luna.session()`
+   * does both steps and rejects with `Luna.NoSessionOpen` when none is open.
+   *
+   * @example
+   * await luna.sessions.ready();
+   * const session = luna.sessions.current();
+   * if (!session) console.log('no session open');
+   */
   current(): Session | undefined {
-    return this.focused.value ?? this.items.items[0];
+    const session = this.focused.value ?? this.list.items[0];
+    if (!session && !this.isReady && !this.warnedNotReady) {
+      this.warnedNotReady = true;
+      this.client.log('warn', 'luna.sessions.current() was called before luna.sessions.ready() resolved, so it reads undefined even if a session is open. Call await luna.sessions.ready() first, or use await luna.session().');
+    }
+    return session;
   }
 
   /**
@@ -208,6 +362,17 @@ export class Sessions extends Node {
     const uid = reply?.session_uid;
     if (!uid) throw new Error('new_session did not return a session_uid');
     return this.loadSession(uid, options.timeoutMs);
+  }
+
+  /**
+   * @hidden Delete a session package: LUNA closes its open sessions, moves its folder to the
+   * trash and drops it from the workspace (fact 278). LUNA refuses one that is playing.
+   *
+   * @example
+   * await luna.sessions.deletePackage('7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
+   */
+  async deletePackage(sessionPackageUid: string): Promise<void> {
+    await this.post('delete_session', { session_package_uid: sessionPackageUid.replaceAll('-', '') });
   }
 
   /** Open an existing session package by its uid (see `/workspace/sessions`). */
@@ -249,7 +414,7 @@ export class Sessions extends Node {
     await this.ready();
     // Re-read the list so the collection owns the Session instance we hand back.
     await this.client.store.load('/sessions', { flatvalue: true, commands: false });
-    const session = this.items.byId(uid) ?? new Session(this.client, uid);
+    const session = this.list.byId(uid) ?? new Session(this.client, uid);
     await session.ready();
     if (session.loaded.value !== true) {
       await new Promise<void>((resolve, reject) => {

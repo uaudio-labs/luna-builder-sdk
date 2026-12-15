@@ -12,7 +12,8 @@
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
 | <a id="controltype"></a> `controlType` | `readonly` | [`Prop`](../interfaces/Prop.md)\<[`ControlType`](../type-aliases/ControlType.md)\> | - | - |
 | <a id="discrete"></a> `discrete` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
-| <a id="display"></a> `display` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | Formatted for display, as the engine formats it. | - |
+| <a id="display"></a> `display` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | Formatted for display, as the engine formats it. Some plugins (Apple AUs) leave it empty (fact 256). | - |
+| <a id="displayorvalue"></a> `displayOrValue` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | Something to show for the value: [display](#display) when the engine formats one, and otherwise [real](#real) as text (`'On'`/`'Off'` for a switch, a number to two decimals at most), since some plugins (Apple AUs) report an empty `display` (fact 256). Units are left off, as `real` has none. `''` until the value is known. **Example** `readout.textContent = param.displayOrValue.value; param.displayOrValue.onChange(() => (readout.textContent = param.displayOrValue.value));` | - |
 | <a id="displayvalues"></a> `displayValues` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`[]\> | For discrete controls: the display string of each step. | - |
 | <a id="initialized"></a> `initialized` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean` \| `null`\> | `true` on a live control. A plugin parameter left behind when its slot was cleared has `initialized: null` (fact 86); [Effect.params](Effect.md#params) lists only live ones. | - |
 | <a id="name"></a> `name` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | - | - |
@@ -287,7 +288,8 @@ took; an unmatched call is ignored, since LUNA rejects a release it never saw a 
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

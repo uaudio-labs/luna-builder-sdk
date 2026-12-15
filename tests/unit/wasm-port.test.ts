@@ -301,6 +301,18 @@ describe('WasmPort', () => {
     expect(mod.sent.at(-1)).toEqual({ method: 4, path: '/sessions', body: '' });
   });
 
+  it('sends excluded_names with a recursive subscription and resends when they change (fact 262)', async () => {
+    const { mod, port } = await booted();
+    const u1 = port.subscribe('/sessions/a', () => undefined, { recursive: true, excludedNames: ['meters'] });
+    expect(mod.sent.at(-1)).toEqual({ method: 3, path: '/sessions/a?recursive=1&excluded_names=meters', body: '' });
+    const u2 = port.subscribe('/sessions/a', () => undefined, { recursive: true });
+    expect(mod.sent.at(-1)).toEqual({ method: 3, path: '/sessions/a?recursive=1', body: '' });
+    u2();
+    expect(mod.sent.at(-1)).toEqual({ method: 3, path: '/sessions/a?recursive=1&excluded_names=meters', body: '' });
+    u1();
+    expect(mod.sent.at(-1)).toEqual({ method: 4, path: '/sessions/a', body: '' });
+  });
+
   it('closes on engine stop and fails in-flight requests', async () => {
     const { mod, engine, port } = await booted();
     const statuses: PortStatus[] = [];

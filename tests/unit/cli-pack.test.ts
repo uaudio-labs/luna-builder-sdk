@@ -211,7 +211,7 @@ describe('ua-builder pack', () => {
     expect(log).toContain('"screenshot": "screenshot.png"');
     expect(existsSync(out)).toBe(true);
     expect(readZip(readFileSync(out)).has('demo/screenshot.png')).toBe(false);
-    expect(readFileSync(join(dir, 'manifest.json'), 'utf8'), 'manifest left as it was').toBe(before);
+    expect(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), 'no screenshot named').toEqual({ ...JSON.parse(before), icon: 'icon.png' });
   });
 
   it('refuses a screenshot path outside the Add On folder', async () => {

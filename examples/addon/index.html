@@ -65,6 +65,6 @@
   await luna.sessions.ready();
   await bind();
   luna.sessions.focused.onChange(bind);                         // user switched sessions
-  luna.sessions.items.onChange(bind);
+  luna.sessions.onChange(bind);
 })();
 </script>

@@ -99,6 +99,18 @@ export function bundlePath(): string | undefined {
   return undefined;
 }
 
+/**
+ * The dev tools panel (`luna-devtools.js`, see src/client/devtools.ts) beside the SDK
+ * bundle: `dist/` in the SDK package, `sdk/` in the agent plugin.
+ */
+export function devToolsPath(): string | undefined {
+  for (const dir of ['dist', 'sdk']) {
+    const p = join(packageRoot(), dir, 'luna-devtools.js');
+    if (existsSync(p)) return p;
+  }
+  return undefined;
+}
+
 export function sdkVersion(): string {
   try {
     return (JSON.parse(readFileSync(join(packageRoot(), 'package.json'), 'utf8')) as { version: string }).version;
@@ -266,6 +278,10 @@ export interface Manifest {
   network?: string[];
   /** In the `add_ons` shape, the default for every entry without its own `requires_plugins`. */
   requires_plugins?: ManifestPluginRequirement[];
+  /** @hidden In the `add_ons` shape, the default for every entry without its own `web_session`. */
+  web_session?: string;
+  /** @hidden Where the site keeps its files on the web: see {@link WEB_STORE_VALUES}. Top level only. */
+  web_store?: string;
   add_ons?: ManifestEntry[];
   [k: string]: unknown;
 }
@@ -286,7 +302,10 @@ export interface ManifestEntry {
   height?: number;
   /** The one host, or the default among `targets`. */
   target?: string;
-  /** Every host the user can swap it between: `"window"`, `"browser"` and `"editor"`. */
+  /**
+   * Every host the user can swap it between: `"window"`, `"browser"` and `"editor"`. `"app"` or
+   * `"page"` here makes it that alone. (`"wasm"`, hidden: it also runs on the web.)
+   */
   targets?: string[];
   floating?: boolean;
   show_with_session?: boolean;
@@ -316,7 +335,17 @@ export interface ManifestEntry {
   network?: string[];
   /** The plugins it needs; LUNA will not open it while one is missing or too old. Overrides a top-level one. */
   requires_plugins?: ManifestPluginRequirement[];
-  engines?: string[];
+  /**
+   * @hidden On the web only, when the wasm engine has no session: `"new"` has the ejected page
+   * make an empty session of its own on the first visit and reopen it on every later one;
+   * `"fresh"` gives it an empty one on every visit. LUNA ignores it. Overrides a top-level one.
+   */
+  web_session?: string;
+  /**
+   * @hidden On the web only, where the site keeps its files: see {@link WEB_STORE_VALUES}. Only in a
+   * manifest of one Add On; in the `add_ons` shape it goes at the top level.
+   */
+  web_store?: string;
   [k: string]: unknown;
 }
 
@@ -487,27 +516,52 @@ export function isWindow(target: string | undefined): boolean {
   return target === undefined || target === 'window';
 }
 
-/** The hosts `targets` may list together; `"app"` is always on its own. */
+/** The hosts `targets` may list together; `"app"` and `"page"` are always on their own. */
 export const SWAPPABLE_TARGETS = ['window', 'browser', 'editor'] as const;
+/** What `targets` may list: the swappable hosts, `"app"` and `"page"`. (Also `"wasm"`, which is hidden: see {@link WASM_TARGET}.) */
+export const LISTABLE_TARGETS = [...SWAPPABLE_TARGETS, 'app', 'page'] as const;
+/**
+ * @hidden `"wasm"` in `targets` (or `target`): the Add On also runs on the web, as the page
+ * `ua-builder eject-wasm` makes. Not a host: LUNA skips it, and leaves out an Add On it is the only
+ * target of.
+ */
+export const WASM_TARGET = 'wasm';
+
+/** The targets that fill LUNA's main window: an `"app"` stands on its own, a `"page"` relies on the rest of LUNA. */
+export const FULL_PAGE_TARGETS = ['app', 'page'] as const;
+
+/** Whether `target` fills LUNA's main window (`"app"` or `"page"`). */
+export function isFullPage(target: unknown): target is (typeof FULL_PAGE_TARGETS)[number] {
+  return (FULL_PAGE_TARGETS as readonly unknown[]).includes(target);
+}
 
 /**
- * Every host an entry can be shown in, default first, as LUNA reads it: the usable names in
- * `targets` (window, browser or editor; duplicates once), with `target` moved to the front when
- * the list holds it; or just `target` (default `"window"`) when there is no usable list or
- * `target` is `"app"`.
+ * Every host an entry can be shown in, default first, as LUNA reads it (Rack_AddOn::AddEntry()).
+ * `"wasm"` is not a host, and in `target` counts as no `target`. An `"app"` or `"page"` in either
+ * makes it that alone: `target` decides when it names one, else the first listed. Otherwise the
+ * usable names in `targets` (duplicates once), with `target` moved to the front when the list
+ * holds it, or just `target` (default `"window"`) when there is no usable list. Empty for an Add On
+ * only for the web, which LUNA does not load: a `targets` of nothing but `"wasm"` with no host
+ * `target`, or `"target": "wasm"` with no usable `targets`.
  */
 export function entryTargets(e: { target?: unknown; targets?: unknown }): string[] {
-  const single = typeof e.target === 'string' ? (e.target === 'page' ? 'app' : e.target) : 'window';
-  const listed = Array.isArray(e.targets)
-    ? [...new Set(e.targets.filter((t): t is string => typeof t === 'string' && (SWAPPABLE_TARGETS as readonly string[]).includes(t)))]
-    : [];
-  if (!listed.length || single === 'app') return [single];
-  return listed.includes(single) && typeof e.target === 'string' ? [single, ...listed.filter((t) => t !== single)] : listed;
+  const host = (t: unknown): string | undefined => (typeof t === 'string' && (LISTABLE_TARGETS as readonly string[]).includes(t) ? t : undefined);
+  const targetWasm = e.target === WASM_TARGET;
+  const hasTarget = typeof e.target === 'string' && !targetWasm;
+  const single = hasTarget ? (e.target as string) : 'window';
+  const raw = Array.isArray(e.targets) ? (e.targets as unknown[]) : [];
+  const onlyWasm = raw.length > 0 && raw.every((t) => t === WASM_TARGET);
+  const listed = [...new Set(raw.map(host).filter((t): t is string => t !== undefined))];
+  if ((onlyWasm && !hasTarget) || (targetWasm && !listed.length)) return [];
+  const full = hasTarget && isFullPage(single) ? single : listed.find(isFullPage);
+  if (full) return [full];
+  if (!listed.length) return [single];
+  return hasTarget && listed.includes(single) ? [single, ...listed.filter((t) => t !== single)] : listed;
 }
 
 /** Where LUNA lists an Add On of `target`: a submenu of its Add Ons menu, one per target. */
 export function menuFor(target: string | undefined): string {
-  if (target === 'app' || target === 'page') return 'Add Ons > Apps';
+  if (isFullPage(target)) return 'Add Ons > Apps';
   if (target === 'browser') return 'Add Ons > Browsers';
   if (target === 'editor') return 'Add Ons > Editors';
   return 'Add Ons > Windows';
@@ -584,12 +638,35 @@ export function addOnClashes(wanted: { id: string; name: string }[], installed: 
 }
 
 /**
+ * @hidden The values `web_session` takes: `"new"`, an empty session of the Add On's own, made on
+ * the first visit and reopened on every later one; `"fresh"`, an empty one on every visit.
+ */
+export const WEB_SESSION_VALUES = ['new', 'fresh'] as const;
+
+/**
+ * @hidden The values `web_store` takes: `"own"` (the default), a browser store of the site's own,
+ * so tabs of different sites each save; `"shared"`, the one store every page on the origin without
+ * its own shares, where only the first tab of any of them saves (SUB-833).
+ */
+export const WEB_STORE_VALUES = ['own', 'shared'] as const;
+
+function webStoreProblems(value: unknown, where: string): string[] {
+  return (WEB_STORE_VALUES as readonly unknown[]).includes(value) ? [] : [`${where}: "web_store" can only be ${WEB_STORE_VALUES.map((v) => `"${v}"`).join(', ')}, not ${JSON.stringify(value)}`];
+}
+
+function webSessionProblems(value: unknown, where: string): string[] {
+  return (WEB_SESSION_VALUES as readonly unknown[]).includes(value) ? [] : [`${where}: "web_session" can only be ${WEB_SESSION_VALUES.map((v) => `"${v}"`).join(', ')}, not ${JSON.stringify(value)}`];
+}
+
+/**
  * Read and validate `manifest.json` in `dir`. Throws with a readable message on problems.
  * The display name is read as LUNA reads it, `name` else `title`, and the returned entry has
  * `name` filled in. An entry with both warns when they differ, since LUNA releases that
- * predate `name` show `title`.
+ * predate `name` show `title`. Warnings and notes are printed unless `quiet` is set, for a
+ * second read of a manifest whose warnings were already printed; problems still throw.
  */
-export function readManifest(dir: string): { manifest: Manifest; entries: ManifestEntry[] } {
+export function readManifest(dir: string, options: { quiet?: boolean } = {}): { manifest: Manifest; entries: ManifestEntry[] } {
+  const warn = options.quiet ? (): void => {} : (message: string): void => console.warn(message);
   const path = join(dir, 'manifest.json');
   if (!existsSync(path)) throw new Error(`no manifest.json in ${dir}`);
   let manifest: Manifest;
@@ -608,6 +685,8 @@ export function readManifest(dir: string): { manifest: Manifest; entries: Manife
   }
   if (Array.isArray(manifest.add_ons) && manifest.categories !== undefined) problems.push(...categoryProblems(manifest.categories, 'top level'));
   if (Array.isArray(manifest.add_ons) && manifest.network !== undefined) problems.push(...networkProblems(manifest.network, 'top level'));
+  if (Array.isArray(manifest.add_ons) && manifest.web_session !== undefined) problems.push(...webSessionProblems(manifest.web_session, 'top level'));
+  if (manifest.web_store !== undefined) problems.push(...webStoreProblems(manifest.web_store, 'top level'));
   const notes: string[] = [];
   if (Array.isArray(manifest.add_ons) && manifest.requires_plugins !== undefined) {
     problems.push(...requiresPluginsProblems(manifest.requires_plugins, 'top level'));
@@ -616,12 +695,12 @@ export function readManifest(dir: string): { manifest: Manifest; entries: Manife
   for (const [i, e] of entries.entries()) {
     const where = `entry ${i} (${e.id ?? 'no id'})`;
     if (typeof e.id !== 'string' || !e.id) problems.push(`${where}: "id" must be a non-empty string`);
-    else if (e.id !== e.id.toLowerCase()) console.warn(`manifest.json ${where}: LUNA reads "id" as "${e.id.toLowerCase()}"; write it in lowercase`);
+    else if (e.id !== e.id.toLowerCase()) warn(`manifest.json ${where}: LUNA reads "id" as "${e.id.toLowerCase()}"; write it in lowercase`);
     const nameKey = e.name === undefined ? 'title' : 'name';
     if (nameKey === 'title') {
       if (typeof e.title === 'string') e.name = e.title;
     } else if (e.title !== undefined && e.title !== e.name) {
-      console.warn(`manifest.json ${where}: "title" differs from "name"; LUNA shows "name" but older LUNA releases show "title". Make them match`);
+      warn(`manifest.json ${where}: "title" differs from "name"; LUNA shows "name" but older LUNA releases show "title". Make them match`);
     }
     if (typeof e.name !== 'string' || !e.name) problems.push(`${where}: "${nameKey}" must be a non-empty string`);
     const hosts = entryTargets(e);
@@ -632,21 +711,34 @@ export function readManifest(dir: string): { manifest: Manifest; entries: Manife
     if ((e.html ? 1 : 0) + (e.url ? 1 : 0) !== 1) problems.push(`${where}: exactly one of "html" or "url" is required`);
     // LUNA loads "index.html?page=x" as index.html with the query on its URL: only the file must exist.
     if (e.html && !existsSync(join(dir, e.html.split(/[?#]/)[0]!))) problems.push(`${where}: html file not found: ${e.html}`);
-    if (e.target !== undefined && !['window', 'app', 'page', 'browser', 'editor'].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
+    if (e.target !== undefined && !['window', 'app', 'page', 'browser', 'editor', WASM_TARGET].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
     if (e.targets !== undefined) {
       if (!Array.isArray(e.targets) || !e.targets.length) problems.push(`${where}: "targets" must be a non-empty array`);
       else {
         for (const t of e.targets) {
-          if (!(SWAPPABLE_TARGETS as readonly unknown[]).includes(t)) problems.push(`${where}: "targets" can only list ${SWAPPABLE_TARGETS.map((n) => `"${n}"`).join(', ')}, not ${JSON.stringify(t)}`);
+          // "wasm" is accepted but left out of the message: wasm support is not released.
+          if (t !== WASM_TARGET && !(LISTABLE_TARGETS as readonly unknown[]).includes(t)) problems.push(`${where}: "targets" can only list ${LISTABLE_TARGETS.map((n) => `"${n}"`).join(', ')}, not ${JSON.stringify(t)}`);
         }
-        if (new Set(e.targets).size !== e.targets.length) console.warn(`manifest.json ${where}: "targets" lists a target twice; LUNA keeps the first`);
-        if (e.target === 'app' || e.target === 'page') console.warn(`manifest.json ${where}: an "app" Add On is app only; LUNA ignores "targets"`);
-        else if (e.target !== undefined && !e.targets.includes(e.target)) {
-          console.warn(`manifest.json ${where}: "target" "${e.target}" is not in "targets"; LUNA opens it as "${hosts[0]}", the first of "targets"`);
+        if (new Set(e.targets).size !== e.targets.length) warn(`manifest.json ${where}: "targets" lists a target twice; LUNA keeps the first`);
+        const listedHosts = e.targets.filter((t) => t !== WASM_TARGET);
+        const full = isFullPage(e.target) ? e.target : listedHosts.find(isFullPage);
+        if (full) {
+          if (listedHosts.some((t) => t !== full) || (e.target !== undefined && e.target !== WASM_TARGET && e.target !== full)) {
+            warn(`manifest.json ${where}: ${full === 'app' ? 'an "app"' : 'a "page"'} Add On is that alone; LUNA ignores its other targets`);
+          }
+          // LUNA 3.1.2 and earlier drop "app" and "page" from "targets" and fall back to "target",
+          // a window by default, which they leave out unless it has a width and height.
+          if (e.target !== full) {
+            warn(`manifest.json ${where}: "targets" lists "${full}" but "target" is not "${full}"; LUNA 3.1.2 and earlier ignore "${full}" in "targets" and treat the Add On as a window, which they do not list without "width" and "height". Add "target": "${full}"`);
+          }
+        } else if (e.target !== undefined && e.target !== WASM_TARGET && listedHosts.length && !e.targets.includes(e.target)) {
+          warn(`manifest.json ${where}: "target" "${e.target}" is not in "targets"; LUNA opens it as "${hosts[0]}", the first of "targets"`);
         }
       }
     }
+    if (!hosts.length) warn(`manifest.json ${where}: its only target is "${WASM_TARGET}", so LUNA does not list it`);
     for (const k of ['floating', 'show_with_session', 'fixed_size', 'run_hidden', 'unload_on_close'] as const) if (e[k] !== undefined && typeof e[k] !== 'boolean') problems.push(`${where}: "${k}" must be true or false`);
+    if (hosts[0] === 'page' && e.show_with_session !== undefined) warn(`manifest.json ${where}: a "page" Add On always goes with the open session; LUNA ignores "show_with_session" on it`);
     // LUNA drops a limit that is not a positive integer, and both of a min above its max.
     for (const k of ['min_width', 'min_height', 'max_width', 'max_height'] as const) {
       const v = e[k];
@@ -658,7 +750,7 @@ export function readManifest(dir: string): { manifest: Manifest; entries: Manife
       if (typeof min === 'number' && typeof max === 'number' && min > max) problems.push(`${where}: "min_${axis}" is above "max_${axis}"`);
     }
     if (!canBeWindow && ['min_width', 'min_height', 'max_width', 'max_height'].some((k) => e[k] !== undefined)) {
-      console.warn(`manifest.json ${where}: "min_*" and "max_*" apply to a "window" only; LUNA ignores them here`);
+      warn(`manifest.json ${where}: "min_*" and "max_*" apply to a "window" only; LUNA ignores them here`);
     }
     if (e.manufacturer !== undefined && typeof e.manufacturer !== 'string') problems.push(`${where}: "manufacturer" must be a string`);
     if (e.description !== undefined && !isDescription(e.description)) problems.push(`${where}: "description" must be a string or an array of strings`);
@@ -668,33 +760,82 @@ export function readManifest(dir: string): { manifest: Manifest; entries: Manife
       problems.push(...requiresPluginsProblems(e.requires_plugins, where));
       notes.push(...unnamedRequirementNotes(e.requires_plugins, where));
     }
+    if (e.web_session !== undefined) problems.push(...webSessionProblems(e.web_session, where));
+    // One store per site: Add Ons sharing a manifest share its pages, so they can't differ.
+    if (Array.isArray(manifest.add_ons) && e.web_store !== undefined) problems.push(`${where}: "web_store" goes at the top level of manifest.json, not on one Add On: the Add Ons in it share their pages, and so one store`);
     if (e.url !== undefined) {
       const why = urlProblem(e.url, where);
       if (why) problems.push(why);
     }
   }
   if (problems.length) throw new Error(`manifest.json problems:\n  - ${problems.join('\n  - ')}`);
-  for (const note of notes) console.warn(`manifest.json ${note}`);
-  for (const note of missingCategoryNotes(manifest, entries)) console.warn(`manifest.json ${note}`);
+  for (const note of notes) warn(`manifest.json ${note}`);
+  for (const note of missingCategoryNotes(manifest, entries)) warn(`manifest.json ${note}`);
   return { manifest, entries };
 }
+
+/**
+ * Each public command's usage lines, in the order `usage()` lists them. Hidden commands
+ * (`eject-wasm`, `publish-engine`, `selftest`) are left out, so their help is the general one.
+ */
+const COMMAND_USAGE: readonly (readonly [string, string])[] = [
+  ['new', `  ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"]
+                        [--target window|app|page|browser|editor]
+                        [--no-floating] [--show-with-session] [--width 900 --height 600]
+                        [--template add-on-basic|add-on-typescript] [--dir path]`],
+  ['serve', '  ua-builder serve [dir] [--port 8790] [--host 0.0.0.0] [--luna [--forward-port 4719]]'],
+  ['test', '  ua-builder test [dir] [--live]'],
+  ['probe', '  ua-builder probe <url> [--expr <js>] [--wait <js>] [--timeout <ms>] [--screenshot <file.png> [--full-page]] [--width <px>] [--height <px>]\n                        read a served page\'s live DOM'],
+  ['install', '  ua-builder install [dir] [--name "Link Name"] [--force]\n                        macOS: links the folder; Windows: copies it, and again updates that copy (--force replaces another Add On\'s folder)'],
+  ['pack', '  ua-builder pack [dir] [--out Name.lunaaddon] [--source-maps]'],
+  ['doctor', '  ua-builder doctor'],
+  ['tree', "  ua-builder tree [path] [--levels 1] [--out tree.json]   the shape of LUNA's tree (read-only)"],
+  ['feedback', `  ua-builder feedback <improvement|bug|feature|feedback> --title "Summary" [--body "Text" | --body-file <file|->] [--print]
+                        open a prefilled issue for UA (needs a GitHub account to send)`],
+];
+
+const DOCS_LINE = 'Docs: docs/QUICKSTART.md, docs/MANIFEST.md in the @uaudio/luna-builder-sdk package.';
 
 export function usage(): string {
   return `ua-builder ${sdkVersion()} — build LUNA Add Ons
 
-  ua-builder new <name> [--id com.x.y] [--name "Name"] [--manufacturer "Name"] [--description "Text"] [--categories "MIDI,Utility"]
-                        [--target window|app|browser|editor]
-                        [--no-floating] [--show-with-session] [--width 900 --height 600]
-                        [--template add-on-basic|add-on-typescript] [--dir path]
-  ua-builder serve [dir] [--port 8790] [--host 0.0.0.0] [--luna [--forward-port 4719]]
-  ua-builder test [dir] [--live]
-  ua-builder probe <url> [--expr <js>] [--wait <js>] [--timeout <ms>]   read a served page's live DOM
-  ua-builder install [dir] [--name "Link Name"]
-  ua-builder pack [dir] [--out Name.lunaaddon] [--source-maps]
-  ua-builder doctor
-  ua-builder tree [path] [--levels 1] [--out tree.json]   the shape of LUNA's tree (read-only)
-  ua-builder feedback <improvement|bug|feature|feedback> --title "Summary" [--body "Text" | --body-file <file|->] [--print]
-                        open a prefilled issue for UA (needs a GitHub account to send)
+${COMMAND_USAGE.map(([, text]) => text).join('\n')}
 
-Docs: docs/QUICKSTART.md, docs/MANIFEST.md in the @uaudio/luna-builder-sdk package.`;
+${DOCS_LINE}`;
+}
+
+/**
+ * One command's usage, for `ua-builder <command> --help` and `ua-builder help <command>`;
+ * the general {@link usage} for a hidden or unknown command.
+ */
+export function commandUsage(command: string): string {
+  const entry = COMMAND_USAGE.find(([name]) => name === command);
+  if (!entry) return usage();
+  return `ua-builder ${sdkVersion()}
+
+${entry[1]}
+
+${DOCS_LINE}`;
+}
+
+/**
+ * Whether the arguments after a command ask for help: `--help` (with or without a value,
+ * since `parseArgs` takes the next word as its value) or `-h` anywhere, which `parseArgs`
+ * leaves positional or takes as the value of the flag before it (`pack --source-maps -h`).
+ */
+export function wantsHelp(args: Args): boolean {
+  return 'help' in args.flags || args.positional.includes('-h') || Object.values(args.flags).includes('-h');
+}
+
+/** Every command the CLI runs, hidden ones included, so `--help` never reaches one of them. */
+export const COMMANDS: readonly string[] = ['new', 'serve', 'test', 'install', 'pack', 'eject-wasm', 'publish-engine', 'selftest', 'probe', 'doctor', 'tree', 'feedback'];
+
+/**
+ * The help to print instead of running `command`, when its arguments ask for help
+ * ({@link wantsHelp}); `undefined` to run it. An unknown command is left to the CLI's own
+ * error.
+ */
+export function helpRequest(command: string | undefined, args: Args): string | undefined {
+  if (command === undefined || !COMMANDS.includes(command) || !wantsHelp(args)) return undefined;
+  return commandUsage(command);
 }

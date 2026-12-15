@@ -8,7 +8,7 @@
 
 | Property | Modifier | Type | Description | Inherited from |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Sessions`](Sessions.md).[`client`](Sessions.md#client) |
+| <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Session`](Session.md).[`client`](Session.md#client) |
 | <a id="created"></a> `created` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`unknown`\> | - | - |
 | <a id="displayname"></a> `displayName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `undefined`\> | The name to show: `name`, or `undefined` when the file has none. LUNA names some sources with their own uid (fact 238); a blank name, or one that is the uid (with or without dashes or an extension), counts as none. Show your own label then, such as the clip's name. **Example** `row.textContent = source.displayName.value ?? `Untitled (${source.seconds?.toFixed(1)} s)`;` | - |
 | <a id="format"></a> `format` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `undefined`\> | LUNA's audio file format name, e.g. `wav` (fact 239). | - |
@@ -269,7 +269,8 @@ const path = await source.filePath();
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

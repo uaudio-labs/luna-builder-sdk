@@ -18,6 +18,7 @@ import type { Musical } from './musical';
 import { Node } from './node';
 import { requireTick, settle } from './settle';
 import type { Location } from './ticks';
+import type { Unsubscribe } from '../wire/port';
 
 export interface TransportLocation extends Location {
   /**
@@ -44,6 +45,12 @@ export interface SeekOptions {
    */
   sync?: 'now' | 'next_bar' | 'loop_end';
 }
+
+/**
+ * @internal The longest {@link Transport.stop} waits for LUNA's play start write after a stop (fact 272),
+ * in ms. LUNA makes it 100-200 ms after the stop.
+ */
+export const STOP_SETTLE_TIMEOUT_MS = 1000;
 
 export class Transport extends Node {
   readonly playing: WritableProp<boolean>;
@@ -184,12 +191,60 @@ export class Transport extends Node {
     return this.playing.set(true);
   }
 
-  stop(): Promise<void> {
-    return this.playing.set(false);
+  /**
+   * Stop playback, and resolve once LUNA has finished stopping. A little after a stop (100-200
+   * ms) LUNA writes the play start itself (fact 272): with Settings' "play from stop location"
+   * on, it moves it to where playback stopped. A play start written before that would be
+   * overwritten, so a `playStart.set()` or `play()` sent before LUNA's write would start from
+   * the wrong place. `stop()` therefore waits for that write, at most a second; with the
+   * setting off, LUNA keeps the play start and `stop()` does not wait. Resolves at once when
+   * not playing.
+   *
+   * @example
+   * await t.stop();
+   * await t.playStart.set(8 * Luna.TICKS_PER_BEAT);
+   * await t.play(); // starts from bar 3
+   */
+  async stop(): Promise<void> {
+    if (this.playing.value !== true) return this.playing.set(false);
+    await this.stopping(() => this.playing.set(false));
   }
 
+  /**
+   * @internal Run `stop`, which stops the transport, and wait for LUNA's play start write that
+   * follows a stop (fact 272): at most {@link STOP_SETTLE_TIMEOUT_MS}, and not at all when
+   * "play from stop location" reads off. For a stop {@link stop} does not make itself, such as
+   * the end of a record pass.
+   */
+  async stopping(stop: () => Promise<void>): Promise<void> {
+    const path = `${this.path}/play_start`;
+    let off: Unsubscribe | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Listen before the stop: LUNA's play start write can arrive before the reply.
+    const written = new Promise<void>((resolve) => {
+      off = this.client.store.onEvent((event) => {
+        if (event.path === path) resolve();
+      });
+      timer = setTimeout(resolve, STOP_SETTLE_TIMEOUT_MS);
+    });
+    // Whether LUNA moves the play start. LUNA lists the preference only when the feature is on,
+    // so a read without it means off; a failed read (no `/preferences`) leaves it unknown.
+    const moves = this.client.store
+      .load('/preferences', { children: false, commands: false, flatvalue: true, propfilter: ['play_from_stop_location'] })
+      .then(() => this.client.store.cell<unknown>('/preferences', 'play_from_stop_location').value === true)
+      .catch(() => undefined);
+    try {
+      await stop();
+      if ((await moves) !== false) await written;
+    } finally {
+      off?.();
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** {@link play} when stopped, {@link stop} when playing. */
   toggle(): Promise<void> {
-    return this.playing.set(!(this.playing.value ?? false));
+    return this.playing.value === true ? this.stop() : this.play();
   }
 
   /** Arm and start recording. */

@@ -19,7 +19,7 @@ npm test                  # against the mock engine
 npm run build             # type-check, then src/ -> dist/main.js
 npm run dev               # rebuild dist/ on every save
 npx ua-builder serve      # http://localhost:8790/ ; LUNA must be running to see live data
-npx ua-builder install    # link into LUNA's Add Ons folder; appears in the Add Ons menu
+npx ua-builder install    # link (macOS) or copy (Windows; run again after changes) into LUNA's Add Ons folder
 npm run pack              # build, then a .lunaaddon file (a zip) for distribution
 ```
 

@@ -202,7 +202,7 @@ async function start() {
     if (Luna.canDropPaths()) Luna.onPathDrop({ drop: ({ paths }) => { if (paths[0]) void show(paths[0]); } });
     await luna.sessions.ready();
     luna.sessions.focused.onChange(bindSession);
-    luna.sessions.items.onChange(bindSession);
+    luna.sessions.onChange(bindSession);
     bindSession();
     let first = new URLSearchParams(location.search).get('path');
     if (!first) try { first = localStorage.getItem('browse.path'); } catch {}

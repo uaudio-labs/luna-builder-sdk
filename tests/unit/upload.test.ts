@@ -68,7 +68,7 @@ describe('Luna.Session.uploadFile', () => {
   it('gives the uploaded source to insertClip', async () => {
     const { engine, session } = await connected();
     const source = await session.uploadFile({ bytes: bytes(64), name: 'loop.wav' });
-    await session.insertClip({ trackUid: 'Vocal', sourceUid: source.id, startTick: 0, stopTick: Luna.TICKS_PER_BEAT });
+    await session.insertClip({ trackUid: 'Vocal', sourceUid: source.id, sourceStartNs: 0, sourceStopNs: 1e9, startTick: 0, stopTick: Luna.TICKS_PER_BEAT });
     await engine.settled();
     const playlist = session.playlistFor(session.tracks.byId('Vocal')!)!;
     await playlist.clips.load();
@@ -92,4 +92,59 @@ describe('Luna.Session.uploadFile', () => {
     const other = await session.uploadFile({ bytes: new Uint8Array(3000).fill(8), name: 'other.wav' });
     expect(other.id).not.toBe(first.id);
   });
+
+  it('reads a WAV file\'s rate, channels and length, past a chunk before the audio', async () => {
+    const { session } = await connected();
+    // Mono 16-bit at 44.1 kHz, 1.5 s, with a LIST chunk between fmt and data, sent in 1 KiB
+    // chunks so the base64 of each carries its own padding.
+    const source = await session.uploadFile({ bytes: wav({ rate: 44100, channels: 1, frames: 66150, list: 'odd' }), name: 'mono.wav', chunkBytes: 1024 });
+    expect(source.sampleRate.value).toBe(44100);
+    expect(source.length.value).toBe(1.5e9);
+    expect(source.stemFormat.value).toBe('mono');
+  });
+
+  it('reads a stereo WAV file as stereo', async () => {
+    const { session } = await connected();
+    const source = await session.uploadFile({ bytes: wav({ rate: 96000, channels: 2, frames: 48000 }), name: 'stereo.wav' });
+    expect(source.sampleRate.value).toBe(96000);
+    expect(source.length.value).toBe(0.5e9);
+    expect(source.stemFormat.value).toBe('stereo');
+  });
+
+  it('keeps the stand-in metadata for bytes that are not a WAV file', async () => {
+    const { session } = await connected();
+    const source = await session.uploadFile({ bytes: bytes(5000), name: 'noise.wav' });
+    expect(source.length.value).toBe(1_000_000_000);
+    expect(source.sampleRate.value).toBe(48000);
+  });
 });
+
+/** A 16-bit PCM WAV file of silence, optionally with an odd-sized LIST chunk before `data`. */
+function wav(o: { rate: number; channels: number; frames: number; list?: 'odd' }): Uint8Array {
+  const listBody = o.list ? 5 : 0; // odd: the chunk is padded to a word
+  const listSize = o.list ? 8 + listBody + 1 : 0;
+  const dataSize = o.frames * o.channels * 2;
+  const out = new Uint8Array(12 + 24 + listSize + 8 + dataSize);
+  const v = new DataView(out.buffer);
+  const tag = (at: number, t: string) => [...t].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  tag(0, 'RIFF');
+  v.setUint32(4, out.length - 8, true);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, o.channels, true);
+  v.setUint32(24, o.rate, true);
+  v.setUint32(28, o.rate * o.channels * 2, true);
+  v.setUint16(32, o.channels * 2, true);
+  v.setUint16(34, 16, true);
+  let at = 36;
+  if (o.list) {
+    tag(at, 'LIST');
+    v.setUint32(at + 4, listBody, true);
+    at += listSize;
+  }
+  tag(at, 'data');
+  v.setUint32(at + 4, dataSize, true);
+  return out;
+}

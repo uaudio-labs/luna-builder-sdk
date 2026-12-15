@@ -731,6 +731,36 @@ Add a group of track preset tags, as [addPresetTagGroup](#addpresettaggroup) doe
 
 ***
 
+### addUndoEntry()
+
+```ts
+addUndoEntry(sessionUid, name): string;
+```
+
+Record an undo entry named `name` on a session as a new action would, with nothing for an
+undo to restore: it becomes the current entry in `undo_queues`, and the entries an undo
+left to redo are removed (fact 281). For testing an undo history without driving edits.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `sessionUid` | `string` |
+| `name` | `string` |
+
+#### Returns
+
+`string`
+
+#### Example
+
+```ts
+engine.addUndoEntry('abc', 'Set Marker');
+await engine.settled();
+```
+
+***
+
 ### children()
 
 ```ts
@@ -1475,6 +1505,39 @@ An embedded LUNA page (`dashboard`, `luna_play`, ...) reloading: drops its and e
 
 ***
 
+### selectTrack()
+
+```ts
+selectTrack(sessionUid, trackUid): void;
+```
+
+Do what clicking a track or bus in LUNA does: select only it in the main context
+(`selection_tracks`) and make it the focused channel (`last_selected_track`), so
+`session.focusedChannel` and `session.focusedTrack` follow. Writing `selection_tracks`
+alone, as `context.select({ trackUids })` does, leaves `last_selected_track` where it was,
+in LUNA too: its timeline and mixer write both on a click (fact 282).
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `sessionUid` | `string` |
+| `trackUid` | `string` |
+
+#### Returns
+
+`void`
+
+#### Example
+
+```ts
+engine.selectTrack('abc', 't1');
+await engine.settled();
+expect(session.focusedChannel.value?.id).toBe('t1');
+```
+
+***
+
 ### setActiveAudioEngine()
 
 ```ts
@@ -1711,7 +1774,7 @@ The number of transactions open on a session: one a client left open stays (fact
 undoEntries(sessionUid): string[];
 ```
 
-The undo entries of a session, oldest first, as uids.
+The applied undo entries of a session, oldest first, as uids (not those left to redo).
 
 #### Parameters
 

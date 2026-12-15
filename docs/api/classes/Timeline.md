@@ -84,6 +84,50 @@ timeline.formatBarBeat(marker.location.value!);   // "5|3|240"
 
 ***
 
+### gridTicks()
+
+```ts
+gridTicks(
+   startTick, 
+   stopTick, 
+   grid, 
+   modifier): number[];
+```
+
+LUNA's grid lines (fact 273) from `startTick` up to but not including `stopTick`, in tick
+order: the cut points for `grid`, which takes the values of `context.grid` (`'bar'`,
+`'beat'`, `'1_2'` … `'1_64'`), and `modifier`, those of `context.gridModifier`. As in LUNA,
+the lines start again at every bar: a note grid steps from the bar line and the last step is
+cut short at the next bar, `'beat'` is the time signature's beat (an eighth in 6/8), and
+dotted and triplet change a note grid's step (they leave `'bar'` and `'beat'` alone).
+`'swing'` spaces lines as `'triplet'` does, as LUNA's grid does. `'ruler'` follows LUNA's
+zoom, so it has no lines of its own: it throws `out_of_range`, as does a span of over
+1,000,000 lines.
+
+#### Parameters
+
+| Parameter | Type | Default value |
+| ------ | ------ | ------ |
+| `startTick` | `number` | `undefined` |
+| `stopTick` | `number` | `undefined` |
+| `grid` | [`GridValue`](../type-aliases/GridValue.md) | `undefined` |
+| `modifier` | [`GridModifier`](../type-aliases/GridModifier.md) | `'normal'` |
+
+#### Returns
+
+`number`[]
+
+#### Example
+
+```ts
+const ctx = session.context;
+const cuts = timeline.gridTicks(ctx.selectionStart.value!, ctx.selectionStop.value!, '1_8');
+// At the grid the user picked:
+timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+```
+
+***
+
 ### onChange()
 
 ```ts

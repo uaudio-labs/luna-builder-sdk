@@ -13,9 +13,9 @@
   it, and LUNA applies those too (`slot.validPlugins()`, fact 127). A LUNA too old to answer
   falls back to the catalog, unfiltered by slot.
 
-  Bypass is not the slot's `enabled` property — writes to that are ignored. IN/OUT goes
-  through `slot.setIn()`, which drives the plugin control named by `bypass_control` with
-  the right polarity (fact 29).
+  Bypass is not the slot's `enabled` property — writes to that are ignored. `slot.setBypassed()`
+  goes through IN/OUT, the plugin control named by `bypass_control` with the right polarity
+  (fact 29), and powers off a plugin that has no bypass control, such as an Apple AU (fact 255).
 
   `npx ua-builder serve` serves the package over HTTP, or open it from file:// in a real
   browser.
@@ -251,10 +251,10 @@
     if (!slot.isEmpty) {
       const inOut = document.createElement('button');
       inOut.textContent = 'Bypass';
-      const renderIn = () => { inOut.dataset.on = String(slot.in.value === false); };  // "bypassed" is not IN
+      const renderIn = () => { inOut.dataset.on = String(slot.bypassed.value === true); };
       renderIn();
-      rowOffs.push(slot.in.onChange(renderIn));
-      inOut.onclick = () => slot.setIn(slot.in.value === false).catch((e) => say(e.message, true));
+      rowOffs.push(slot.bypassed.onChange(renderIn));
+      inOut.onclick = () => slot.setBypassed(slot.bypassed.value !== true).catch((e) => say(e.message, true));
       const remove = document.createElement('button');
       remove.textContent = 'Remove';
       remove.onclick = () => slot.clear().catch((e) => say(e.message, true));

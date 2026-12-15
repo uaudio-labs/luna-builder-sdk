@@ -1,6 +1,6 @@
 {
   "name": "@uaudio/luna-builder-sdk",
-  "version": "3.1.2",
+  "version": "3.1.3",
   "description": "SDK for building LUNA Add Ons that run inside LUNA or on the WebAssembly LUNA engine",
   "license": "Apache-2.0",
   "private": true,

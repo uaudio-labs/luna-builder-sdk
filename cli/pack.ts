@@ -1,9 +1,12 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+// eject-wasm imports from this file too; both only call each other's functions at run time.
+import { declaresWasm, packWeb } from './eject-wasm';
+import { ensureIcons } from './icon';
 import { vendorBundle } from './new';
 import { probe } from './probe';
-import { flagString, parseArgs, readManifest, type Args, type ManifestEntry } from './util';
+import { flagString, parseArgs, readManifest, WASM_TARGET, type Args, type ManifestEntry } from './util';
 import { createZip, type ZipEntry } from './zip';
 
 /** Top-level entries of the Add On folder that never ship in a `.lunaaddon`. */
@@ -20,11 +23,20 @@ function isExcluded(name: string): boolean {
 }
 
 /**
- * True when `folder` is a `ua-builder eject-wasm` output (its `serve.py` and engine). It may sit
- * in the Add On folder, so a pack or an eject leaves it out, as it does a `.lunaaddon`.
+ * True when `folder` is a `ua-builder eject-wasm` output: a carried one (its `serve.py` and
+ * engine), or a linked one (`--link-engine`: its `README.txt`, and a manifest naming the engine
+ * in `wasm_version`, which only an eject writes). It may sit in the Add On folder, so a pack or an
+ * eject leaves it out, as it does a `.lunaaddon`.
  */
 export function isEjectOutput(folder: string): boolean {
-  return existsSync(join(folder, 'serve.py')) && existsSync(join(folder, '__engine', 'luna-engine.js'));
+  if (existsSync(join(folder, 'serve.py')) && existsSync(join(folder, '__engine', 'luna-engine.js'))) return true;
+  if (!existsSync(join(folder, 'README.txt'))) return false;
+  try {
+    const manifest: unknown = JSON.parse(readFileSync(join(folder, 'manifest.json'), 'utf8'));
+    return typeof manifest === 'object' && manifest !== null && typeof (manifest as Record<string, unknown>)['wasm_version'] === 'string';
+  } catch {
+    return false;
+  }
 }
 
 /** Top-level build configuration: TypeScript and bundler configs. Never loaded by the page. */
@@ -105,6 +117,44 @@ export function collect(dir: string, top: string, keepMaps: boolean): { entries:
   return { entries, skipped, buildOnly };
 }
 
+/** A `<script>` or `<link>` in a manifest page, and the file in the Add On folder it loads. */
+export interface PageReference {
+  /** The page, as the manifest's `html` names it (without a query or fragment). */
+  html: string;
+  /** The whole tag. */
+  tag: string;
+  /** The `src` or `href` as written. */
+  url: string;
+  /** The file it loads, as a `/`-separated path relative to the Add On folder. */
+  rel: string;
+}
+
+/**
+ * The local scripts and stylesheets each `html` page of the manifest loads, in page order;
+ * commented-out tags, absolute URLs and fragments are skipped. Pages that do not exist are
+ * skipped too (readManifest reports them).
+ */
+export function pageReferences(dir: string, pages: string[]): PageReference[] {
+  const refs: PageReference[] = [];
+  for (const page of new Set(pages)) {
+    const html = page.split(/[?#]/)[0]!;
+    const path = join(dir, html);
+    if (!existsSync(path)) continue;
+    const text = readFileSync(path, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    for (const [tag] of text.matchAll(/<(script|link)\b[^>]*>/gi)) {
+      const ref = /\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+      const url = ref?.[1] ?? ref?.[2];
+      if (!url || /^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(url)) {
+        refs.push({ html, tag, url: url ?? '', rel: '' });
+        continue;
+      }
+      const rel = posix.normalize(posix.join(posix.dirname(html.split(sep).join('/')), decodeURI(url.split(/[?#]/)[0]!)));
+      refs.push({ html, tag, url, rel });
+    }
+  }
+  return refs;
+}
+
 /**
  * Problems with the local scripts and stylesheets each `html` page of the manifest loads:
  * `errors` for a file that is missing or that the pack leaves out (the page would break
@@ -114,26 +164,16 @@ export function collect(dir: string, top: string, keepMaps: boolean): { entries:
 export function checkPageReferences(dir: string, pages: string[], packed: Set<string>): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
-  for (const page of new Set(pages)) {
-    const html = page.split(/[?#]/)[0]!;
-    const path = join(dir, html);
-    if (!existsSync(path)) continue; // readManifest has already reported it
-    const text = readFileSync(path, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
-    for (const [tag] of text.matchAll(/<(script|link)\b[^>]*>/gi)) {
-      if (/^<script/i.test(tag) && /\stype\s*=\s*["']?module\b/i.test(tag)) {
-        warnings.push(`${html}: ${tag} is a module script, which LUNA on Windows will not run (it loads Add Ons from file://). Bundle to a classic script instead.`);
-      }
-      const ref = /\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-      const url = ref?.[1] ?? ref?.[2];
-      if (!url || /^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(url)) continue;
-      const rel = posix.normalize(posix.join(posix.dirname(html.split(sep).join('/')), decodeURI(url.split(/[?#]/)[0]!)));
-      if (packed.has(rel)) continue;
-      errors.push(
-        existsSync(join(dir, rel))
-          ? `${html} loads ${url}, which the pack leaves out (a source, source map or build file). Load the built file instead.`
-          : `${html} loads ${url}, which does not exist.${rel.startsWith('dist/') ? ' Run the build first (npm run build).' : ''}`,
-      );
+  for (const { html, tag, url, rel } of pageReferences(dir, pages)) {
+    if (/^<script/i.test(tag) && /\stype\s*=\s*["']?module\b/i.test(tag)) {
+      warnings.push(`${html}: ${tag} is a module script, which LUNA on Windows will not run (it loads Add Ons from file://). Bundle to a classic script instead.`);
     }
+    if (!rel || packed.has(rel)) continue;
+    errors.push(
+      existsSync(join(dir, rel))
+        ? `${html} loads ${url}, which the pack leaves out (a source, source map or build file). Load the built file instead.`
+        : `${html} loads ${url}, which does not exist.${rel.startsWith('dist/') ? ' Run the build first (npm run build).' : ''}`,
+    );
   }
   return { errors, warnings };
 }
@@ -200,6 +240,23 @@ export async function ensureScreenshots(dir: string, addOns: ManifestEntry[]): P
 }
 
 /**
+ * Makes a missing icon ({@link ensureIcons}), then a missing screenshot ({@link ensureScreenshots}),
+ * in the Add On's folder, as `pack` and `eject-wasm` both do. `errors` are manifest mistakes that
+ * stop the command (no screenshot is attempted after an icon error), `warnings` are for the
+ * command to print, `made` is a line to print for each kind of image made, and `changed` says the
+ * folder changed, so its files must be collected again.
+ */
+export async function ensureIconsAndScreenshots(dir: string, addOns: ManifestEntry[]): Promise<{ changed: boolean; errors: string[]; warnings: string[]; made: string[] }> {
+  const icons = ensureIcons(dir, addOns);
+  if (icons.errors.length) return { changed: false, errors: icons.errors, warnings: [], made: [] };
+  const shots = await ensureScreenshots(dir, addOns);
+  const made: string[] = [];
+  if (icons.made.length) made.push(`Made ${icons.made.join(', ')} from what the Add On does, named in manifest.json as "icon". Replace it with your own square PNG (512 x 512) any time`);
+  if (shots.made.length) made.push(`Made ${shots.made.join(', ')} with the page on the mock engine, named in manifest.json as "screenshot". Replace it with your own picture any time, or delete it to make a fresh one`);
+  return { changed: icons.changed || shots.changed, errors: shots.errors, warnings: [...icons.warnings, ...shots.warnings], made };
+}
+
+/**
  * Validate the manifest, refresh the vendored SDK bundle if the Add On carries one, and zip
  * the folder into a `.lunaaddon` file for distribution: a zip holding the Add On folder
  * (`<folder>/manifest.json`), the same as zipping it in the Finder or Explorer and renaming
@@ -207,9 +264,19 @@ export async function ensureScreenshots(dir: string, addOns: ManifestEntry[]): P
  * folder. Dotfiles and OS metadata files are left out at every depth (see {@link isJunk}), and
  * so are sources, source maps and build configs (see {@link isBuildOnly}; `--source-maps`
  * keeps the maps). Refuses when a page loads a script or stylesheet the zip would not hold.
- * Makes a missing screenshot, and warns when it cannot (see {@link ensureScreenshots}).
+ * Makes a missing icon and a missing screenshot, warning when it cannot make a screenshot (see
+ * {@link ensureIconsAndScreenshots}).
+ *
+ * The hidden `--web` (wasm is not released) makes the `.lunaaddon` for the web too, when an entry
+ * lists `"wasm"` in its `targets`: see {@link packWeb}. Without one, `--web` is a warning and the
+ * pack is the plain one.
  */
 export async function pack(args: Args): Promise<number> {
+  // parseArgs takes the word after a flag as its value: "--web ./addon" would hide the folder.
+  if (typeof args.flags['web'] === 'string') {
+    console.error(`Not packed: --web takes no value (got "${args.flags['web']}"); put the Add On folder before it.`);
+    return 1;
+  }
   const dir = resolve(args.positional[0] ?? process.cwd());
   const { entries: addOns } = readManifest(dir);
   if (existsSync(join(dir, 'vendor', 'luna.global.js')) && !args.flags['no-vendor']) {
@@ -219,6 +286,10 @@ export async function pack(args: Args): Promise<number> {
   let out = resolve(flagString(args, 'out') ?? `${basename(dir)}.lunaaddon`);
   if (!out.endsWith('.lunaaddon')) out += '.lunaaddon';
   const top = basename(dir);
+  if (args.flags['web'] === true) {
+    if (addOns.some(declaresWasm)) return packWeb(args, dir, top, out);
+    console.warn(`warning: --web packs for the web only an Add On that lists "${WASM_TARGET}" in its "targets", and none in manifest.json does; packing it for LUNA only.`);
+  }
   const { entries, skipped, buildOnly } = collect(dir, top, !!args.flags['source-maps']);
   const packed = new Set(entries.filter((e) => e.data).map((e) => e.name.slice(top.length + 1)));
   const pages = addOns.flatMap((a) => (a.html ? [a.html] : []));
@@ -228,16 +299,16 @@ export async function pack(args: Args): Promise<number> {
     console.error(`Not packed; the Add On would not load:\n  - ${errors.join('\n  - ')}`);
     return 1;
   }
-  const shots = await ensureScreenshots(dir, addOns);
-  if (shots.errors.length) {
-    console.error(`Not packed; manifest.json is wrong:\n  - ${shots.errors.join('\n  - ')}`);
+  const images = await ensureIconsAndScreenshots(dir, addOns);
+  if (images.errors.length) {
+    console.error(`Not packed; manifest.json is wrong:\n  - ${images.errors.join('\n  - ')}`);
     return 1;
   }
-  for (const w of shots.warnings) console.warn(`warning: ${w}`);
+  for (const w of images.warnings) console.warn(`warning: ${w}`);
   rmSync(out, { recursive: true, force: true });
-  writeFileSync(out, createZip(shots.changed ? collect(dir, top, !!args.flags['source-maps']).entries : entries));
+  writeFileSync(out, createZip(images.changed ? collect(dir, top, !!args.flags['source-maps']).entries : entries));
   console.log(`Packed ${addOns.length} Add On(s) -> ${out}`);
-  if (shots.made.length) console.log(`Made ${shots.made.join(', ')} with the page on the mock engine, named in manifest.json as "screenshot". Replace it with your own picture any time, or delete it to make a fresh one`);
+  for (const line of images.made) console.log(line);
   if (skipped) console.log(`Left out ${skipped} dotfile(s) and OS metadata file(s)`);
   if (buildOnly.length) {
     const shown = buildOnly.slice(0, 6).join(', ') + (buildOnly.length > 6 ? `, and ${buildOnly.length - 6} more` : '');

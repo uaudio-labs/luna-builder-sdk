@@ -194,7 +194,8 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -452,9 +453,25 @@ await t.setPlayStart({ bar: 5 }, { sync: 'next_bar' });
 stop(): Promise<void>;
 ```
 
+Stop playback, and resolve once LUNA has finished stopping. A little after a stop (100-200
+ms) LUNA writes the play start itself (fact 272): with Settings' "play from stop location"
+on, it moves it to where playback stopped. A play start written before that would be
+overwritten, so a `playStart.set()` or `play()` sent before LUNA's write would start from
+the wrong place. `stop()` therefore waits for that write, at most a second; with the
+setting off, LUNA keeps the play start and `stop()` does not wait. Resolves at once when
+not playing.
+
 #### Returns
 
 `Promise`\<`void`\>
+
+#### Example
+
+```ts
+await t.stop();
+await t.playStart.set(8 * Luna.TICKS_PER_BEAT);
+await t.play(); // starts from bar 3
+```
 
 ***
 
@@ -483,6 +500,8 @@ Restart playback, optionally quantised to the next bar or loop end.
 ```ts
 toggle(): Promise<void>;
 ```
+
+[play](#play) when stopped, [stop](#stop) when playing.
 
 #### Returns
 

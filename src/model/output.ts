@@ -273,7 +273,7 @@ export class Output extends Node {
   async retarget(bus: string | { readonly id: string }, name = `Retarget ${this.id}`): Promise<string> {
     if (this.list().length === 0) return this.assign(bus);
     const { sessionUid } = this.owner();
-    const session = this.client.sessions.items.byId(sessionUid);
+    const session = this.client.sessions.byId(sessionUid);
     const replace = async () => {
       await this.unassign();
       return this.assign(bus);

@@ -164,6 +164,40 @@ describe('WebSocketPort', () => {
     expect(socket.sent).toEqual(['subscribe /sessions?ignore_response=1&recursive=1', 'subscribe /sessions?ignore_response=1']);
   });
 
+  it('sends excluded_names on a recursive subscription, and only there', async () => {
+    const { port, socket } = await openPort();
+    port.subscribe('/sessions/s1', () => undefined, { recursive: true, excludedNames: ['meters'] });
+    port.subscribe('/sessions/s2', () => undefined, { excludedNames: ['meters'] });
+    expect(socket.sent).toEqual(['subscribe /sessions/s1?ignore_response=1&recursive=1&excluded_names=meters', 'subscribe /sessions/s2?ignore_response=1']);
+  });
+
+  it('shares one wire subscription, leaving out only what every handler leaves out (fact 262)', async () => {
+    const { port, socket } = await openPort();
+    const offA = port.subscribe('/sessions/s1', () => undefined, { recursive: true, excludedNames: ['meters', 'device_sample'] });
+    const offB = port.subscribe('/sessions/s1', () => undefined, { recursive: true, excludedNames: ['meters'] });
+    const offC = port.subscribe('/sessions/s1', () => undefined, { recursive: true });
+    offC();
+    offB();
+    offA();
+    expect(socket.sent).toEqual([
+      'subscribe /sessions/s1?ignore_response=1&recursive=1&excluded_names=device_sample%2Cmeters',
+      'subscribe /sessions/s1?ignore_response=1&recursive=1&excluded_names=meters',
+      'subscribe /sessions/s1?ignore_response=1&recursive=1',
+      'subscribe /sessions/s1?ignore_response=1&recursive=1&excluded_names=meters',
+      'subscribe /sessions/s1?ignore_response=1&recursive=1&excluded_names=device_sample%2Cmeters',
+      'unsubscribe /sessions/s1?ignore_response=1',
+    ]);
+  });
+
+  it('resubscribes with excluded_names after a reconnect', async () => {
+    const { port, socket } = await openPort();
+    port.subscribe('/sessions/s1', () => undefined, { recursive: true, excludedNames: ['meters'] });
+    socket.drop();
+    await vi.advanceTimersByTimeAsync(100);
+    FakeSocket.latest.open();
+    expect(FakeSocket.latest.sent).toEqual(['subscribe /sessions/s1?ignore_response=1&recursive=1&excluded_names=meters']);
+  });
+
   it('delivers structural operations, expands multi pushes, and reports unhandled pushes', async () => {
     const unhandled: unknown[] = [];
     const { port, socket } = await openPort({ onUnhandled: (m) => unhandled.push(m) });

@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { Luna } from '../../src/index';
 import { CHECKS } from '../../cli/selftest/checks';
-import { runCheck, runSelfTest, selectChecks, summarize, toJUnit, type Check } from '../../cli/selftest/runner';
+import { localStamp, runCheck, runSelfTest, selectChecks, summarize, toJUnit, type Check } from '../../cli/selftest/runner';
 
 async function mockLuna(setup?: (engine: InstanceType<typeof Luna.MockEngine>) => void) {
   const engine = new Luna.MockEngine();
@@ -71,4 +71,27 @@ describe('selftest checks on the mock', () => {
     expect(failed).toEqual([]);
     for (const r of report.results.filter((x) => x.status === 'skip')) expect(r.message).toBeTruthy();
   }, 60_000);
+});
+
+describe('selftest chord detection', () => {
+  const chords = CHECKS.find((c) => c.id === 'analysis.chords.detect')!;
+
+  it('skips, naming the code, when the cloud provider refuses the job', async () => {
+    const { luna } = await mockLuna((e) => e.planNextJob({ outcome: 'failed', error: 'job.provider_rejected' }));
+    const report = await runSelfTest({ luna, checks: [chords], sessionName: 'mock self-test' });
+    expect(report.results[0]!.status).toBe('skip');
+    expect(report.results[0]!.message).toContain('job.provider_rejected');
+  });
+
+  it('fails on any other job error', async () => {
+    const { luna } = await mockLuna((e) => e.planNextJob({ outcome: 'failed', error: 'job.internal' }));
+    const report = await runSelfTest({ luna, checks: [chords], sessionName: 'mock self-test' });
+    expect(report.results[0]!.status).toBe('fail');
+  });
+});
+
+describe('selftest session name', () => {
+  it("is the start time in the computer's own time zone", () => {
+    expect(localStamp(new Date(2026, 10, 25, 14, 3, 9))).toBe('2026-11-25-14-03-09');
+  });
 });

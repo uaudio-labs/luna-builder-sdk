@@ -33,6 +33,38 @@ describe('Luna.Sessions', () => {
     expect(luna.sessions.current()?.uid).toBe('abc');
   });
 
+  it('current() before ready() warns once that it reads undefined, then finds the open session (GitHub #44)', async () => {
+    const engine = new Luna.MockEngine();
+    engine.addSession('abc', { name: 'Demo' });
+    await engine.settled();
+    const luna = await Luna.connect({ port_: engine.port() });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(luna.sessions.current()).toBeUndefined();
+      expect(luna.sessions.current()).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toContain('luna.sessions.ready()');
+      await luna.sessions.ready();
+      expect(luna.sessions.current()?.uid).toBe('abc');
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('current() after ready() with no session open reads undefined without a warning', async () => {
+    const engine = new Luna.MockEngine();
+    const luna = await Luna.connect({ port_: engine.port() });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await luna.sessions.ready();
+      expect(luna.sessions.current()).toBeUndefined();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('throws NoSessionOpen when nothing is open', async () => {
     const engine = new Luna.MockEngine();
     const luna = await Luna.connect({ port_: engine.port() });
@@ -100,6 +132,18 @@ describe('Luna.Session', () => {
     const session = await luna.session();
     expect(session.tracksInOrder.map((t) => t.id)).toEqual(['Vocal', 'click', 'cin']);
     expect(session.visibleTracks.map((t) => t.id)).toEqual(['Vocal']);
+  });
+
+  it('finds the click and count-in tracks by type', async () => {
+    const { engine, luna } = await connected(['Vocal']);
+    const session = await luna.session();
+    expect(session.clickTrack).toBeUndefined();
+    engine.addTrack('abc', 'click', { name: 'CLICK', trackType: 'click' });
+    engine.addTrack('abc', 'cin', { name: 'count_in', trackType: 'count_in' });
+    await engine.settled();
+    await luna.settled();
+    expect(session.clickTrack?.id).toBe('click');
+    expect(session.countInTrack?.id).toBe('cin');
   });
 
   it('follows tracks added and removed by the engine and by commands', async () => {
@@ -352,6 +396,37 @@ describe('Luna.Track and Luna.Control', () => {
     expect(track.mute.on).toBe(false);
   });
 
+  it('gives tracks and buses alike a solo that loadStrip() makes readable', async () => {
+    const { engine, luna } = await connected();
+    const session = await luna.session();
+    const channels: Luna.Channel[] = [session.tracks.byId('Vocal')!, ...session.buses.items];
+    expect(session.master).toBeDefined();
+    expect(channels.some((c) => c instanceof Luna.Bus && !c.isMaster)).toBe(true);
+    for (const channel of channels) {
+      await channel.loadStrip();
+      expect(channel.solo.path).toBe(`${channel.path}/controls/solo`);
+      expect(channel.controls.byId('solo')).toBe(channel.solo);
+      expect(channel.solo.on).toBe(false);
+    }
+    const master = session.master!;
+    await master.solo.toggle();
+    expect(engine.value(master.solo.path, 'real_value')).toBe(true);
+  });
+
+  it('gives soloSafe where LUNA has one and undefined elsewhere (fact 268)', async () => {
+    const { engine, luna } = await connected();
+    engine.addTrack('abc', 'Clip', { trackType: 'video' });
+    engine.addTrack('abc', 'Click', { trackType: 'click' });
+    await engine.settled();
+    const session = await luna.session();
+    await session.tracks.reload();
+    const [vocal, video, click, master] = [session.tracks.byId('Vocal')!, session.tracks.byId('Clip')!, session.tracks.byId('Click')!, session.master!];
+    await Promise.all([vocal, video, click, master].map((c) => c.loadStrip()));
+    expect(vocal.soloSafe?.path).toBe(`${vocal.path}/controls/solo_safe`);
+    expect([vocal.soloSafe?.on, click.soloSafe?.on, master.soloSafe?.on]).toEqual([false, true, false]);
+    expect(video.soloSafe).toBeUndefined();
+  });
+
   it('brackets a one-shot write with set_touch and leaves a drag to begin/end', async () => {
     const { engine, luna } = await connected();
     const track = (await luna.session()).tracks.byId('Vocal')!;
@@ -432,7 +507,7 @@ describe('Luna.Track and Luna.Control', () => {
   it('brackets switches even when not automatable, so exclusive solo applies (fact 78)', async () => {
     const { engine, luna } = await connected();
     const track = (await luna.session()).tracks.byId('Vocal')!;
-    await Promise.all([track.loadStrip(), track.controls.load()]);
+    await track.loadStrip();
     expect(track.solo.automatable.value).toBe(false);
     expect(track.solo.touchable).toBe(true);
     await track.solo.toggle();
@@ -539,6 +614,69 @@ describe('Luna.Track and Luna.Control', () => {
     stop();
     await tick();
     expect(engine.requests.filter((r) => r.verb === 'unsubscribe').length).toBe(1);
+  });
+
+  it('subscribes to the session without its meters, and an unused meter not at all (fact 262)', async () => {
+    const { engine, luna } = await connected();
+    const session = await luna.session();
+    const requests = (verb: string) => engine.requests.filter((r) => r.verb === verb).map((r) => r.path);
+    expect(requests('subscribe')).toContain(`${session.path}?recursive=1&excluded_names=meters`);
+
+    const track = session.tracks.byId('Vocal')!;
+    engine.setValue(track.meter.path, 'level', [0.25]);
+    engine.setValue(track.path, 'name', 'Lead');
+    await engine.settled();
+    await luna.settled();
+    expect(track.name.value).toBe('Lead');
+    expect(requests('subscribe').some((p) => p.startsWith(track.meter.path))).toBe(false);
+  });
+
+  it('subscribes a meter while level, peak or clip has a listener, as meter.onChange does', async () => {
+    const { engine, luna } = await connected();
+    const track = (await luna.session()).tracks.byId('Vocal')!;
+    const meterRequests = (verb: string) => engine.requests.filter((r) => r.verb === verb && r.path.startsWith(track.meter.path)).length;
+    let calls = 0;
+    const stopLevel = track.meter.level.onChange(() => calls++);
+    const stopClip = track.meter.clip.onChange(() => undefined);
+    const stopMeter = track.meter.onChange(() => undefined);
+    await tick();
+    expect(meterRequests('subscribe')).toBe(1);
+    engine.setValue(track.meter.path, 'level', [0.75]);
+    await engine.settled();
+    await luna.settled();
+    expect(calls).toBeGreaterThan(0);
+    stopMeter();
+    stopLevel();
+    await tick();
+    expect(meterRequests('unsubscribe')).toBe(0);
+    stopClip();
+    await tick();
+    expect(meterRequests('unsubscribe')).toBe(1);
+  });
+
+  it('keeps a meter subscribed for READ_LEASE_MS after its level is read, with no listener', async () => {
+    const { engine, luna } = await connected();
+    const track = (await luna.session()).tracks.byId('Vocal')!;
+    const meterRequests = (verb: string) => engine.requests.filter((r) => r.verb === verb && r.path.startsWith(track.meter.path)).length;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      void track.meter.level.value;
+      expect(meterRequests('subscribe')).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      engine.setValue(track.meter.path, 'level', [0.5]);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(track.meter.level.value).toEqual([0.5]);
+      // Each read extends the lease: a frame loop keeps its meter.
+      await vi.advanceTimersByTimeAsync(Luna.Meter.READ_LEASE_MS - 500);
+      expect(track.meter.max).toBe(0.5);
+      await vi.advanceTimersByTimeAsync(Luna.Meter.READ_LEASE_MS - 500);
+      expect(meterRequests('unsubscribe')).toBe(0);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(meterRequests('unsubscribe')).toBe(1);
+      expect(meterRequests('subscribe')).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

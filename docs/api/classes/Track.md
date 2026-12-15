@@ -30,14 +30,14 @@
 | <a id="midiinputsource"></a> `midiInputSource` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The MIDI input source the track records from (`midi_input_source`), or `null` when none is chosen, as on a new instrument track (fact 247). **Example** `label.textContent = t.midiInputSource.value ?? 'No MIDI input';` | - |
 | <a id="midioutputs"></a> `midiOutputs` | `readonly` | [`MidiOutputs`](MidiOutputs.md) | Where this track sends its MIDI (facts 219-220). `await track.midiOutputs.load()` once. **Example** `await track.midiOutputs.set([{ track: synth, channel: 0 }]);` | - |
 | <a id="name"></a> `name` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`string`\> | - | [`Channel`](Channel.md).[`name`](Channel.md#name) |
-| <a id="namemodified"></a> `nameModified` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | True once the name was set as the user's own (LUNA's rename, or [rename](#rename)): a track or instrument preset loaded later keeps it (fact 165). `name.set` leaves it as it is. | - |
+| <a id="namemodified"></a> `nameModified` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | True once the name was set as the user's own (LUNA's rename, or [rename](Channel.md#rename)): a track preset loaded later keeps it (facts 165, 269). `name.set` leaves it as it is. | [`Channel`](Channel.md).[`nameModified`](Channel.md#namemodified) |
 | <a id="order"></a> `order` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | - | [`Channel`](Channel.md).[`order`](Channel.md#order) |
 | <a id="outputs"></a> `outputs` | `readonly` | [`Collection`](Collection.md)\<[`Output`](Output.md)\> | - | [`Channel`](Channel.md).[`outputs`](Channel.md#outputs) |
 | <a id="path"></a> `path` | `readonly` | `string` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Channel`](Channel.md).[`path`](Channel.md#path) |
 | <a id="playlistuid"></a> `playlistUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | Uid of the active playlist; the playlist object lives under `session.playlists`. | - |
 | <a id="postrecordcommands"></a> `postRecordCommands` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<(`"extract_chords"` \| `"extract_lyrics"`)[]\> | What LUNA runs on each audio take this track records, once the take lands (fact 233): `extract_lyrics` transcribes it into `session.lyrics`, `extract_chords` detects its chords. LUNA keeps the list while the session is open, not in the session file: set it again after reopening. `[]` runs nothing. **Example** `await track.postRecordCommands.set(['extract_lyrics']);` | - |
-| <a id="presetname"></a> `presetName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | That preset's name, or null. | - |
-| <a id="presetuid"></a> `presetUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the track preset (or instrument plugin preset) the track was made from or last had applied, or null (fact 132). | - |
+| <a id="presetname"></a> `presetName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | That preset's name, or null. | [`Channel`](Channel.md).[`presetName`](Channel.md#presetname) |
+| <a id="presetuid"></a> `presetUid` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The uid of the track preset (or, on a track, instrument plugin preset) the channel was made from or last had applied, or null (facts 132, 169). | [`Channel`](Channel.md).[`presetUid`](Channel.md#presetuid) |
 | <a id="recordenabled"></a> `recordEnabled` | `readonly` | [`WritableProp`](../interfaces/WritableProp.md)\<`boolean`\> | - | - |
 | <a id="recordmute"></a> `recordMute` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
 | <a id="sessionuid"></a> `sessionUid` | `readonly` | `string` | Uid of the owning session, for session-level commands that name this channel. | [`Channel`](Channel.md).[`sessionUid`](Channel.md#sessionuid) |
@@ -217,11 +217,55 @@ Main output pan.
 get solo(): Control;
 ```
 
-Track solo (a track-level control, unlike mute which is on the main output).
+Solo, a strip-level control (`controls/solo`), unlike mute, which is on the main output.
+Every track and bus has one, the master and the cue buses included (fact 268).
+
+##### Example
+
+```ts
+await channel.loadStrip();
+channel.solo.on;              // a track or a bus alike
+await channel.solo.toggle();
+```
 
 ##### Returns
 
 [`Control`](Control.md)
+
+#### Inherited from
+
+[`Channel`](Channel.md).[`solo`](Channel.md#solo)
+
+***
+
+### soloSafe
+
+#### Get Signature
+
+```ts
+get soloSafe(): Control | undefined;
+```
+
+Solo safe (`controls/solo_safe`), which keeps the channel playing while others are soloed,
+or `undefined` where the channel has none. Every bus has one, and so do audio, instrument
+and multi-output tracks; LUNA's click and count-in tracks have it on. Video and MIDI matrix
+tracks have none (fact 268). Known once [controls](Channel.md#controls) has loaded ([loadStrip](Channel.md#loadstrip)
+loads it); `undefined` before then.
+
+##### Example
+
+```ts
+await channel.loadStrip();
+channel.soloSafe?.on;
+```
+
+##### Returns
+
+[`Control`](Control.md) \| `undefined`
+
+#### Inherited from
+
+[`Channel`](Channel.md).[`soloSafe`](Channel.md#solosafe)
 
 ## Methods
 
@@ -302,6 +346,16 @@ Delete this track.
 
 `Promise`\<`void`\>
 
+#### Example
+
+```ts
+await track.delete();
+```
+
+#### Overrides
+
+[`Channel`](Channel.md).[`delete`](Channel.md#delete)
+
 ***
 
 ### duplicate()
@@ -310,21 +364,13 @@ Delete this track.
 duplicate(options): Promise<Track>;
 ```
 
-Duplicate this track in one undo step and resolve to the new Track once
-`session.tracks` lists it with its properties loaded. LUNA copies clips and automation
-unless `includeContent` is false (then routing, plugins and I/O only). The copy goes
-right after the track or bus `after` names, else right after this track. (LUNA's field is
-`before_uid`, but it places the copy after that channel: fact 166.) The SDK names the new
-uid up front (`destination_track_uid`), so nothing is found by name.
+Duplicate this track; see [Channel.duplicate](Channel.md#duplicate) (fact 166).
 
 #### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
-| `options` | \{ `after?`: `string` \| [`Channel`](Channel.md); `includeContent?`: `boolean`; `timeoutMs?`: `number`; \} |
-| `options.after?` | `string` \| [`Channel`](Channel.md) |
-| `options.includeContent?` | `boolean` |
-| `options.timeoutMs?` | `number` |
+| `options` | [`DuplicateOptions`](../interfaces/DuplicateOptions.md) |
 
 #### Returns
 
@@ -334,8 +380,12 @@ uid up front (`destination_track_uid`), so nothing is found by name.
 
 ```ts
 const copy = await track.duplicate({ includeContent: false, after: otherTrack });
-copy.name.value; // LUNA's name for the copy
+copy.trackType.value; // the same as track's
 ```
+
+#### Overrides
+
+[`Channel`](Channel.md).[`duplicate`](Channel.md#duplicate)
 
 ***
 
@@ -384,7 +434,8 @@ await track.insert('uaudio_qi', { slot: 'effect_2', presetUid });
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -413,7 +464,7 @@ Apply a preset to this track in one undo step, as LUNA's track header PRESETS > 
 does (fact 132). A track preset replaces the track's plugins, sends and mixer settings; an
 instrument plugin's preset replaces the instrument only, and needs an instrument track. The
 track takes the preset's name unless it was renamed in LUNA; a name set with `name.set`
-does not count, and is replaced; use [rename](#rename) for a name that stays. `presetUid` follows.
+does not count, and is replaced; use [rename](Channel.md#rename) for a name that stays. `presetUid` follows.
 
 #### Parameters
 
@@ -432,6 +483,10 @@ await track.loadPreset(sel.presets.items[0]);
 track.presetName.value; // that preset's name
 ```
 
+#### Overrides
+
+[`Channel`](Channel.md).[`loadPreset`](Channel.md#loadpreset)
+
 ***
 
 ### loadStrip()
@@ -440,12 +495,26 @@ track.presetName.value; // that preset's name
 loadStrip(): Promise<void>;
 ```
 
-Load this strip's properties, the main output's controls, and its destinations, so
-`main.assigned` and `main.destination` are right when it resolves.
+Load this strip's properties, its strip-level [controls](Channel.md#controls) (solo, solo safe, trims),
+the main output's controls, and its destinations, so the fader, pan, mute and solo are
+readable and `main.assigned` and `main.destination` are right when it resolves.
+
+Inserts and sends are not loaded: a strip that shows them also needs
+`await channel.effects.load()` (slots and their plugins) and `await channel.outputs.load()`
+(the sends and cue outputs, each send's own controls with `send.controls.load()`). They are
+left out because a mixer of many channels would otherwise read every slot and send of every
+channel whether it shows them or not.
 
 #### Returns
 
 `Promise`\<`void`\>
+
+#### Example
+
+```ts
+await Promise.all(session.channelsInOrder.map((c) => c.loadStrip()));
+await Promise.all(session.channelsInOrder.map((c) => c.effects.load())); // only if inserts are shown
+```
 
 #### Inherited from
 
@@ -551,11 +620,10 @@ Fetch again, ignoring the once-only cache of [load](Node.md#load).
 rename(name): Promise<void>;
 ```
 
-Rename the track as LUNA's own rename does: the write carries request parameter
-`name_modified=true`, so LUNA marks the name as the user's and a track or instrument preset
-loaded later keeps it (fact 165). `name.set` renames without that mark, and the next
-[loadPreset](#loadpreset) replaces the name. Optimistic like `name.set`; [nameModified](#namemodified)
-follows on LUNA's push.
+Rename the track or bus as LUNA's own rename does: the name is marked as the user's
+([nameModified](Channel.md#namemodified)), so a track preset loaded later keeps it (facts 165, 269).
+`name.set` renames without that mark, and the next [loadPreset](Channel.md#loadpreset) replaces the name.
+Optimistic like `name.set`; [nameModified](Channel.md#namemodified) follows on LUNA's push.
 
 #### Parameters
 
@@ -570,9 +638,13 @@ follows on LUNA's push.
 #### Example
 
 ```ts
-await track.rename('Lead Vocal');
-await track.loadPreset(preset); // still 'Lead Vocal'
+await channel.rename('Lead Vocal');
+await channel.loadPreset(preset); // still 'Lead Vocal'
 ```
+
+#### Inherited from
+
+[`Channel`](Channel.md).[`rename`](Channel.md#rename)
 
 ***
 

@@ -14,6 +14,8 @@ export interface LocationOptions {
   engine?: Engine;
   /** @hidden */
   engineUrl?: string;
+  /** @hidden The site whose browser storage the wasm engine keeps its files in: `<meta name="luna-engine-store">`. */
+  engineStore?: string;
 }
 
 function search(): string | undefined {
@@ -21,12 +23,34 @@ function search(): string | undefined {
   return typeof loc?.search === 'string' ? loc.search : undefined;
 }
 
+type Doc = { baseURI?: string; querySelector?: (selector: string) => { getAttribute(name: string): string | null } | null };
+
+/** The `content` of the page's `<meta name="<name>">`, if any. */
+function pageMeta(name: string): string | undefined {
+  const doc = (globalThis as { document?: Doc }).document;
+  return doc?.querySelector?.(`meta[name="${name}"]`)?.getAttribute('content') ?? undefined;
+}
+
 /** The engine the page itself names in `<meta name="luna-engine" content="...">`, if any. */
 function pageEngine(): Engine | undefined {
-  type Doc = { querySelector?: (selector: string) => { getAttribute(name: string): string | null } | null };
-  const doc = (globalThis as { document?: Doc }).document;
-  const engine = doc?.querySelector?.('meta[name="luna-engine"]')?.getAttribute('content');
+  const engine = pageMeta('luna-engine');
   return engine === 'wasm' || engine === 'luna' || engine === 'mock' ? engine : undefined;
+}
+
+/**
+ * The wasm engine's folder the page names in `<meta name="luna-engine-url" content="...">`, made
+ * absolute against the page's own URL: `ua-builder eject-wasm` writes it relative to each page,
+ * so an ejected site works from any folder of its host.
+ */
+function pageEngineUrl(): string | undefined {
+  const url = pageMeta('luna-engine-url');
+  if (!url) return undefined;
+  const base = (globalThis as { document?: Doc }).document?.baseURI;
+  try {
+    return base ? new URL(url, base).href : url;
+  } catch {
+    return url;
+  }
 }
 
 /** `host` and `port` from the page URL, if present. */
@@ -40,6 +64,10 @@ export function locationOptions(): LocationOptions {
     const engine = pageEngine();
     if (engine) out.engine = engine;
   }
+  const metaEngineUrl = pageEngineUrl();
+  if (metaEngineUrl) out.engineUrl = metaEngineUrl;
+  const store = pageMeta('luna-engine-store');
+  if (store) out.engineStore = store;
   if (!s) return out;
   const host = params.get('host');
   const port = params.get('port');
@@ -54,7 +82,7 @@ export function locationOptions(): LocationOptions {
 
 /**
  * The host LUNA loaded this Add On page in, from the `?target=` it puts on the page URL (fact 144):
- * `'window'`, `'browser'`, `'editor'` or `'app'`. `undefined` outside LUNA and on a LUNA older
+ * `'window'`, `'browser'`, `'editor'`, `'app'` or `'page'`. `undefined` outside LUNA and on a LUNA older
  * than the parameter. Synchronous, so a page that lists several manifest `targets` can lay
  * itself out for its host before it connects. LUNA reloads the page when the user moves it to
  * another host, so it never changes while the page runs.
@@ -64,7 +92,7 @@ export function locationOptions(): LocationOptions {
  */
 export function addOnTarget(): AddOnTarget | undefined {
   const target = new URLSearchParams(search() ?? '').get('target');
-  return target === 'window' || target === 'browser' || target === 'editor' || target === 'app' ? target : undefined;
+  return target === 'window' || target === 'browser' || target === 'editor' || target === 'app' || target === 'page' ? target : undefined;
 }
 
 /** True when the page was opened by LUNA (a `?port=` is on the URL). */

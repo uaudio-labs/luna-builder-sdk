@@ -44,6 +44,8 @@
 | [ErrorNotices](classes/ErrorNotices.md) | An observable ordered collection with id lookup. |
 | [FloatLiteral](classes/FloatLiteral.md) | A number that must reach the engine as a JSON float literal. Some fields are parsed by token type: a breakpoint `value` written as `-6` is stored as 0, while `-6.0` is stored as -6 (fact 79). `JSON.stringify` writes every whole number without a fraction, so wrap the value and the codec writes `-6.0`. |
 | [FolderTree](classes/FolderTree.md) | A snapshot of the folder hierarchy: rows in LUNA's order (each folder followed by everything inside it), the rows to draw under collapsed folders, selection expansion, and the folder a channel's main output sums into. Make one with [folderTree](functions/folderTree.md). |
+| [GlobalStorage](classes/GlobalStorage.md) | `luna.storage`: global storage, JSON values kept on this computer across sessions, launches and updates of the Add On (facts 232, 267). For data that belongs with a session, use `session.storage`. |
+| [GlobalStorageContext](classes/GlobalStorageContext.md) | One context of global storage: keys of JSON values under `/preferences/<name>`. Get one with `luna.storage.context(name)`. |
 | [Group](classes/Group.md) | One group. |
 | [Groups](classes/Groups.md) | The session's groups. Not loaded by `session.ready()`: call [load](classes/Groups.md#load) first. |
 | [Gui](classes/Gui.md) | - |
@@ -76,7 +78,7 @@
 | [Playlist](classes/Playlist.md) | - |
 | [Plugin](classes/Plugin.md) | - |
 | [Plugins](classes/Plugins.md) | An observable ordered collection with id lookup. |
-| [PreferenceContext](classes/PreferenceContext.md) | - |
+| [~~PreferenceContext~~](classes/PreferenceContext.md) | The older name for one context of global storage, reached as `luna.preferences.context(name)`. It reads and writes the same values as `luna.storage.context(name)`, under `/preferences/<name>` (fact 232). |
 | [Preferences](classes/Preferences.md) | `/preferences`: engine preferences as writable properties by name. |
 | [Presets](classes/Presets.md) | - |
 | [PresetSelection](classes/PresetSelection.md) | Created by [Presets.selection](classes/Presets.md#selection). |
@@ -92,7 +94,7 @@
 | [SendMidi](classes/SendMidi.md) | - |
 | [Session](classes/Session.md) | - |
 | [SessionPackage](classes/SessionPackage.md) | One session package as a live node. |
-| [Sessions](classes/Sessions.md) | - |
+| [Sessions](classes/Sessions.md) | The open sessions, and the commands that open and create them. A list like `session.tracks`: `items` is the array, with `byId`, `onChange` and `onAnyChange` beside it. |
 | [SessionStorage](classes/SessionStorage.md) | `/sessions/<uid>/storage`: every Add On's session storage, by context. |
 | [Shortcuts](classes/Shortcuts.md) | The standard shortcuts as an object: which command a key means, and running it. Most Add Ons only need [bindShortcuts](functions/bindShortcuts.md); use this directly to route keys from a listener the page already has, or to run a command from a menu. |
 | [SourceAnalysis](classes/SourceAnalysis.md) | `source.analysis`: every analysis LUNA keeps for one source. |
@@ -108,6 +110,7 @@
 | [TrackPresetSelection](classes/TrackPresetSelection.md) | Created by [Presets.trackSelection](classes/Presets.md#trackselection). |
 | [TransientAnalysis](classes/TransientAnalysis.md) | `analysis/transients`, read a page at a time like the overview. |
 | [Transport](classes/Transport.md) | - |
+| [UndoEntry](classes/UndoEntry.md) | - |
 | [Unsupported](classes/Unsupported.md) | The feature is not available on this engine (for example a headless engine has no `/gui`). |
 | [Warp](classes/Warp.md) | One warp marker node. |
 | [Warps](classes/Warps.md) | The `warps` folder of a clip. |
@@ -130,6 +133,7 @@
 | [BarBeat](interfaces/BarBeat.md) | A bar|beat position as the engine reports it in `location.bar_beat`, and as `timeline.barBeat()` returns it. `tick` is in **engine** ticks (the remainder within the beat), not display ticks; [formatBarBeat](functions/formatBarBeat.md) does the conversion. |
 | [BounceMainOptions](interfaces/BounceMainOptions.md) | Options for [Session.bounceMain](classes/Session.md#bouncemain). |
 | [BounceOptions](interfaces/BounceOptions.md) | - |
+| [BounceRangeOptions](interfaces/BounceRangeOptions.md) | Options for [Session.bounceRange](classes/Session.md#bouncerange). |
 | [Breakpoint](interfaces/Breakpoint.md) | - |
 | [ChordAnalysisResult](interfaces/ChordAnalysisResult.md) | `analysis/chord`: what chord detection found in the source (fact 207). |
 | [ChordSegment](interfaces/ChordSegment.md) | One detected chord over a stretch of the source. |
@@ -146,11 +150,13 @@
 | [ControlBinding](interfaces/ControlBinding.md) | What [bindRange](functions/bindRange.md) and [bindDrag](functions/bindDrag.md) return. |
 | [ControlValue](interfaces/ControlValue.md) | One control and its value for [Context.writeControlValues](classes/Context.md#writecontrolvalues) / [Context.trimControlValues](classes/Context.md#trimcontrolvalues). |
 | [ControlValueRange](interfaces/ControlValueRange.md) | The tick range of a write or trim: `[start, stop)`. Give both or neither; with neither, LUNA uses the context's selection (fact 227). |
+| [CopyRangeOptions](interfaces/CopyRangeOptions.md) | Where [CompiledClip.copyRange](classes/CompiledClip.md#copyrange) puts the copy. |
 | [CreateFromTemplateOptions](interfaces/CreateFromTemplateOptions.md) | - |
 | [CreateSessionOptions](interfaces/CreateSessionOptions.md) | - |
 | [Destination](interfaces/Destination.md) | Where an output goes. `uid` is the assignment's, the handle [Output.unassign](classes/Output.md#unassign) takes. |
 | [DragOptions](interfaces/DragOptions.md) | - |
 | [DragStartLike](interfaces/DragStartLike.md) | The minimal drag event this needs; a DOM `DragEvent` is one. |
+| [DuplicateOptions](interfaces/DuplicateOptions.md) | Options for [Channel.duplicate](classes/Channel.md#duplicate). |
 | [Event](interfaces/Event.md) | One change pushed by the engine, normalised: a trailing `/value` is stripped, multi-updates are already expanded, and `operation` marks a child added or removed at `path`. |
 | [ExportOptions](interfaces/ExportOptions.md) | - |
 | [ExtractionOptions](interfaces/ExtractionOptions.md) | What a chord detection or lyric transcription works on. |
@@ -173,6 +179,7 @@
 | [JobSnapshot](interfaces/JobSnapshot.md) | A job as LUNA last reported it. Frozen; safe to keep. |
 | [KeyAnalysisResult](interfaces/KeyAnalysisResult.md) | `analysis/key`: the detector's key guesses (fact 207). |
 | [KeyCandidate](interfaces/KeyCandidate.md) | A key guess, best first. |
+| [LegacySessionItems](interfaces/LegacySessionItems.md) | The Collection methods `luna.sessions.items` still carries from before 3.1.3, when it was the Collection. Each is deprecated: use the same method on `luna.sessions`. |
 | [List](interfaces/List.md) | An observable ordered collection with id lookup. |
 | [Location](interfaces/Location.md) | The `location` property of a session. |
 | [LocationOptions](interfaces/LocationOptions.md) | - |
@@ -275,7 +282,7 @@
 | ------ | ------ |
 | [AddOnCategory](type-aliases/AddOnCategory.md) | A category name a manifest's `categories` can hold. |
 | [AddOnInstalledFrom](type-aliases/AddOnInstalledFrom.md) | Where an installed Add On lives: see [AddOn.installedFrom](classes/AddOn.md#installedfrom). |
-| [AddOnTarget](type-aliases/AddOnTarget.md) | - |
+| [AddOnTarget](type-aliases/AddOnTarget.md) | Where an Add On opens. `'app'` and `'page'` both fill LUNA's main window: an app stands on its own (it manages its own sessions and needs no Timeline or Mixer), so LUNA's dashboard lists it with the apps; a page is one more LUNA page beside the Timeline and Mixer and relies on them, and always goes with the open session. The developer chooses; LUNA does not check. |
 | [AlgType](type-aliases/AlgType.md) | LUNA's time-stretch algorithm for an audio clip (`alg_type`), passed verbatim. |
 | [AnalysisKind](type-aliases/AnalysisKind.md) | The analysis node names LUNA uses (fact 205). |
 | [AutoGainStatus](type-aliases/AutoGainStatus.md) | `/auto_gain`'s `status` (fact 191). `done_listening`, `overload_error` and `low_signal_error` end a pass; `stopped` is the idle state. |
@@ -284,6 +291,7 @@
 | [AutomationModeName](type-aliases/AutomationModeName.md) | - |
 | [BusType](type-aliases/BusType.md) | - |
 | [ChannelRef](type-aliases/ChannelRef.md) | A track, a bus, or its uid: anything with an `id`, or the id itself. |
+| [ChordStructure](type-aliases/ChordStructure.md) | The chord LUNA read from a Chord ruler name (fact 263), as [Chord.structure](classes/Chord.md#structure) gives it. `kind` says what LUNA made of the name: |
 | [ClipType](type-aliases/ClipType.md) | - |
 | [CommandHandler](type-aliases/CommandHandler.md) | - |
 | [ContextType](type-aliases/ContextType.md) | - |
@@ -295,6 +303,8 @@
 | [FadeShape](type-aliases/FadeShape.md) | LUNA's fade shapes. Another string is passed through as LUNA sent it. |
 | [FolderAnomalyKind](type-aliases/FolderAnomalyKind.md) | What was wrong with a channel's `folderUid`. |
 | [FolderMode](type-aliases/FolderMode.md) | A bus's folder mode (fact 136). `'summing'`: a folder track whose children's main outputs go to it, so it is their bus. `'container'`: a folder that only groups; its children route past it to the nearest summing folder above, else the master. `'none'`: an ordinary bus. |
+| [GridModifier](type-aliases/GridModifier.md) | A grid modifier as `context.gridModifier` holds it (fact 273). |
+| [GridValue](type-aliases/GridValue.md) | A grid size as `context.grid` holds it (fact 273). `'ruler'` follows LUNA's zoom. |
 | [GroupAttribute](type-aliases/GroupAttribute.md) | What a group links: timeline edits, mix moves, plugin changes, send changes. |
 | [GuiPage](type-aliases/GuiPage.md) | A page a LUNA window shows. `lunaplay` is reported while LUNA Play shows but cannot be set: [Gui.setPage](classes/Gui.md#setpage) takes a [SettablePage](type-aliases/SettablePage.md) (fact 236). |
 | [InputAnalysisKind](type-aliases/InputAnalysisKind.md) | A live analysis LUNA can run on a device input (fact 186). The value is the prefix of the engine's `<kind>_analysis_enabled` switch. |
@@ -325,6 +335,7 @@
 | [Releasable](type-aliases/Releasable.md) | Something [Bindings](classes/Bindings.md) can release: an unsubscribe function or an object with `dispose()`. |
 | [SecretStorage](type-aliases/SecretStorage.md) | Where [Secrets](classes/Secrets.md) keeps values: the OS credential store, or page memory. |
 | [SeekTarget](type-aliases/SeekTarget.md) | Where to seek: a tick, or a bar|beat|tick position (`beat` defaults to 1, `tick` to 0). |
+| [SessionItems](type-aliases/SessionItems.md) | `luna.sessions.items`: the open sessions, an array like `session.tracks.items`. Before 3.1.3 it was the sessions' [Collection](classes/Collection.md), so it still carries that Collection's methods ([LegacySessionItems](interfaces/LegacySessionItems.md)) for code written then; use the same methods on `luna.sessions` instead. |
 | [SessionType](type-aliases/SessionType.md) | One of [SESSION\_TYPES](variables/SESSION_TYPES.md). |
 | [SettablePage](type-aliases/SettablePage.md) | The pages [Gui.setPage](classes/Gui.md#setpage) can switch a window to (fact 236). `catalog` and `universe` are in the main window only, and only in LUNA builds that have them; elsewhere LUNA answers `uasrv.not_implemented`. |
 | [ShortcutBindings](type-aliases/ShortcutBindings.md) | - |
@@ -341,6 +352,7 @@
 | [TrackPresetCategory](type-aliases/TrackPresetCategory.md) | - |
 | [TrackType](type-aliases/TrackType.md) | - |
 | [TransactionMode](type-aliases/TransactionMode.md) | Which kind of [Session.transaction](classes/Session.md#transaction) is open: `'batch'` holds every command for one undo step and holds pushes until the commit; `'continuous'` keeps only the last command. |
+| [UndoEntryState](type-aliases/UndoEntryState.md) | Where an entry stands against the session's current position. |
 | [Unsubscribe](type-aliases/Unsubscribe.md) | The Luna namespace. Everything public lives here; `import { Luna } from '@uaudio/luna-builder-sdk'` or, from a script tag, `globalThis.Luna`. |
 | [Verb](type-aliases/Verb.md) | UANet verbs. |
 | [WarpType](type-aliases/WarpType.md) | Who placed a warp marker: the user (0 on the wire) or LUNA's own analysis (1). |
@@ -384,7 +396,7 @@
 | [POST\_RECORD\_COMMANDS](variables/POST_RECORD_COMMANDS.md) | The commands LUNA can run on a take once it is recorded (fact 233). |
 | [PROGRESS\_SUPPRESSION\_MAX\_MS](variables/PROGRESS_SUPPRESSION_MAX_MS.md) | How long a suppression lasts at most unless [SuppressProgressOptions.maxMs](interfaces/SuppressProgressOptions.md#maxms) says otherwise. |
 | [QUARTER\_NOTE](variables/QUARTER_NOTE.md) | - |
-| [RECORD\_LOOP\_MARGIN\_TICKS](variables/RECORD_LOOP_MARGIN_TICKS.md) | How far past the punch point [Session.record](classes/Session.md#record) widens `loop_stop` when it has to. One bar of 4/4 at any tempo is plenty: the gate is on the punch point, not the take's end. |
+| [~~RECORD\_LOOP\_MARGIN\_TICKS~~](variables/RECORD_LOOP_MARGIN_TICKS.md) | No longer used: [Session.record](classes/Session.md#record) now widens `loop_stop` past the longest take the pass can make, because LUNA stops capturing at `loop_stop` (fact 271). The gate is on the take's end as well as the punch point, so a fixed one-bar margin cut takes short. |
 | [SEND\_COUNT](variables/SEND_COUNT.md) | Eight sends per channel, `send_0`..`send_7`. |
 | [SESSION\_TYPES](variables/SESSION_TYPES.md) | Session package types, in LUNA's order: a package's `session_type` is this index in a `/workspace/query` row (a template is 3, fact 151) and this string on a session or package node. `multi` is no longer made, `history` and `track_preset` are LUNA's own packages (see [HIDDEN\_SESSION\_TYPES](variables/HIDDEN_SESSION_TYPES.md)). |
 | [SIXTEENTH\_NOTE](variables/SIXTEENTH_NOTE.md) | - |
@@ -396,6 +408,7 @@
 | [TICKS\_PER\_DISPLAY\_TICK](variables/TICKS_PER_DISPLAY_TICK.md) | - |
 | [TRACK\_PRESET\_CATEGORIES](variables/TRACK_PRESET_CATEGORIES.md) | The categories LUNA's track preset browser offers. They are ordinary preset tags, which LUNA writes when a track preset is saved (fact 132). No category means all of them. |
 | [TRACK\_TYPES](variables/TRACK_TYPES.md) | Every [TrackType](type-aliases/TrackType.md) LUNA defines. `click` and `count_in` are LUNA's system tracks, and `bus` a track that stands for a bus; `audio`, `instrument`, `midi_matrix` and `video` are what `session.newTrack()` makes. |
+| [UNDO\_ORIGIN\_UID](variables/UNDO_ORIGIN_UID.md) | The uid of the `origin` entry every undo history starts with. |
 | [VERSION](variables/VERSION.md) | SDK version, compiled in from package.json: major.minor.patch in source, and with the Bamboo build number as a fourth part in a shipped SDK, e.g. 0.1.0.1234 (0 for a local build). |
 | [WARP\_TRANSIENT\_ZONE\_NS](variables/WARP_TRANSIENT_ZONE_NS.md) | LUNA's warp transient zone (feature key `warp_transient_zone_size`, 30 ms by default): a new marker whose source point is this close to an existing one's reuses it (fact 230). |
 | [WAVEFORM\_PAGE](variables/WAVEFORM_PAGE.md) | Pairs per cached page; four pages cover a minute of fine pairs. |
@@ -405,7 +418,7 @@
 
 | Function | Description |
 | ------ | ------ |
-| [addOnTarget](functions/addOnTarget.md) | The host LUNA loaded this Add On page in, from the `?target=` it puts on the page URL (fact 144): `'window'`, `'browser'`, `'editor'` or `'app'`. `undefined` outside LUNA and on a LUNA older than the parameter. Synchronous, so a page that lists several manifest `targets` can lay itself out for its host before it connects. LUNA reloads the page when the user moves it to another host, so it never changes while the page runs. |
+| [addOnTarget](functions/addOnTarget.md) | The host LUNA loaded this Add On page in, from the `?target=` it puts on the page URL (fact 144): `'window'`, `'browser'`, `'editor'`, `'app'` or `'page'`. `undefined` outside LUNA and on a LUNA older than the parameter. Synchronous, so a page that lists several manifest `targets` can lay itself out for its host before it connects. LUNA reloads the page when the user moves it to another host, so it never changes while the page runs. |
 | [audioNsAtTick](functions/audioNsAtTick.md) | The file offset (ns) that plays at a timeline tick inside a clip: the clip's audio start plus the tempo-map seconds between the clip start and the tick. Linear in seconds, not in ticks, so a tempo change inside the clip bends the mapping exactly as the engine does. |
 | [automationModeOrdinal](functions/automationModeOrdinal.md) | Commands take the mode as an integer ordinal; the track property reports it as a string. |
 | [beatsToTicks](functions/beatsToTicks.md) | Beats to ticks. |

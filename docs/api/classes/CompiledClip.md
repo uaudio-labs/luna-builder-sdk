@@ -134,6 +134,50 @@ canPaste.onChange(() => (pasteButton.disabled = canPaste.value === false));
 
 ***
 
+### copyRange()
+
+```ts
+copyRange(
+   startTick, 
+   stopTick, 
+options): Promise<Clip>;
+```
+
+Copy the part of this segment between `startTick` and `stopTick` to `toTick`, on this
+playlist or on another track's: a new clip that plays the same audio, with the clip's
+gain, time stretch (warp markers and the stretch of a trimmed clip), length-follows
+setting and algorithm, but **no fades**. One undo step. Resolves to the new [Clip](Clip.md)
+once it is listed with its markers in place.
+
+The source range comes from [Clip.sourceRangeAt](Clip.md#sourcerangeat), through the clip's warp markers.
+LUNA's copy (`insert_clip` with `clip_uid`) brings every marker but puts them in the wrong
+place (fact 275), so the copy's markers are replaced: each marker of the clip strictly
+inside the range is set again at the same distance from the copy's start. Exact where the
+tempo is the same at both places. Audio and video segments only; others reject with
+`unavailable`.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `startTick` | `number` |
+| `stopTick` | `number` |
+| `options` | [`CopyRangeOptions`](../interfaces/CopyRangeOptions.md) |
+
+#### Returns
+
+`Promise`\<[`Clip`](Clip.md)\>
+
+#### Example
+
+```ts
+// Slice bar 3 of what plays on the lane onto another track, at bar 9.
+const seg = lane.compiledClips.inOrder().find((s) => s.start.value! <= bar3 && s.stop.value! >= bar4)!;
+const slice = await seg.copyRange(bar3, bar4, { trackUid: shuffled.id, toTick: bar9 });
+```
+
+***
+
 ### crossfade()
 
 ```ts
@@ -180,7 +224,8 @@ await a.crossfade(b, Luna.EIGHTH_NOTE);
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters

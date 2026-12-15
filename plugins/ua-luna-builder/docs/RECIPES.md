@@ -152,7 +152,7 @@ Pointers for an agent that wants the shortest path. The API reference is `docs/a
 | 6 Tracking | `luna.audioInputs`, `session.record`, `track.recordEnabled`, `session.uploadFile` (a `File`), `session.importPath` (a path; see FILES.md); `examples/import.html` |
 | 7 Auto-pan | `control.automation` (`insert`/`clear`/`move`/`setValue`), `track.setAutomationMode`; `examples/automation.html` |
 | 8 Sends | `channel.outputs` (`assign`/`unassign`/`retarget`/`moveTo`), `output.controls`, `output.meter`; `examples/sends.html` |
-| 9 Scenes | `channel.controls`, `effect.controls`, `session.transaction`, browser `localStorage` |
+| 9 Scenes | `channel.controls`, `effect.controls`, `session.transaction`, `session.storage` (scenes stay with their session) |
 | 10 Report | every read-only surface, plus `luna.renders`; the `check-*.mjs` scripts are the model |
 | 11 Stems | `session.bounce`, `session.bounceMain`, `session.exportMain`, `render.progress`, `render.done`, `render.abort`; `examples/jobs.html` |
 | 12 Preset picker | `luna.presets.selection` (`search`, `tags`, `matchAnyTag`, `presets`, `recommendations`, `groups`, `recommendationError`), `luna.assistant.enabled`, `slot.loadPreset`, `slot.presetUid`; `examples/presets.html`, facts 120-122 |
@@ -167,7 +167,8 @@ Every one of these asks the agent to verify against LUNA rather than assert. Thr
 - **Against LUNA**: the `check-*.mjs` scripts in `examples/` each open two connections and
   prove that one client sees what the other did. They are the pattern to copy for "verify
   from a second client".
-- **In LUNA**: `ua-builder install` symlinks the Add On into LUNA's Add Ons folder; LUNA
+- **In LUNA**: `ua-builder install` links the Add On into LUNA's Add Ons folder (copies it on
+  Windows, where you run it again after each change); LUNA
   rescans, so no restart is needed.
 
 Anything the agent changes in the session, it should put back — and say what it could not,

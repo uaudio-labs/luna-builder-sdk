@@ -10,6 +10,7 @@
 | ------ | ------ | ------ | ------ | ------ |
 | <a id="bypasscontrol"></a> `bypassControl` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | Name of the control that carries the IN/OUT state, or `null` if the plugin has none. | - |
 | <a id="bypasscontrolactivelow"></a> `bypassControlActiveLow` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean` \| `null`\> | Polarity of [bypassControl](#bypasscontrol): true when a nonzero value means IN; false or `null` when zero means IN. | - |
+| <a id="bypassed"></a> `bypassed` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean` \| `undefined`\> | Whether the plugin is bypassed, for any loaded plugin: the IN/OUT state ([in](#in)) where the plugin has a bypass control, and otherwise its power ([pluginPower](#pluginpower)), which is how LUNA switches such a plugin off ("Disable All"). `undefined` for an empty slot and until the slot is known. Write it with [setBypassed](#setbypassed). **Example** `button.classList.toggle('bypassed', slot.bypassed.value === true); slot.bypassed.onChange(() => button.classList.toggle('bypassed', slot.bypassed.value === true));` | - |
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | - | [`Node`](Node.md).[`client`](Node.md#client) |
 | <a id="controls"></a> `controls` | `readonly` | [`Controls`](Controls.md) | Every child of the slot's `controls` folder, including parameters a cleared plugin left behind (fact 86). Prefer [params](#params). Once loaded, the folder is read again whenever the slot's plugin changes (a load, a clear, an undo or redo of either), because LUNA does not push every parameter change those make (fact 250). | - |
 | <a id="editoropen"></a> `editorOpen` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean` \| `undefined`\> | True while LUNA has this plugin's editor window open, whoever opened it (fact 126). `undefined` until known and on a LUNA that does not report editor windows. Follows LUNA after `session.ready()`. | - |
@@ -23,7 +24,7 @@
 | <a id="pluginerror"></a> `pluginError` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | - | - |
 | <a id="pluginid"></a> `pluginId` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | Plugin id (for example `com.uaudio.uadx.1176`), or `null` when the slot is empty. | - |
 | <a id="pluginlicenseerror"></a> `pluginLicenseError` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | - | - |
-| <a id="pluginname"></a> `pluginName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | - | - |
+| <a id="pluginname"></a> `pluginName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | The plugin's name as stored with the slot. LUNA's own loads store it and so does [setPlugin](#setplugin); a slot loaded by an older SDK or another client can hold `null` or the name of the plugin it held before (fact 265): `luna.plugins.byId(id)?.name` has it then. | - |
 | <a id="pluginpower"></a> `pluginPower` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
 | <a id="presetdirty"></a> `presetDirty` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | - | - |
 | <a id="presetname"></a> `presetName` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string` \| `null`\> | - | - |
@@ -289,7 +290,8 @@ await vocal.effects.byId('effect_0')!.copyTo(backing.effects.byId('effect_0')!);
 load(options?): Promise<void>;
 ```
 
-Fetch this node's properties (and child names) once. Later calls return the same promise.
+Fetch this node's properties (and child names) once. Later calls return the same promise,
+until it rejects: a call after a failed fetch fetches again.
 Pushes keep the cells current afterwards as long as an ancestor is watched.
 
 #### Parameters
@@ -527,6 +529,38 @@ Fetch again, ignoring the once-only cache of [load](Node.md#load).
 
 ***
 
+### setBypassed()
+
+```ts
+setBypassed(bypassed, contextType): Promise<void>;
+```
+
+Bypass (true) or restore (false) the plugin in this slot, whatever kind it is: through
+IN/OUT ([setIn](#setin)) where it has a bypass control, and otherwise by powering it off and
+on ([setPower](#setpower)), as LUNA's "Disable All" does. Either way it is one undo step that
+follows the channel's mix group. Reads the slot first, so it is safe right after
+[setPlugin](#setplugin). An empty slot rejects with `empty_slot`; inside a batch transaction it
+rejects with `unavailable`, since the slot cannot be read there (fact 74).
+
+#### Parameters
+
+| Parameter | Type | Default value |
+| ------ | ------ | ------ |
+| `bypassed` | `boolean` | `undefined` |
+| `contextType` | `string` | `'main'` |
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Example
+
+```ts
+bypassButton.onclick = () => slot.setBypassed(slot.bypassed.value !== true);
+```
+
+***
+
 ### setIn()
 
 ```ts
@@ -534,6 +568,12 @@ setIn(on, contextType): Promise<unknown>;
 ```
 
 Set IN (true) or bypass (false) through the engine's undoable, group-aware path.
+
+Rejects with `Luna.Unsupported` when the slot's plugin has no bypass control
+([bypassControl](#bypasscontrol) empty, as on Apple AUs): LUNA would answer success and change
+nothing (fact 255). Use [setBypassed](#setbypassed) to bypass any plugin. An empty slot rejects
+with `empty_slot`. Inside a batch [Session.transaction](Session.md#transaction) the slot is not checked, as
+LUNA holds its pushes until the commit (fact 74).
 
 #### Parameters
 
@@ -546,6 +586,12 @@ Set IN (true) or bypass (false) through the engine's undoable, group-aware path.
 
 `Promise`\<`unknown`\>
 
+#### Example
+
+```ts
+if (slot.bypassControl.value) await slot.setIn(false);
+```
+
 ***
 
 ### setPlugin()
@@ -557,8 +603,16 @@ setPlugin(pluginId, options): Promise<unknown>;
 Load a plugin into this slot (replacing any current one) and resolve once it has
 loaded. `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
 slot is the proof: an unknown or unusable plugin rejects with the slot's
-`plugin_error` as the code (for example `mixer.missing_plug-in`). Pass `wait: false`
-to resolve on the reply alone.
+`plugin_error` as the code (for example `mixer.missing_plug-in`, or
+`mixer.audio_unit_channel_format_mismatch` for a stereo-only plugin on a mono track), and
+the slot is cleared again, so it is left empty rather than holding a plugin that did not
+load. The outcome waited for is this load's own: a slot that held another plugin, or an
+earlier failure, does not decide it (fact 265). Pass `wait: false` to resolve on the reply
+alone; the slot is then not checked or cleared.
+
+The plugin's name from `luna.plugins` is stored with the slot, as LUNA's own loads store it
+(`pluginName` overrides it). The `instrument` slot takes only instruments: any other
+plugin LUNA lists rejects with `invalid_slot` before anything is sent.
 
 Inside a batch [Session.transaction](Session.md#transaction) it resolves on the reply: LUNA holds the slot's
 pushes until the commit (fact 74), so waiting there could only time out. Wait after the
@@ -587,6 +641,15 @@ await slot.setPlugin('com.uaudio.uadx.1176');
 slot.loaded.value; // true
 const preset = await luna.presets.find('uaudio_qi', '4-Band EQ');
 await slot.setPlugin('uaudio_qi', { presetName: preset?.name, presetUid: preset?.uid });
+```
+
+```ts
+// Fall back to another plugin when the first cannot load here.
+try {
+  await slot.setPlugin('com.appl.au.aufx_mrev');
+} catch (err) {
+  await slot.setPlugin('com.appl.au.aufx_rvb2');
+}
 ```
 
 ```ts

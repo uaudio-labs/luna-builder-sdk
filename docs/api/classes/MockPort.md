@@ -184,7 +184,7 @@ sent beside the write as query parameters, for a write the engine qualifies by t
 subscribe(
    path, 
    handler, 
-   _options?): Unsubscribe;
+   options?): Unsubscribe;
 ```
 
 Receive pushes at or below `path`. Several handlers on one path share one wire subscription;
@@ -196,7 +196,7 @@ the wire `unsubscribe` is sent when the last handler is removed.
 | ------ | ------ |
 | `path` | `string` |
 | `handler` | [`EventHandler`](../type-aliases/EventHandler.md) |
-| `_options?` | [`SubscribeOptions`](../interfaces/SubscribeOptions.md) |
+| `options?` | [`SubscribeOptions`](../interfaces/SubscribeOptions.md) |
 
 #### Returns
 

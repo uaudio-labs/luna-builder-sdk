@@ -11,13 +11,13 @@ function parseControlType(value):
   | "enabled"
   | "record_mute"
   | "parameter"
+  | "solo_safe"
   | "mute"
   | "pan_left"
   | "pan_right"
   | "pan"
   | "solo"
   | "pre_fader"
-  | "solo_safe"
   | "audio_source"
   | "input_trim_invert_left"
   | "input_trim_invert_right"
@@ -57,13 +57,13 @@ A `control_type` value as one of [CONTROL\_TYPES](../variables/CONTROL_TYPES.md)
   \| `"enabled"`
   \| `"record_mute"`
   \| `"parameter"`
+  \| `"solo_safe"`
   \| `"mute"`
   \| `"pan_left"`
   \| `"pan_right"`
   \| `"pan"`
   \| `"solo"`
   \| `"pre_fader"`
-  \| `"solo_safe"`
   \| `"audio_source"`
   \| `"input_trim_invert_left"`
   \| `"input_trim_invert_right"`

@@ -162,6 +162,67 @@ describe('clip gain (fact 228)', () => {
     await engine.settled();
     await luna.settled();
     expect(gain.value.value).toBe(-3);
+    // Setting the clip's gain clears its gain line, so the static value is what plays.
+    expect(gain.automation.breakpoints).toEqual([]);
+    // Writing the gain it already has still clears a line drawn since.
+    await gain.automation.insert([{ tick: 0, value: 0 }, { tick: 8 * B, value: -144 }]);
+    await clip.gain.set(-3);
+    await engine.settled();
+    await luna.settled();
+    expect(gain.automation.breakpoints).toEqual([]);
+    await luna.close();
+  });
+
+  it('clamps a clip gain write to -144..48 dB and refuses a non-number', async () => {
+    const { engine, luna, insert } = await clips();
+    const clip = await insert(8);
+    await clip.controls.load();
+    await clip.gainControl.load();
+    await clip.gain.set(100);
+    await engine.settled();
+    await luna.settled();
+    expect(clip.gain.value).toBe(48);
+    expect(clip.gainControl.value.value).toBe(48);
+    await clip.gain.set(-200);
+    await engine.settled();
+    await luna.settled();
+    expect(clip.gainControl.value.value).toBe(-144);
+    await expect(clip.gain.set(Number.NaN)).rejects.toMatchObject({ code: 'out_of_range' });
+    await luna.close();
+  });
+
+  it("sends LUNA's Clip Gain over the clip's range and puts the selection back", async () => {
+    const { engine, luna, session, playlist, insert } = await clips();
+    const clip = await insert(8);
+    await session.context.select({ focus: 'tracks', startTick: 3 * B, stopTick: 5 * B, trackUids: ['Keys'] });
+    const before = JSON.stringify(session.context.snapshot());
+    await clip.gain.set(-6);
+    const sent = engine.requests.find((r) => r.verb === 'post' && r.path.endsWith('/contexts/main/commands/separate_and_edit_clips'));
+    expect(sent?.data).toMatchObject({ context_type: 0, property: 'gain' });
+    // A whole number goes as a float literal: LUNA reads a bare -6 as 0.
+    expect((sent?.data as { value: unknown }).value).toBeInstanceOf(Luna.FloatLiteral);
+    expect(Number((sent?.data as { value: { value: number } }).value.value)).toBe(-6);
+    expect(engine.value(`${playlist.path}/clips/${clip.id}/controls/gain`, 'value')).toBe(-6);
+    await luna.settled();
+    expect(JSON.stringify(session.context.snapshot())).toBe(before);
+    await luna.close();
+  });
+
+  it('refuses a clip that another clip overlaps, which Clip Gain would split', async () => {
+    const { luna, insert } = await clips();
+    const clip = await insert(8);
+    await insert(4);
+    await expect(clip.gain.set(-6)).rejects.toMatchObject({ code: 'unavailable' });
+    await luna.close();
+  });
+
+  it("leaves the gain control alone on a raw write of the clip's gain field, as LUNA does", async () => {
+    const { engine, luna, playlist, insert } = await clips();
+    const clip = await insert(8);
+    await luna.raw.set(`${clip.path}/gain`, 6);
+    await engine.settled();
+    expect(engine.value(clip.path, 'gain')).toBe(6);
+    expect(engine.value(`${playlist.path}/clips/${clip.id}/controls/gain`, 'value')).toBe(0);
     await luna.close();
   });
 });

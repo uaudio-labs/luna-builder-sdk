@@ -32,6 +32,14 @@ export type { WasmPortOptions } from './wire/wasm-port';
 export { WasmEngine, bootWasmEngine } from './engine/loader';
 /** @hidden */
 export type { WasmState, BootOptions, AudioHealth, WasmModule, WasmHooks, ModuleFactory } from './engine/loader';
+/** @hidden */
+export { SESSION_ZIP_EXCLUDE, SESSION_ZIP_MAX_BYTES } from './engine/session-zip';
+/** @hidden */
+export type { ZipSessionOptions, SessionZip, WasmDownload } from './engine/session-zip';
+/** @hidden */
+export { EngineOutput, devToolsRequested, DEVTOOLS_FILE } from './client/devtools';
+/** @hidden */
+export type { EngineOutputLine, DevToolsHost } from './client/devtools';
 export type { MockNodeSpec, CommandHandler, MockMidiRow, MockMidiSent, MockEngineOptions, MockJobPlan } from './wire/mock-port';
 export { expandMulti } from './wire/multi';
 export { encodeRequest, decodeMessage, encodePayload, float, FloatLiteral } from './wire/codec';

@@ -191,3 +191,46 @@ describe('Luna.MidiClip', () => {
     expect(midi.events.items.map((e) => e.rowid)).toEqual([1]);
   });
 });
+
+describe('clip.midi.ready() after a failure', () => {
+  it('reads again on the next call, without leaving the failed attempt listening', async () => {
+    const engine = new Luna.MockEngine();
+    engine.addSession('abc', { tracks: ['Keys'], name: 'Demo' });
+    await engine.settled();
+    const luna = await Luna.connect({ port_: engine.port() });
+    const session = await luna.session();
+    engine.addMidiClip('abc', 'Keys', { startTick: 0, stopTick: 4 * BEAT });
+    await engine.settled();
+    const playlist = session.playlistFor(session.tracks.byId('Keys')!)!;
+    await playlist.clips.load();
+    const clip = playlist.clips.items[0]!;
+    engine.midiEdit(clip.path, 'added', [{ rowid: 1, tick: 0, status: NOTE_ON, data1: 60, data2: 100 }]);
+    await engine.settled();
+
+    // Count the event taps each attempt opens and closes.
+    const store = luna.store as unknown as { onEvent: (listener: (event: unknown) => void) => () => void };
+    const onEvent = store.onEvent.bind(store);
+    let open = 0;
+    store.onEvent = (listener) => {
+      open++;
+      const off = onEvent(listener);
+      return () => {
+        open--;
+        off();
+      };
+    };
+    engine.fail(`${clip.path}/midi/table`, 'timeout');
+    await expect(clip.midi.ready()).rejects.toMatchObject({ code: 'timeout' });
+    expect(open).toBe(0); // the failed attempt's tap is closed
+    await clip.midi.ready();
+    expect(open).toBe(1);
+    expect(clip.midi.events.items.map((e) => e.rowid)).toEqual([1]);
+
+    // And edits still follow.
+    engine.midiEdit(clip.path, 'added', [{ rowid: 2, tick: BEAT, status: NOTE_ON, data1: 64, data2: 100 }]);
+    await engine.settled();
+    await luna.settled();
+    expect(clip.midi.events.items.map((e) => e.rowid)).toEqual([1, 2]);
+    await luna.close();
+  });
+});

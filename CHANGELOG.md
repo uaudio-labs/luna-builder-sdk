@@ -2,6 +2,344 @@
 
 Versions of `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries.
 
+## 3.1.3 Beta 3
+
+Measured against a LUNA 3.1.3 development build (macOS), 2026-12-15.
+
+Added
+- `session.undoHistory`, the session's undo history as a Collection of `Luna.UndoEntry`
+  (`rowid`, `name`, and `state`: `'done'`, `'current'` or `'redo'`), origin first, following
+  LUNA's pushes (fact 281). It lists entries from every client, and LUNA keeps the newest 64.
+  Not loaded with the session: `await session.undoHistory.load()`. Also `Luna.UNDO_ORIGIN_UID`
+  and `entry.isOrigin`. (GitHub issue #47.)
+- `session.undoTo(uid)` undoes or redoes to any entry of the history in one `undo` or `redo`
+  command, resolving once `undoUid` is that entry and LUNA has pushed what changed; it rejects
+  with `not_found` for an unknown uid and `undo_stopped` when LUNA ends elsewhere. (#47.)
+- `bindings.on(prop, fn, { now: true })` also runs `fn` once at once, so a label or button
+  paints without a separate first call. (#56.)
+- `session.clickTrack` and `session.countInTrack`, LUNA's system click and count-in tracks,
+  beside `session.master`. (#56.)
+- `Luna.MockEngine`: `engine.selectTrack(sessionUid, trackUid)` does what clicking a track in
+  LUNA does, selecting it and making it `session.focusedChannel`. `context.select({ trackUids })`
+  selects without focusing, in LUNA too (fact 282). Documented in QUICKSTART section 14. (#49.)
+- `Luna.MockEngine`: `engine.addUndoEntry(sessionUid, name)` records a named undo entry, for
+  testing an undo history without driving edits. (#47.)
+
+Changed (breaking)
+- `Luna.MockEngine` models LUNA's undo history (fact 281): `/sessions/<uid>/undo_queues` with
+  its origin and named entries (`Volume Change` for a gain write); `undo`/`redo` honour `count`,
+  pushing `undo_uid` once per step, and answer the uid of the entry they ended on (it answered
+  the entry undone); a redone entry keeps its uid (it got a new one); a new action removes the
+  entries left to redo; the newest 64 entries are kept. Fact 251 said LUNA gave a redone entry
+  a new uid; it keeps it. (#47.)
+
+Changed
+- `ua-builder install` on Windows updates its own earlier copy (a folder whose manifest shares an
+  id with the Add On) without `--force`; `--force` is now only for replacing a folder that holds
+  another Add On. `ua-builder new` says that `install` copies on Windows and links elsewhere.
+  (#51.)
+- The manifest's `engines` field is gone from the templates, the examples and the manifest
+  reference. Neither LUNA nor `ua-builder` ever read it, so an Add On can delete it, and one
+  that keeps it behaves the same.
+
+Fixed
+- `ua-builder new` on Windows wrote the SDK's path into `package.json` with raw backslashes
+  when the Add On was on another drive than the SDK, which is invalid JSON; it now writes
+  forward slashes. (#42.)
+- `ua-builder probe` could fail with `EBUSY` reading Chrome's `DevToolsActivePort` on Windows
+  when run several times in a row; it now retries. (#50.)
+- The `session.focusedChannel` example called `channel.mute.set()`, which does not exist; it
+  uses `channel.mute.toggle()` (or `channel.mute.real.set(true)` for an explicit state). (#54,
+  #50.)
+
+## 3.1.3 Beta 2
+
+Measured against LUNA 3.1.3.4715 (Release, macOS), 2026-12-10.
+
+Added
+- `timeline.gridTicks(startTick, stopTick, grid, modifier?)` lists LUNA's grid lines in a range
+  for any grid size and modifier `context.grid` and `context.gridModifier` can hold (fact 273):
+  the cut points to slice a range at a bar, beat or note value. Lines start again at every
+  bar as in LUNA, so a dotted grid's last step is cut short at the bar line and `'beat'`
+  follows the time signature. `'ruler'` follows LUNA's zoom and throws `out_of_range`.
+- `seg.copyRange(startTick, stopTick, { toTick, trackUid? | playlistUid? })` copies part of a
+  compiled segment to a new clip, on its own lane or another track's: the same audio at the
+  same places, with the clip's gain and time stretch but no fades, in one undo step (fact
+  275). It replaces working out source nanoseconds by hand. LUNA's own copy misplaces warp
+  markers, so the copy's markers are set again from the clip's. Type `Luna.CopyRangeOptions`.
+- `session.bounceRange({ track, startTick, stopTick, name? })` renders a range of one track or
+  bus to a new audio source in the session, the range's length, and resolves to its
+  `AudioSource` once the render is done and the workspace lists it (fact 274). No track or clip
+  is made: pass the source's `id` to `insertClip()`. Type `Luna.BounceRangeOptions`.
+- `context.gridModifier` (`'normal'`, `'dotted'`, `'triplet'` or `'swing'`), and the types
+  `Luna.GridValue` and `Luna.GridModifier`. `Luna.MockEngine` refuses a grid or grid modifier
+  LUNA does not know with `uasrv.invalid_value`, as LUNA does.
+
+Changed
+- `luna.sessions` reads like any other list: `luna.sessions.items` is the array of open
+  sessions (as `session.tracks.items` is), and `byId()`, `member()`, `onChange()`,
+  `onAnyChange()` and `membersReady()` are on `luna.sessions` itself, which is a `Luna.List`.
+  `luna.sessions.items` was the sessions' Collection, so its array was
+  `luna.sessions.items.items`. Code written that way keeps working: the array still carries
+  the Collection's methods (`items`, `value`, `byId`, `member`, `onChange`, `onAnyChange`,
+  `load`, `reload`, `watch`, `membersReady`), deprecated. The templates and examples use the
+  new form. New: `luna.sessions.reloadList()` and the types `Luna.SessionItems` and
+  `Luna.LegacySessionItems`.
+
+Changed (breaking)
+- `Luna.MockEngine`'s `insert_clip` with `clip_uid` copies the clip's plain fades and warp
+  markers as LUNA does, the markers moved as LUNA moves them (fact 275). A test that copied a
+  clip with fades or markers and expected none on the copy sees them.
+- `Luna.MockEngine` files a bounce made with `add_to_session` as LUNA does (fact 274): when
+  `finishRender()` completes it, one source per channel appears in the session's workspace
+  audio folder, named after the render and as long as the selection. A test that counted
+  sources after a bounce sees them.
+- `Luna.MockEngine` ends a recorded take where the pass ended (the time held at the session's
+  tempo), cut at `loop_stop` as LUNA does (fact 271), instead of always 4 beats past the punch.
+  A test that checked a take's length against 4 beats should check it against the time held.
+- `Luna.MockEngine` writes and pushes `play_start` after every stop, as LUNA does (fact 272):
+  with `/preferences` `play_from_stop_location` on, to where playback stopped. The new option
+  `stopSettleMs` (default 0) delays it, as LUNA does by 100-200 ms.
+- `Luna.MockEngine` reports a new standalone package's workspace row with `sessionType` 7
+  (`standalone`), and 0 (`default`) once the package is opened again, as LUNA 3.1.3 does
+  (fact 237); earlier LUNA builds report 0 from the start. A test that found its own
+  session's row by `sessionType: 0` should find it by `uid`.
+
+Deprecated
+- The Collection methods on `luna.sessions.items` (`luna.sessions.items.items`,
+  `luna.sessions.items.onChange()` and the rest): use `luna.sessions.items` and
+  `luna.sessions.onChange()`.
+- `Luna.RECORD_LOOP_MARGIN_TICKS` is no longer used by `session.record()` (see Fixed) and will
+  be removed.
+
+Fixed
+- `context.selectionNotes` reads LUNA's cleared selection (the string `"null"`, fact 246) as
+  `null`, like the other selection props; it handed the string to the page before.
+- `session.record()` kept only about 4 beats of a take (2 s at 120 BPM) when the punch was
+  outside the loop marks: LUNA stops capturing at `loop_stop`, looping on or not (fact 271),
+  and `record()` moved `loop_stop` to only one bar past the punch. It now widens `loop_stop`
+  past the longest take the pass can make (`seconds`, capped by `maxSeconds`, at the session's
+  tempo, plus 10 s), also when the punch is inside the marks but they end too soon, and puts
+  the marks back once the transport has stopped. The `maxSeconds` documentation now says what
+  it always did: it caps a pass given `seconds` too.
+- `transport.stop()` resolves once LUNA has finished stopping. With "play from stop location"
+  on, LUNA moves the play start to the stop point 100-200 ms after the stop (fact 272), so a
+  `playStart.set()` or `play()` straight after `stop()` started from the wrong place. It waits
+  for LUNA's write (at most a second), and not at all when the preference is off or LUNA does
+  not list it, or when the transport was not playing. `transport.toggle()`, and so the Space
+  shortcut, and the end of a `session.record()` pass stop the same way.
+- `session.ready()`, and so `luna.session()`, tried again after a failure instead of
+  rejecting with the first error for good. One timeout while LUNA loaded a large session left
+  an Add On unable to open it until its page was reloaded. The same holds for
+  `luna.sessions.ready()`, `load()` on every node and collection, `session.musical.ready()`
+  and `clip.midi.ready()`.
+
+Docs
+- Release notes: LUNA 3.1.3 unloads a closed `"window"`, `"browser"` or `"editor"` Add On
+  unless its manifest says `"unload_on_close": false` or `"run_hidden": true` (it kept the page
+  loaded before), and how to keep one running.
+- New `docs/CAPABILITIES.md`: what an Add On can and cannot do, where it shows, and how to react
+  to LUNA, with a worked example. Linked from the README and `docs/llms.txt`.
+
+## 3.1.3 Beta 1
+
+Changed (breaking)
+- `Effect.setPlugin()` and `channel.insert()` clear the slot again when the plugin does not load,
+  then reject with its error as before, so a failed load no longer leaves the plugin's id in the
+  slot (for example a stereo-only plugin on a mono track, `mixer.audio_unit_channel_format_mismatch`,
+  fact 265). With `wait: false` the slot is neither checked nor cleared.
+- `setPlugin()` into the `instrument` slot rejects with `invalid_slot`, sending nothing, for a
+  plugin LUNA lists that is not an instrument. LUNA loaded an effect there and left the track
+  with no instrument (fact 265).
+- `Luna.MockEngine` reports a plugin load after the `set_inserts` reply, keeps a slot's
+  `plugin_name`, and fails a plugin whose formats leave out the channel's with
+  `mixer.audio_unit_channel_format_mismatch`, as LUNA does (fact 265). A test that
+  loads with `wait: false` and reads the slot's instance or error should `await engine.settled()`
+  first.
+- `"page"` is a target of its own, no longer a synonym for `"app"` (fact 261). Both fill
+  LUNA's window, and LUNA shows them the same way, but an `"app"` stands on its own (its own
+  sessions, no Timeline or Mixer needed) and is what LUNA's dashboard lists with the
+  apps, while a `"page"` is one more LUNA page that relies on the rest of LUNA. A manifest that
+  wrote `"page"` now reads as a page: write `"app"` if the Add On stands on its own.
+  `entryTargets()` returns `["page"]` for it, `Luna.AddOnTarget` and `Luna.addOnTarget()`
+  include `'page'`.
+- `Luna.MockEngine` runs a transport clock (fact 260): while a session plays, `location` moves
+  on from the play start at the session's tempo, pushed every 100 ms, wraps at the loop end
+  while looping, and goes back to the play start on stop. A test that sets `playing` and then
+  counts pushes, or that drives `location` itself and checks the exact value, should pass
+  `new Luna.MockEngine({ clock: false })`. Under `vi.useFakeTimers()` the clock moves only as
+  the test advances time.
+- `Effect.setIn()` reads the slot first and rejects with `Luna.Unsupported` when its plugin has
+  no bypass control (`bypassControl` empty, as Apple AUs such as AUDelay report it): LUNA
+  answers `set_inserts_in_out` for such a slot with success and changes nothing (fact 255). An
+  empty slot rejects with code `empty_slot`. Inside a batch transaction it sends as before,
+  unchecked. Code that bypassed every slot with `setIn` should use `setBypassed`. GitHub
+  issue #36.
+- `session.insertClip()` rejects an audio or video clip without a source span with
+  `out_of_range`, sending nothing, inside a batch transaction too (fact 264). LUNA stored a
+  missing `source_start`/`source_stop` as 0, so the clip played but never drew a waveform.
+  Give `sourceStopNs` (nanoseconds into the source; `source.length.value` for the whole file);
+  `sourceStartNs` defaults to 0 and is now sent. `sourceStopNs` must be after `sourceStartNs`,
+  and `sourceStartNs` 0 or more. A `copyOf` copy takes the copied clip's span as before, so a
+  copy of a clip made in the same batch, whose span is not known yet, needs one given. MIDI
+  clips and calls with no `sourceUid` (which LUNA refuses itself, fact 112) are unchanged.
+  `Luna.MockEngine` gives an imported file it cannot read a length from a stand-in length of
+  1 s (was 0). Before:
+  `insertClip({ trackUid, sourceUid: source.id, startTick, stopTick })`; after:
+  `insertClip({ trackUid, sourceUid: source.id, startTick, stopTick, sourceStopNs: source.length.value })`.
+  HBH-36176.
+
+Changed
+- `addOn.show()` resolves to the `Luna.AddOnInstance` LUNA opened, or to the one already showing
+  the Add On, and to `undefined` when the call closed its window (a window toggles) or nothing
+  shows it. LUNA answers `show_add_on` before it shows the page, so `show()` waits for the
+  instance list to move, up to `{ timeoutMs }` (default 2000 ms, also the wait when nothing
+  changes). It resolved to LUNA's bare reply before (fact 270).
+- `luna.gui.addOns.watch()` is recursive by default, so each Add On's `instances` loads with it
+  and follows the pages LUNA opens and closes. Before, `instances.items` stayed empty until
+  `instances.load()`, and did not follow (fact 270). Pass `{ recursive: false }` for the old watch.
+- `Luna.MockEngine` answers `/gui/show_add_on` as LUNA does: it rejects an unknown id with
+  `uasrv.invalid_value`, then opens an instance, or closes a window Add On's open one.
+- `channel.loadStrip()` also loads the strip-level `channel.controls` (solo, solo safe, trims),
+  so the fader, pan, mute and solo are readable after one call; `track.controls.load()` beside
+  it is no longer needed. It still leaves inserts and sends out: load `channel.effects` and
+  `channel.outputs` for a strip that shows them. GitHub issue #46.
+- `Track.duplicate()` takes `Luna.DuplicateOptions` (the same fields as before).
+- LUNA 3.1.3 is built to rewrite the chord labels its MIDI chord detector stored in older sessions
+  (`KEY OF C: C (I)`) as plain chord symbols (`C`) when it opens them, so an Add On reading
+  `chord.name` there sees the symbol (fact 263). Nothing changes in the SDK.
+- `session.ready()` no longer brings every meter in the session to the page (fact 262). It
+  subscribed to the whole session, so LUNA sent each page every track's meter levels many
+  times a second, shown or not. With a LUNA that supports it, it now leaves `meters` out of
+  that subscription, and each `Luna.Meter` subscribes itself while it is used: while it has a
+  listener, on the meter or on its `level`, `peak` or `clip`, and for
+  `Luna.Meter.READ_LEASE_MS` (2 s) after one of those values is read, so a frame loop that
+  reads `meter.level.value` keeps its meter current. Pages need no change; the first read
+  after a pause returns the last value until the next push. Older LUNA ignores the option and
+  sends everything, as before. GitHub issue #15.
+- Manifest `targets` may list `"app"` and `"page"`: `"targets": ["app"]` makes an app Add On,
+  the same as `"target": "app"` (and likewise for `"page"`), and any other host listed with it is
+  ignored, with a warning from `ua-builder`. When both are named, `target` decides if it names
+  one, else the first listed. `ua-builder install` and `pack` used to reject them. Needs a LUNA
+  with the change: LUNA 3.1.2 and earlier ignore `"app"` and `"page"` in `targets` and treat the
+  Add On as a window, which they do not list at all without `width` and `height`. Keep
+  `"target": "app"` (or `"page"`) for them; `ua-builder` warns when `targets` lists one that
+  `target` does not name.
+
+Added
+- `channel.solo` on every `Luna.Channel`, buses included, not only tracks: every track and bus,
+  the master and the cue buses too, has a strip-level solo control (fact 268). GitHub issue #46.
+- `channel.soloSafe`: the channel's solo safe control, or `undefined` where it has none (video
+  and MIDI matrix tracks), once its controls are loaded (fact 268).
+- `bus.rename()` marks a bus's name as the user's, as `track.rename()` does, so a track preset
+  loaded on the bus keeps it; `bus.nameModified` reads the mark. A bus ignores the request
+  parameter a track's rename uses, so the SDK writes the mark itself (fact 269).
+- `bus.duplicate()` copies an aux bus (or folder) and resolves to the new `Luna.Bus`; it rejects
+  with `invalid_value` for the master, which LUNA does not copy (fact 269).
+- `Luna.Channel` declares `rename()`, `duplicate()`, `loadPreset()`, `delete()`, `presetUid`,
+  `presetName` and `nameModified`, so code that handles tracks and buses alike calls them
+  without telling the two apart.
+- `luna.storage.context(name)` (`Luna.GlobalStorage`, `Luna.GlobalStorageContext`): global
+  storage, small JSON values kept on this computer across sessions, launches and updates of
+  the Add On, with `get(key)`, `set(key, value)` and `remove(key)`. Web storage
+  (`localStorage`, IndexedDB) belongs to one install and need not survive an update; these values
+  are kept by name in LUNA's preferences and survive an update, a reinstall and a removal
+  (fact 267). Use them for presets, settings and mappings. Contexts are shared and
+  unprotected, as before: keep what other Add Ons must not read in web storage or
+  `luna.secrets`. docs/MANIFEST.md, "Keeping data across updates", compares the stores.
+- `chord.structure` and `Luna.ChordStructure`: the chord LUNA 3.1.3 stores next to each Chord
+  ruler name (fact 263). It is LUNA's own reading of the name: `{ kind: 'chord', root, bass,
+  intervals, rootFifths?, bassFifths? }` with pitch classes and semitones, `{ kind: 'no_chord' }`
+  for `N.C.`, or `{ kind: 'label' }` for text such as `Verse riff` or `Chorus`. A `Prop`: it
+  follows renames and undo. `undefined` on LUNA before 3.1.3, and for a chord an older LUNA
+  renamed since; `chord.parsed` still works on every LUNA. Nothing else changed: chords are
+  read and written by name as before, and Add Ons that use them need no change.
+- `Luna.MockEngine` stores each chord's `chord` as LUNA 3.1.3 does, for common chord qualities
+  (fact 263); `new Luna.MockEngine({ chordStructure: false })` models an older LUNA.
+- `SubscribeOptions.excludedNames` and `Store.watch({ excludedNames })`: a recursive
+  subscription that leaves out changes below nodes of those names, such as `['meters']`
+  (fact 262). Older LUNA ignores it.
+- A `"page"` Add On always goes with the open session, as an app does (fact 261): the session
+  reopens on it, closing the session closes it, and it is disabled with no session open.
+  `show_with_session` does not apply to it; `ua-builder` warns when a page sets it.
+- `ua-builder new --target page` scaffolds a page, leaving out the window fields, and says it
+  goes with the session. The `create-add-on` skill offers `app` and `page` with what separates
+  them.
+- `Effect.bypassed`: whether the plugin is bypassed, from IN/OUT where it has a bypass control
+  and from `pluginPower` where it has none; `undefined` for an empty slot. `Effect.setBypassed(on)`
+  writes it through `set_inserts_in_out` or `set_inserts_power` (one undo step, mix-grouped,
+  as LUNA's "Disable All"). GitHub issue #36.
+- `Control.displayOrValue`: `display`, or `real` as text where the engine leaves `display`
+  empty, as reported for Apple AU parameters (fact 256). GitHub issue #36.
+- `ua-builder <command> --help` and `-h` print that command's usage and exit 0 without running
+  it; before, `ua-builder pack --help` packed the Add On. `ua-builder help <command>` prints the
+  same. GitHub issue #37.
+- `ua-builder pack` makes a missing `icon`, picturing what the Add On does from its name,
+  description and categories, writes it as `icon.png` (`icon-<id>.png` in the `add_ons` shape)
+  and names it in `manifest.json`; an `icon` naming a missing `.png` is made at that path. It
+  warns about an icon that is not a square PNG of at least 256 px, and refuses an `icon` path
+  outside the Add On folder. GitHub issue #40.
+- `ua-builder probe --width <px> --height <px>` sets the viewport size before the page loads,
+  so a narrow browser-panel layout can be checked with `--expr` or `--screenshot`; one given
+  alone keeps Chrome's default for the other. `--screenshot <file> --full-page` captures the
+  document's whole scroll height instead of only the viewport. Before, either check needed
+  hand-driven headless Chrome and an iframe.
+
+Deprecated
+- `luna.preferences.context(name)` and `Luna.PreferenceContext`: use `luna.storage.context(name)`.
+  Both read and write the same values, so an Add On can switch with no migration. The old
+  name keeps working, and now initialises its keys again after the connection to LUNA is
+  restored, so a write after LUNA restarts is not dropped.
+
+Fixed
+- `luna.sessions.current()` called before `luna.sessions.ready()` has resolved warns once,
+  through `connect()`'s `log` (the console by default): it reads `undefined` then even with a session open, which a script could take for "no
+  session open". Call `await luna.sessions.ready()` first, or use `await luna.session()`.
+- `Effect.setPlugin()` waits for its own load (fact 265). After a failed load it rejected the
+  next plugin with the old error, although LUNA had loaded it, and over a loaded plugin it
+  resolved for a plugin that then failed. It now waits for the outcome LUNA's mixer reports for
+  this load: a new instance, or the error it pushes on every attempt.
+- `slot.pluginName` holds the plugin's name after `setPlugin()`, instruments included:
+  `setPlugin()` sends the name from `luna.plugins` unless `pluginName` is given, as LUNA's own
+  loads do. It was `null` for every plugin the SDK loaded (fact 265).
+- `clip.gain.set(dB)` changes what plays (fact 228). It wrote the clip's own `gain` field, which
+  playback never reads, so the value read back but the audio did not change. It now sends LUNA's
+  Clip Gain, the command LUNA's GUI sends (`separate_and_edit_clips`), over the clip's exact
+  range, puts the user's selection back, and resolves once LUNA reports the new gain. As in LUNA
+  the value is clamped to -144..48 dB, the clip's gain line is cleared, and it is one undo step.
+  It rejects with `unavailable` for a clip that another clip overlaps on its playlist, which
+  LUNA would split or change, and with `out_of_range` for a non-finite value. Works on every
+  LUNA the SDK supports. `Luna.MockEngine` models the command; a raw `set` of the field no
+  longer changes the mock's gain control. Fact 228 said it did.
+- `session.ready()` no longer reads the whole session in one recursive read. LUNA builds a
+  read's reply on its main thread, so on a session with tens of thousands of clips one read
+  froze LUNA for seconds (about 0.15 ms per clip). It now reads the session node, then each
+  folder, with playlists, tracks and buses one member at a time, at most four reads in flight.
+  The store holds the same as before when it resolves, and the subscription still covers the
+  whole session. A failed read fails `ready()` and drops the subscription, as before.
+- `Luna.MockEngine` gives clips uids unique across the session, as LUNA does: MIDI clips made by
+  `createNotes` or `engine.addMidiClip` and recorded takes were numbered per track (`midi1` on
+  every track), so `trim`, `addMidi` and `delete` on one track's clip reached another's and
+  timed out. `delete_clip` now removes only the clip it names.
+- `Luna.MockEngine` instrument tracks have `midi_0` and `instrument` slots and no record FX, as
+  in LUNA (fact 259); before they had an audio track's slots, so no instrument could be loaded.
+- `Luna.MockEngine` reads an uploaded WAV file's sample rate, channel count and length
+  (`session.uploadFile`); before every upload reported length 0 at 48 kHz. Other files keep
+  those stand-in values.
+
+Docs
+- `Session.insertClip` inside a batch `transaction()`, on a track made in that same batch, asks
+  LUNA for the clip's playlist. On LUNA 3.1.2 and earlier that can hang LUNA until it is force
+  quit, and the abort never answers either. Make the tracks before the batch, or pass
+  `playlistUid`. Later LUNA answers that request at once inside a batch, without
+  `compiled_clips`, and the mock engine does the same (fact 258).
+- Printing from an Add On page (fact 254): LUNA after 3.1.2 prints on the paper and margins
+  the page's `@page` asks for. WebKit cuts printed pages at whole CSS pixels, so a page box
+  exactly the paper's height (`height: 297mm` on A4) spills onto a blank sheet: make it a
+  pixel shorter (`calc(297mm - 1px)`). GitHub issue #20.
+- The SDK README, the plugin README and the `create-add-on` skill point at the `ua-ui-kit`
+  plugin (the public `uaudio-labs/luna-ui-kit` marketplace) for giving an Add On the LUNA look.
+
 ## 3.1.2 Update 2
 
 Changed (breaking)

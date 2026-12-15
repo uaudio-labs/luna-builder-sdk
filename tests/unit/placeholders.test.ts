@@ -18,7 +18,7 @@ describe('placeholder values', () => {
 
     // Another client clears it: LUNA stores and pushes the string.
     const other = await connect({ port_: engine.port() });
-    for (const p of ['selection_start', 'selection_stop', 'selection_tracks', 'selection_playlists']) await other.raw.set(`${ctx.path}/${p}`, null);
+    for (const p of ['selection_start', 'selection_stop', 'selection_tracks', 'selection_playlists', 'selection_notes']) await other.raw.set(`${ctx.path}/${p}`, null);
     await engine.settled();
     await luna.settled();
     expect(engine.value(ctx.path, 'selection_tracks')).toBe('null');
@@ -26,6 +26,8 @@ describe('placeholder values', () => {
     expect(ctx.selectionStop.value).toBeNull();
     expect(ctx.selectionTracks.value).toBeNull();
     expect(ctx.selectionPlaylists.value).toBeNull();
+    expect(engine.value(ctx.path, 'selection_notes')).toBe('null');
+    expect(ctx.selectionNotes.value).toBeNull();
 
     let told = 0;
     const stop = ctx.selectionTracks.onChange(() => told++);

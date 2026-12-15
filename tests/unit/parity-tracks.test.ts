@@ -70,6 +70,31 @@ describe('Track.rename (fact 165)', () => {
   });
 });
 
+describe('Bus.rename (fact 269)', () => {
+  it('writes the mark itself, so a track preset loaded on the bus keeps the name', async () => {
+    const { engine, session } = await connected();
+    engine.addTrackPreset('Reverb Bus', { uid: 'tp_bus', trackType: 'bus' });
+    const fx = await session.newBus({ name: 'FX' });
+    await fx.rename('Drum Bus');
+    await engine.settled();
+    const sets = engine.requests.filter((r) => r.verb === 'set').map((r) => r.path);
+    expect(sets).toEqual([`/sessions/abc/buses/${fx.id}/name?name_modified=true`, `/sessions/abc/buses/${fx.id}/name_modified`]);
+    expect([fx.name.value, fx.nameModified.value]).toEqual(['Drum Bus', true]);
+    await fx.loadPreset('tp_bus');
+    await engine.settled();
+    expect([fx.name.value, fx.presetName.value]).toEqual(['Drum Bus', 'Reverb Bus']);
+  });
+
+  it('works through a Channel reference, for tracks and buses alike', async () => {
+    const { engine, session, vocal } = await connected();
+    const fx = await session.newBus({ name: 'FX' });
+    const channels: Luna.Channel[] = [vocal, fx];
+    for (const c of channels) await c.rename(`${c.name.value} (mine)`);
+    await engine.settled();
+    expect(channels.map((c) => [c.name.value, c.nameModified.value])).toEqual([['Vocal (mine)', true], ['FX (mine)', true]]);
+  });
+});
+
 describe('Effect.setPower (fact 171)', () => {
   it('posts set_inserts_power on the edit context and resolves once plugin_power follows', async () => {
     const { engine, vocal } = await connected();
@@ -210,6 +235,27 @@ describe('Track.duplicate (fact 166)', () => {
   });
 });
 
+describe('Bus.duplicate (facts 166, 269)', () => {
+  it('copies an aux bus into session.buses and resolves to the Bus', async () => {
+    const { engine, session } = await connected();
+    const fx = await session.newBus({ name: 'FX' });
+    const channel: Luna.Channel = fx;
+    const copy = await channel.duplicate({ includeContent: false });
+    expect(copy).toBeInstanceOf(Luna.Bus);
+    expect(session.buses.byId(copy.id)).toBe(copy);
+    expect(session.tracks.byId(copy.id)).toBeUndefined();
+    expect(copy.name.value).toBe('FX copy ');
+    const post = engine.requests.find((r) => r.path.endsWith('/duplicate_tracks'))!;
+    expect(post.data).toEqual({ session_uid: 'abc', track_uid: [fx.id], destination_track_uid: [copy.id], include_content: false });
+  });
+
+  it('refuses the master bus without asking LUNA', async () => {
+    const { engine, session } = await connected();
+    await expect(session.master!.duplicate()).rejects.toMatchObject({ code: 'invalid_value' });
+    expect(engine.requests.some((r) => r.path.endsWith('/duplicate_tracks'))).toBe(false);
+  });
+});
+
 describe('Channel.setAutomationMode on a bus (fact 167)', () => {
   it('sets a bus automation mode', async () => {
     const { session, engine } = await connected();
@@ -246,7 +292,7 @@ describe('Session.moveClips across tracks (fact 174)', () => {
     const { engine, session, vocal, bass } = await connected();
     engine.addSource('pkg_abc', 'src1', { name: 'take.wav', lengthNs: 10e9 });
     const B = Luna.TICKS_PER_BEAT;
-    const clip = await session.insertClip({ trackUid: 'Vocal', sourceUid: 'src1', startTick: 0, stopTick: 4 * B });
+    const clip = await session.insertClip({ trackUid: 'Vocal', sourceUid: 'src1', sourceStartNs: 0, sourceStopNs: 1e9, startTick: 0, stopTick: 4 * B });
     const from = session.playlistFor(vocal)!;
     const to = session.playlistFor(bass)!;
     await session.moveClips(8 * B, { startTick: 0, stopTick: 4 * B, playlists: [{ from, to: to.id }], moveAutomation: true });

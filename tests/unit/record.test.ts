@@ -7,9 +7,11 @@ import { Luna } from '../../src/index';
 
 const BEAT = Luna.TICKS_PER_BEAT;
 
-async function trackingSession() {
-  const engine = new Luna.MockEngine();
+async function trackingSession(options: { tempo?: number; playFromStop?: boolean; engine?: Luna.MockEngineOptions } = {}) {
+  const engine = new Luna.MockEngine(options.engine);
   engine.addSession('abc', { tracks: ['Drums', 'Keys'], name: 'Demo', packageUid: 'pkg1' });
+  if (options.tempo) engine.setValue('/sessions/abc/tempo_map/1', 'tempo', options.tempo);
+  if (options.playFromStop !== undefined) engine.setValue('/preferences', 'play_from_stop_location', options.playFromStop);
   engine.addDevice('Apollo', { inputs: ['Mic 1', 'Mic 2'] });
   engine.addDevice('BuiltIn', { inputs: ['Internal Mic'] });
   // A punch at 0 only captures when the loop marks cover it.
@@ -51,7 +53,9 @@ describe('session.record', () => {
     await engine.settled();
 
     expect(take.sourceUid.value).toBeTruthy();
-    expect(take.length).toBe(4 * BEAT);
+    // As long as the pass (0.05 s is a tenth of a beat at the mock's 120 BPM), not a fixed length.
+    expect(take.length).toBeGreaterThanOrEqual(0.1 * BEAT);
+    expect(take.length).toBeLessThan(2 * BEAT);
     // The take is on the track's own playlist, and nowhere else.
     expect(session.playlistFor(drums)!.clips.items.map((c) => c.id)).toEqual([take.id]);
     expect(session.playlistFor(session.tracks.byId('Keys')!)!.clips.items).toEqual([]);
@@ -75,6 +79,66 @@ describe('session.record', () => {
 
     expect(take.start.value).toBe(32 * BEAT); // it captured, so the marks covered the punch
     expect([session.transport.loopStart.value, session.transport.loopStop.value]).toEqual([0, 4 * BEAT]);
+    await luna.close();
+  });
+
+  it('keeps the whole take when the punch is outside the loop marks', async () => {
+    // 960 BPM: a beat is 1/16 s, so the old one-bar margin ended the take after 0.25 s.
+    const { engine, luna, session } = await trackingSession({ tempo: 960 });
+    await session.transport.setLoop(0, 4 * BEAT);
+    await engine.settled();
+
+    const take = await session.record({ track: 'Drums', startTick: 32 * BEAT, seconds: 0.5 });
+    await engine.settled();
+
+    expect(take.start.value).toBe(32 * BEAT);
+    expect(take.length).toBeGreaterThanOrEqual(7 * BEAT); // 0.5 s is 8 beats
+    expect([session.transport.loopStart.value, session.transport.loopStop.value]).toEqual([0, 4 * BEAT]);
+    await luna.close();
+  });
+
+  it('keeps the whole take when the loop ends soon after a punch inside it', async () => {
+    const { engine, luna, session } = await trackingSession({ tempo: 960 });
+    await session.transport.setLoop(0, 4 * BEAT);
+    await engine.settled();
+
+    const take = await session.record({ track: 'Drums', startTick: 2 * BEAT, seconds: 0.5 });
+    await engine.settled();
+
+    expect(take.start.value).toBe(2 * BEAT);
+    expect(take.length).toBeGreaterThanOrEqual(7 * BEAT);
+    expect([session.transport.loopStart.value, session.transport.loopStop.value]).toEqual([0, 4 * BEAT]);
+    await luna.close();
+  });
+
+  it('leaves loop marks that already cover the take alone', async () => {
+    const { engine, luna, session } = await trackingSession();
+    await session.transport.setLoop(0, 64 * BEAT);
+    await engine.settled();
+    const loopWrites = () => engine.requests.filter((r) => /loop_(start|stop)/.test(r.path) && r.verb !== 'get').length;
+    const before = loopWrites();
+
+    await session.record({ track: 'Drums', seconds: 0.05, maxSeconds: 1 });
+    await engine.settled();
+
+    expect(loopWrites()).toBe(before);
+    await luna.close();
+  });
+
+  it('puts the loop marks back after LUNA has moved the play start, not before', async () => {
+    // Equal marks, as a timeline click leaves them: LUNA's stop bookkeeping would move all three
+    // to the stop point if the marks were back before it ran (fact 272).
+    const { engine, luna, session } = await trackingSession({ playFromStop: true, engine: { stopSettleMs: 150 } });
+    await session.transport.setLoop(0, 0);
+    await engine.settled();
+
+    const take = await session.record({ track: 'Drums', startTick: 0, seconds: 0.3 });
+    await engine.settled();
+
+    expect([engine.value('/sessions/abc', 'loop_start'), engine.value('/sessions/abc', 'loop_stop')]).toEqual([0, 0]);
+    // The play start went where the pass stopped, as LUNA does with the preference on.
+    expect(engine.value('/sessions/abc', 'play_start')).toBeGreaterThan(0);
+    expect(take.length).toBeGreaterThan(0);
     await luna.close();
   });
 

@@ -31,6 +31,7 @@ import { UAError } from '../wire/errors';
 import type { Unsubscribe } from '../wire/port';
 import { Context } from './context';
 import { Node } from './node';
+import { forgetOnFailure } from './once';
 import { midiByte, settle } from './settle';
 import type { TransactionMode } from './session';
 
@@ -246,15 +247,27 @@ export class MidiClip extends Node {
    * await clip.midi.ready();
    */
   ready(): Promise<void> {
-    this.readyPromise ??= this.seed();
+    this.readyPromise ??= forgetOnFailure(this.seed(), (failed) => {
+      if (this.readyPromise === failed) this.readyPromise = undefined;
+    });
     return this.readyPromise;
   }
 
   private async seed(): Promise<void> {
     const cell = this.client.store.cell<unknown>(this.path, 'row_data');
     // Tap raw events before the cell is written: two deltas in one frame must both apply.
-    this.releases.push(this.client.store.onEvent((event) => this.onEvent(event.path, event.data, event.operation !== undefined)));
-    await this.client.store.load(this.path, { children: false, flatvalue: true, commands: false, propfilter: 'row_data' });
+    const tap = this.client.store.onEvent((event) => this.onEvent(event.path, event.data, event.operation !== undefined));
+    this.releases.push(tap);
+    try {
+      await this.client.store.load(this.path, { children: false, flatvalue: true, commands: false, propfilter: 'row_data' });
+    } catch (err) {
+      // The next ready() seeds again with its own tap: drop this one so deltas apply once.
+      tap();
+      const at = this.releases.indexOf(tap);
+      if (at >= 0) this.releases.splice(at, 1);
+      this.deltas = [];
+      throw err;
+    }
     if (this.disposed) return;
     this.replace(isRowData(cell.value) ? cell.value : { operation: 'update', row_ids: [] }, cell.version);
     // A reconnect reloads the node, landing a whole table in the cell: take it and re-apply newer deltas.

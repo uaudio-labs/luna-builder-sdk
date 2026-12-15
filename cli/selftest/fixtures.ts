@@ -36,6 +36,40 @@ export function noiseWav(seconds: number): Uint8Array {
   return bytes;
 }
 
+/** C major, F major, G major and C major again, as triads (Hz), a chord each second in {@link chordsWav}. */
+const PROGRESSION: readonly (readonly number[])[] = [
+  [261.63, 329.63, 392.0],
+  [349.23, 440.0, 523.25],
+  [392.0, 493.88, 587.33],
+  [261.63, 329.63, 392.0],
+];
+
+/**
+ * A mono 16-bit 48 kHz WAV of a chord progression, one chord a second (C, F, G, C, repeating),
+ * each a triad of sines with a little second harmonic and short fades so the changes don't
+ * click. For chord detection: its provider rejects noise outright on some LUNA builds.
+ */
+export function chordsWav(seconds: number): Uint8Array {
+  const rate = 48000;
+  const n = rate * seconds;
+  const bytes = new Uint8Array(44 + n * 2);
+  const v = new DataView(bytes.buffer);
+  const text = (at: number, s: string): void => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); text(8, 'WAVE'); text(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); text(36, 'data'); v.setUint32(40, n * 2, true);
+  const fade = rate * 0.02;
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const inChord = i % rate;
+    const envelope = Math.min(1, inChord / fade, (rate - inChord) / fade);
+    let s = 0;
+    for (const f of PROGRESSION[Math.floor(t) % PROGRESSION.length]!) s += Math.sin(2 * Math.PI * f * t) + 0.3 * Math.sin(4 * Math.PI * f * t);
+    v.setInt16(44 + i * 2, Math.round(s * envelope * 0.18 * 32767 / 1.3), true);
+  }
+  return bytes;
+}
+
 /** A minimal standard MIDI file: one track, middle C for a beat. */
 export function tinyMidiFile(): Uint8Array {
   const header = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xe0];
@@ -76,10 +110,24 @@ export function testAudio(ctx: CheckContext): Promise<AudioSource> {
   return source;
 }
 
+const chordSources = new WeakMap<object, Promise<AudioSource>>();
+/** A clip of {@link chordsWav} on a new track, from bar 1 to bar 3: for chord detection. */
+export async function chordClip(ctx: CheckContext): Promise<{ track: Track; clip: Clip; source: AudioSource }> {
+  let pending = chordSources.get(ctx.session);
+  if (!pending) {
+    pending = ctx.session.uploadFile({ bytes: chordsWav(4), name: 'sdk-selftest-chords.wav' });
+    chordSources.set(ctx.session, pending);
+  }
+  const source = await pending;
+  const track = await newAudioTrack(ctx);
+  const clip = await ctx.session.insertClip({ trackUid: track.id, sourceUid: source.id, sourceStartNs: 0, sourceStopNs: source.length.value!, startTick: 0, stopTick: BAR * 2 });
+  return { track, clip, source };
+}
+
 /** An audio clip of the test audio on a new track, from bar 1 to bar 3. */
 export async function audioClip(ctx: CheckContext): Promise<{ track: Track; clip: Clip; source: AudioSource }> {
   const source = await testAudio(ctx);
   const track = await newAudioTrack(ctx);
-  const clip = await ctx.session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: BAR * 2 });
+  const clip = await ctx.session.insertClip({ trackUid: track.id, sourceUid: source.id, sourceStartNs: 0, sourceStopNs: source.length.value!, startTick: 0, stopTick: BAR * 2 });
   return { track, clip, source };
 }

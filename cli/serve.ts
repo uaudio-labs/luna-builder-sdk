@@ -4,7 +4,7 @@ import { connect, createServer as createTcpServer } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { ENGINE_HINT, resolveEngine, type Engine } from './engine';
-import { errorMessage, flagNumber, flagString, packageRoot, safeJoin, type Args } from './util';
+import { devToolsPath, errorMessage, flagNumber, flagString, packageRoot, safeJoin, type Args } from './util';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -35,8 +35,10 @@ const MIME: Record<string, string> = {
  * Mounts:
  *   /                 the Add On folder (default: cwd)
  *   /__builder/       the SDK package (dist, examples, docs)
- *   /__engine/        a wasm engine: --engine <dir>, --luna-version <x.y.z>, or one found
- *                     locally (see engine.ts)
+ *   /__engine/        a wasm engine: --engine <dir>, --engine-version <version>, UA_WASM_ENGINE,
+ *                     the latest engine on a named engine remote, or a local build (see engine.ts);
+ *                     and this SDK's dev tools panel (`luna-devtools.js`), which the SDK loads
+ *                     from beside the engine
  */
 export async function serve(args: Args): Promise<number> {
   const dir = resolve(args.positional[0] ?? process.cwd());
@@ -51,7 +53,7 @@ export async function serve(args: Args): Promise<number> {
     console.error(`No wasm engine: ${errorMessage(err)}`);
     return 1;
   }
-  const mounts: ServeMounts = { dir, root, engineDir: engine?.dir };
+  const mounts: ServeMounts = { dir, root, engineDir: engine?.dir, devTools: devToolsPath() };
 
   const server = createHttpServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
@@ -79,7 +81,7 @@ export async function serve(args: Args): Promise<number> {
   if (port !== wantedPort) console.error(`port ${wantedPort} is busy (a stale 'ua-builder serve'?); using ${port} instead`);
 
   const lines = [`Serving ${dir}`, `  http://localhost:${port}/`];
-  if (engine) lines.push(`  http://localhost:${port}/__engine/luna-engine.js   (wasm engine ${engine.lunaVersion ? `for LUNA ${engine.lunaVersion} ` : ''}from ${engine.dir})`);
+  if (engine) lines.push(`  http://localhost:${port}/__engine/luna-engine.js   (wasm engine ${engine.version ? `${engine.version} ` : ''}from ${engine.dir}, chosen by ${engine.from})`);
   if (args.flags['luna']) {
     const forwardPort = flagNumber(args, 'forward-port', 4719);
     const lunaPort = flagNumber(args, 'luna-port', 4718);
@@ -133,6 +135,8 @@ export interface ServeMounts {
   dir: string;
   root: string;
   engineDir: string | undefined;
+  /** This SDK's dev tools panel, served at `/__engine/luna-devtools.js`. */
+  devTools?: string | undefined;
 }
 
 /** The file `serve` answers a request path with, or the status to answer instead. */
@@ -143,6 +147,8 @@ export function servedFile(m: ServeMounts, requested: string): string | { status
     base = m.root;
     pathname = pathname.slice('/__builder'.length);
   } else if (pathname.startsWith('/__engine/')) {
+    // The panel comes from this SDK, whichever engine is mounted: it is the SDK that loads it.
+    if (pathname === '/__engine/luna-devtools.js' && m.devTools && m.engineDir) return m.devTools;
     if (!m.engineDir) return { status: 404, text: `no wasm engine mounted; ${ENGINE_HINT}` };
     base = m.engineDir;
     pathname = pathname.slice('/__engine'.length);

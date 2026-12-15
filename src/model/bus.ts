@@ -5,7 +5,7 @@
 import type { Client } from '../client/client';
 import type { Prop } from '../store/prop';
 import { UAError } from '../wire/errors';
-import { Channel } from './channel';
+import { Channel, type DuplicateOptions } from './channel';
 import type { PresetRow } from './presets';
 import { settle } from './settle';
 
@@ -20,18 +20,12 @@ export type FolderMode = 'none' | 'summing' | 'container';
 export class Bus extends Channel {
   readonly busType: Prop<BusType>;
   readonly folderMode: Prop<FolderMode>;
-  /** The uid of the track preset last applied to this bus, or null (fact 169). */
-  readonly presetUid: Prop<string | null>;
-  /** That preset's name, or null. */
-  readonly presetName: Prop<string | null>;
 
   /** @internal */
   constructor(client: Client, path: string, sessionUid: string) {
     super(client, path, sessionUid);
     this.busType = this.prop<BusType>('bus_type');
     this.folderMode = this.prop<FolderMode>('folder_mode');
-    this.presetUid = this.prop<string | null>('preset_uid');
-    this.presetName = this.prop<string | null>('preset_name');
   }
 
   get isMaster(): boolean {
@@ -98,7 +92,7 @@ export class Bus extends Channel {
    */
   async deleteWithContents(): Promise<void> {
     this.assertLive();
-    const session = this.client.sessions.items.member(this.sessionUid);
+    const session = this.client.sessions.member(this.sessionUid);
     const doomed = [this.id];
     for (let i = 0; i < doomed.length; i++) {
       for (const ch of [...session.tracks.items, ...session.buses.items]) if (ch.folderUid.value === doomed[i] && !doomed.includes(ch.id)) doomed.push(ch.id);
@@ -122,9 +116,36 @@ export class Bus extends Channel {
     await this.wire.post('/presets/devices/track/load', { session_uid: this.sessionUid, uid: this.id, preset_uid: uid, is_bus: true });
   }
 
+  /**
+   * Rename the bus as LUNA's own rename does; see {@link Channel.rename}. A bus ignores the
+   * request parameter that marks a track's name, so the mark is a second write here (fact 269).
+   *
+   * @example
+   * await bus.rename('Drum Bus');
+   * bus.nameModified.value; // true
+   */
+  override async rename(name: string): Promise<void> {
+    await super.rename(name);
+    await this.client.store.set(this.path, 'name_modified', true);
+  }
+
+  /**
+   * Duplicate this bus; see {@link Channel.duplicate} (facts 166, 269). LUNA names the copy
+   * after it, with " copy " appended.
+   *
+   * @throws {UAError} `invalid_value` for the master bus, which LUNA does not duplicate.
+   * @example
+   * const copy = await bus.duplicate({ includeContent: false });
+   * copy.busType.value; // 'aux'
+   */
+  async duplicate(options: DuplicateOptions = {}): Promise<Bus> {
+    if (this.isMaster) throw new UAError('invalid_value', 'duplicate(): LUNA does not duplicate the master bus', { path: this.path });
+    return this.duplicateInto(this.client.sessions.member(this.sessionUid).buses, 'duplicate bus', options);
+  }
+
   /** Resolve once none of `ids` is listed as a track or bus of the session. */
   private async settleGone(ids: readonly string[], what: string): Promise<void> {
-    const session = this.client.sessions.items.member(this.sessionUid);
+    const session = this.client.sessions.member(this.sessionUid);
     await settle(() => ids.every((id) => session.tracks.byId(id) === undefined && session.buses.byId(id) === undefined), what, {
       path: `/sessions/${this.sessionUid}/buses`,
       refresh: () => Promise.all([session.tracks.reload(), session.buses.reload()]).then(() => undefined),

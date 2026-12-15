@@ -134,7 +134,11 @@ await lane.deleteFades(startTick, stopTick);
   clip start). The step is one engine sample. Only on the track's active playlist; a slip past
   the start of the file is refused, past its end LUNA ignores it (`no_effect`).
 - `clip.setMuted(bool)`, `clip.gain.set(dB)`, `clip.name.set(...)` write the clip directly,
-  one undo step each. Write through the SDK's props: a raw `set` is not echoed to the writer,
+  one undo step each. `clip.gain.set(dB)` is LUNA's Clip Gain (fact 228): it sends the command
+  LUNA's GUI sends over the clip's range and puts the selection back. It sets the clip's gain
+  control (what plays), clamped to -144..48 dB, and clears the clip's gain line. It refuses a
+  clip another clip overlaps on its playlist (`unavailable`): LUNA would split or change the
+  other clip. A raw `set` of the clip's `gain` field changes nothing that plays. Write through the SDK's props: a raw `set` is not echoed to the writer,
   so its own model would not change. LUNA refuses a `set` of several properties at once.
 - Commands that act on LUNA's selection (move, slip, heal) move the user's selection; the SDK
   puts it back.

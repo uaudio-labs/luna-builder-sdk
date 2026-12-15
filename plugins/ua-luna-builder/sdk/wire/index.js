@@ -26,6 +26,21 @@ function getOptionsToParams(options) {
   }
   return params;
 }
+function sharedExclusions(lists) {
+  let shared;
+  for (const list of lists) {
+    const names = new Set(list.filter((n) => n.length > 0));
+    shared = shared === void 0 ? names : new Set([...shared].filter((n) => names.has(n)));
+    if (shared.size === 0) return "";
+  }
+  return shared === void 0 ? "" : [...shared].sort().join(",");
+}
+function excludedBelow(subPath, eventPath, excluded) {
+  if (excluded === "") return false;
+  const names = excluded.split(",");
+  const rest = subPath === "/" || subPath === "" ? eventPath : eventPath.slice(subPath.length);
+  return rest.split("/").some((segment) => segment !== "" && names.includes(segment));
+}
 function stripValueSuffix(path) {
   return path.endsWith("/value") ? path.slice(0, -"/value".length) : path;
 }
@@ -366,12 +381,16 @@ var WebSocketPort = class {
     const recursive = options?.recursive === true;
     const key = `${path}|${recursive ? 1 : 0}`;
     let sub = this.subscriptions.get(key);
+    const created = !sub;
     if (!sub) {
-      sub = { path, recursive, handlers: /* @__PURE__ */ new Set() };
+      sub = { path, recursive, handlers: /* @__PURE__ */ new Set(), excluded: /* @__PURE__ */ new Map(), wireExcluded: "" };
       this.subscriptions.set(key, sub);
-      if (this.connected) this.sendSubscribe(sub);
     }
     sub.handlers.add(handler);
+    sub.excluded.set(handler, recursive ? options?.excludedNames ?? [] : []);
+    if (this.updateExclusions(sub) || created) {
+      if (this.connected) this.sendSubscribe(sub);
+    }
     let active = true;
     return () => {
       if (!active) return;
@@ -379,9 +398,12 @@ var WebSocketPort = class {
       const current = this.subscriptions.get(key);
       if (!current) return;
       current.handlers.delete(handler);
+      current.excluded.delete(handler);
       if (current.handlers.size === 0) {
         this.subscriptions.delete(key);
         if (this.connected) this.fireAndForget("unsubscribe", current.path, {});
+      } else if (this.updateExclusions(current) && this.connected) {
+        this.sendSubscribe(current);
       }
     };
   }
@@ -451,7 +473,16 @@ var WebSocketPort = class {
     socket.send(encodeRequest(verb, appendParams(path, { ignore_response: "1" }), params));
   }
   sendSubscribe(sub) {
-    this.fireAndForget("subscribe", sub.path, sub.recursive ? { recursive: "1" } : {});
+    const params = sub.recursive ? { recursive: "1" } : {};
+    if (sub.wireExcluded !== "") params["excluded_names"] = sub.wireExcluded;
+    this.fireAndForget("subscribe", sub.path, params);
+  }
+  /** Recompute what `sub` leaves out; true when it changed. */
+  updateExclusions(sub) {
+    const next = sub.recursive ? sharedExclusions(sub.excluded.values()) : "";
+    if (next === sub.wireExcluded) return false;
+    sub.wireExcluded = next;
+    return true;
   }
   resubscribeAll() {
     for (const sub of this.subscriptions.values()) this.sendSubscribe(sub);
@@ -1212,6 +1243,10 @@ var Taper = class _Taper {
 var LUNA_DEVICE_UID = "d37e009d693549a0b6ab1da3fad05443";
 var SESSION_TYPES = ["default", "multi", "history", "template", "track_preset", "device_mixer", "volt", "standalone"];
 var WORKSPACE_SESSION_TYPES = ["default", "multi", "history", "session_template", "track_preset", "device_mixer", "volt", "standalone"];
+var STAND_IN_SOURCE_NS = 1e9;
+var CLIP_GAIN_MIN_DB = -144;
+var CLIP_GAIN_MAX_DB = 48;
+var clampClipGain = (dB) => Math.min(CLIP_GAIN_MAX_DB, Math.max(CLIP_GAIN_MIN_DB, dB));
 function analysisCount(kind, payload) {
   if (typeof payload["count"] === "number") return payload["count"];
   const data = payload["data"];
@@ -1239,6 +1274,49 @@ function decodeMidiTable(value) {
   });
 }
 var normalizeChordName = (name) => name.replace(/\u266D/g, "b").replace(/\u266F/g, "#");
+var MOCK_CHORD_QUALITIES = {
+  "": [0, 4, 7],
+  m: [0, 3, 7],
+  min: [0, 3, 7],
+  "7": [0, 4, 7, 10],
+  maj7: [0, 4, 7, 11],
+  m7: [0, 3, 7, 10],
+  dim: [0, 3, 6],
+  dim7: [0, 3, 6, 9],
+  m7b5: [0, 3, 6, 10],
+  aug: [0, 4, 8],
+  "+": [0, 4, 8],
+  sus2: [0, 2, 7],
+  sus4: [0, 5, 7],
+  sus: [0, 5, 7],
+  "7sus4": [0, 5, 7, 10],
+  "6": [0, 4, 7, 9],
+  m6: [0, 3, 7, 9],
+  add9: [0, 4, 7, 14],
+  "9": [0, 4, 7, 10, 14],
+  maj9: [0, 4, 7, 11, 14],
+  m9: [0, 3, 7, 10, 14]
+};
+var LETTER_FIFTHS = { F: -1, C: 0, G: 1, D: 2, A: 3, E: 4, B: 5 };
+var MOCK_NOTE = "([A-Ga-g])(#|b)?";
+var MOCK_CHORD = new RegExp(`^${MOCK_NOTE}([^/]*?)\\s*(?:/\\s*${MOCK_NOTE})?$`);
+var noteFifths = (letter, accidental) => LETTER_FIFTHS[letter.toUpperCase()] + (accidental === "#" ? 7 : accidental === "b" ? -7 : 0);
+var fifthsPitchClass = (fifths) => (fifths * 7 % 12 + 12) % 12;
+function mockChordJson(name) {
+  const trimmed = name.trim();
+  if (["n.c.", "n.c", "nc", "n/c", "tacet"].includes(trimmed.toLowerCase())) return JSON.stringify({ name, no_chord: true });
+  const m = MOCK_CHORD.exec(trimmed);
+  if (!m) return JSON.stringify({ name });
+  const quality = m[3];
+  const intervals = MOCK_CHORD_QUALITIES[quality];
+  if (!intervals) return /^(?:maj|min|m|dim|aug|sus|add|[0-9+\-(^#b])/i.test(quality) ? void 0 : JSON.stringify({ name });
+  const rootFifths = noteFifths(m[1], m[2]);
+  const bassFifths = m[4] === void 0 ? void 0 : noteFifths(m[4], m[5]);
+  const root = fifthsPitchClass(rootFifths);
+  const json = { name, root, bass: bassFifths === void 0 ? root : fifthsPitchClass(bassFifths), intervals, root_fifths: rootFifths };
+  if (bassFifths !== void 0) json["bass_fifths"] = bassFifths;
+  return JSON.stringify(json);
+}
 function groupByClip(rows) {
   const out = /* @__PURE__ */ new Map();
   for (const row of rows) {
@@ -1291,7 +1369,53 @@ function parsePan(text) {
   return text === "C" ? 0 : Number(text) || 0;
 }
 var CONTROL_VIEWS = /* @__PURE__ */ new Set(["value", "real_value", "normalized_value", "string_value"]);
-var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists"]);
+var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists", "selection_notes"]);
+var MOCK_CLOCK_MS = 100;
+var MOCK_GRIDS = /* @__PURE__ */ new Set(["bar", "beat", "ruler", "1_2", "1_4", "1_8", "1_16", "1_32", "1_64"]);
+var MOCK_GRID_MODIFIERS = /* @__PURE__ */ new Set(["normal", "dotted", "triplet", "swing"]);
+var WAV_HEAD_BYTES = 1 << 20;
+function decodeBase64(encoded) {
+  const text = atob(encoded);
+  const out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+  return out;
+}
+function concatBytes(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+function wavInfo(bytes) {
+  if (bytes.length < 12) return void 0;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (at) => String.fromCharCode(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]);
+  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") return void 0;
+  let fmt;
+  for (let at = 12; at + 8 <= bytes.length; ) {
+    const id = tag(at);
+    const size = view.getUint32(at + 4, true);
+    if (id === "fmt " && at + 8 + 16 <= bytes.length) {
+      fmt = { channels: view.getUint16(at + 10, true), sampleRate: view.getUint32(at + 12, true), blockAlign: view.getUint16(at + 20, true) };
+    } else if (id === "data") {
+      if (!fmt || !fmt.sampleRate || !fmt.blockAlign) return void 0;
+      const frames = Math.floor(size / fmt.blockAlign);
+      return { sampleRate: fmt.sampleRate, channels: fmt.channels, lengthNs: Math.round(frames / fmt.sampleRate * 1e9) };
+    }
+    at += 8 + size + size % 2;
+  }
+  return void 0;
+}
+var MOCK_UNDO_LIMIT = 64;
+var UNDO_ORIGIN = "00000000000000000000000000000000";
+function undoEntryName(controlPath) {
+  const name = controlPath.slice(controlPath.lastIndexOf("/") + 1);
+  const label = name === "gain" ? "Volume" : name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return `${label} Change`;
+}
 var MockEngine = class _MockEngine {
   nodes = /* @__PURE__ */ new Map();
   ports = /* @__PURE__ */ new Set();
@@ -1311,10 +1435,21 @@ var MockEngine = class _MockEngine {
   /** Every route `set_page` handed to a page, in order (fact 243). The mock only records them. */
   pageRoutes = [];
   compiledClipFades;
+  chordStructure;
+  clockEnabled;
+  /** Running transport clocks by session path: the tick at `since` (ms, `Date.now()`). */
+  clocks = /* @__PURE__ */ new Map();
+  /** True while a clock writes `location`, so its own write does not re-anchor it. */
+  clockWriting = false;
   holdBatchPushes;
   undoEntryDelayMs;
+  stopSettleMs;
+  /** Per session uid: when its record pass punched in (`Date.now()`), so a take lasts as long as the pass. */
+  punchedAt = /* @__PURE__ */ new Map();
   /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
-  undoStacks = /* @__PURE__ */ new Map();
+  undoHistories = /* @__PURE__ */ new Map();
+  /** The last rowid handed out in `undo_queues`: one table for every session, never reused. */
+  undoRowid = 1;
   /** Control values when a touch began, by control path. */
   touchStarts = /* @__PURE__ */ new Map();
   undoSerial = 0;
@@ -1325,9 +1460,12 @@ var MockEngine = class _MockEngine {
   /** Per playlist path: published compiled-clip node names by start tick, and the next name. */
   compiled = /* @__PURE__ */ new Map();
   constructor(options = {}) {
+    this.clockEnabled = options.clock ?? true;
     this.compiledClipFades = options.compiledClipFades ?? true;
+    this.chordStructure = options.chordStructure ?? true;
     this.holdBatchPushes = options.holdBatchPushes ?? false;
     this.undoEntryDelayMs = options.undoEntryDelayMs ?? 0;
+    this.stopSettleMs = options.stopSettleMs ?? 0;
     this.nodes.set("/", { properties: /* @__PURE__ */ new Map(), readOnly: /* @__PURE__ */ new Set(), commands: /* @__PURE__ */ new Map(), children: [] });
     this.addNode("/status", { properties: { timeout_ms: 0, version: "mock", name: "LUNA" } });
     this.addNode("/sessions", {
@@ -1346,7 +1484,7 @@ var MockEngine = class _MockEngine {
           const directory = type === "standalone" && body.standalone_id !== void 0 ? `/tmp/standalone/${body.standalone_id}` : body.directory_path ?? "/tmp/Sessions";
           if (engine.has(`/workspace/sessions/${pkg}`)) engine.removeNode(`/workspace/sessions/${pkg}`);
           engine.offlinePackages.delete(pkg);
-          const rowType = type === "template" ? "session_template" : type === "standalone" ? "default" : type;
+          const rowType = type === "template" ? "session_template" : type;
           engine.addPackage(pkg, { name, directoryPath: `${directory}/${name}`, sessionType: rowType, lastOpened: Date.now() });
           engine.addSession(uid, { name, focused: false, packageUid: pkg });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
@@ -1361,6 +1499,7 @@ var MockEngine = class _MockEngine {
           engine.addSession(uid, { name, focused: false, ...body.session_package_uid ? { packageUid: body.session_package_uid } : {} });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
           if (row && engine.has(row)) engine.setValue(row, "last_opened", Date.now());
+          if (row && engine.has(row) && engine.value(row, "session_type") === "standalone") engine.setValue(row, "session_type", "default");
           return { session_uid: uid };
         },
         load_session: (data, engine) => {
@@ -1393,6 +1532,19 @@ var MockEngine = class _MockEngine {
           engine.addSession(uid, { name: body.name ?? String(engine.value(template, "file_name") ?? "Untitled").replace(/\.lunatemplate$/, ""), focused: false, ...tracks ? { tracks } : {} });
           engine.setValue(`/sessions/${uid}`, "loaded", false);
           return { session_uid: uid };
+        },
+        // Fact 278, after deviced's Sesn_Service::DeleteSession: closes the package's open
+        // sessions, moves its folder to the trash and drops its workspace row. LUNA refuses a
+        // package that is playing; the mock does not model playback here.
+        delete_session: (data, engine) => {
+          const body = data ?? {};
+          const pkg = (body.session_package_uid ?? "").replaceAll("-", "");
+          if (!pkg) throw new UAError("uasrv.invalid_property", "post /sessions/delete_session: uasrv.invalid_property", { cmd: "post", path: "/sessions/delete_session" });
+          for (const uid of engine.children("/sessions")) {
+            if (String(engine.value(`/sessions/${uid}`, "session_package_uid") ?? "").replaceAll("-", "") === pkg) engine.removeNode(`/sessions/${uid}`);
+          }
+          if (engine.has(`/workspace/sessions/${pkg}`)) engine.removeNode(`/workspace/sessions/${pkg}`);
+          return null;
         },
         close_session: (data, engine) => {
           const body = data ?? {};
@@ -1514,7 +1666,7 @@ var MockEngine = class _MockEngine {
           switch (body.phase) {
             case "begin": {
               const uid = `src${engine.imports.size + engine.children(`/workspace/sessions/${pkg}/audio`).length + 1}`;
-              engine.imports.set(uid, { pkg, name: body.name ?? uid, bytes: 0, content: "" });
+              engine.imports.set(uid, { pkg, name: body.name ?? uid, bytes: 0, content: "", head: [], headBytes: 0 });
               return { uid };
             }
             case "transfer": {
@@ -1524,6 +1676,11 @@ var MockEngine = class _MockEngine {
               const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
               pending.bytes += Math.max(0, encoded.length / 4 * 3 - padding);
               pending.content += encoded;
+              if (pending.headBytes < WAV_HEAD_BYTES) {
+                const bytes = decodeBase64(encoded);
+                pending.head.push(bytes);
+                pending.headBytes += bytes.length;
+              }
               return null;
             }
             case "end": {
@@ -1534,8 +1691,17 @@ var MockEngine = class _MockEngine {
               const same = engine.uploaded.get(`${pending.pkg}:${pending.content}`);
               if (same && engine.has(`/workspace/sessions/${pending.pkg}/audio/${same}`)) return { uid: same };
               engine.uploaded.set(`${pending.pkg}:${pending.content}`, uid);
+              const wav = wavInfo(concatBytes(pending.head));
               engine.addNode(`/workspace/sessions/${pending.pkg}/audio/${uid}`, {
-                properties: { uid, name: body.name ?? pending.name, stem_format: "stereo", length: 0, sample_rate: 48e3, created: 0, size: pending.bytes }
+                properties: {
+                  uid,
+                  name: body.name ?? pending.name,
+                  stem_format: wav ? wav.channels === 1 ? "mono" : "stereo" : "stereo",
+                  length: wav?.lengthNs ?? STAND_IN_SOURCE_NS,
+                  sample_rate: wav?.sampleRate ?? 48e3,
+                  created: 0,
+                  size: pending.bytes
+                }
               });
               return { uid };
             }
@@ -1553,7 +1719,7 @@ var MockEngine = class _MockEngine {
               if (body.type !== void 0 && body.type !== "audio") throw new UAError("uasrv.invalid_property", "import_file: unknown type", { cmd: "post", path: "/workspace/import_file" });
               const uid = `src${engine.children(`/workspace/sessions/${pkg}/audio`).length + 1}`;
               engine.addNode(`/workspace/sessions/${pkg}/audio/${uid}`, {
-                properties: { uid, name: body.name ?? uid, stem_format: "stereo", length: 0, sample_rate: 48e3, created: 0, size: 0 }
+                properties: { uid, name: body.name ?? uid, stem_format: "stereo", length: STAND_IN_SOURCE_NS, sample_rate: 48e3, created: 0, size: 0 }
               });
               return { uid };
             }
@@ -1606,6 +1772,9 @@ var MockEngine = class _MockEngine {
         new: (data, engine) => {
           const body = data ?? {};
           const uid = body.uid ?? `r${engine.children("/renders").length + 1}`;
+          if (body.add_to_session === true && body.session_uid) {
+            engine.renderPlans.set(uid, { sessionUid: body.session_uid, name: body.name ?? "Bounce", fileUids: [...Object.values(body.tracks ?? {}), ...Object.values(body.buses ?? {})] });
+          }
           engine.addNode(`/renders/${uid}`, {
             properties: {
               uid,
@@ -1626,6 +1795,13 @@ var MockEngine = class _MockEngine {
           const body = data ?? {};
           const path = `/renders/${body.uid}`;
           if (!engine.has(path)) throw new UAError("uasrv.invalid_object", "start: no such render", { cmd: "post", path: "/renders/start" });
+          const plan = engine.renderPlans.get(String(body.uid));
+          if (plan) {
+            const base = `/sessions/${plan.sessionUid}`;
+            const a = engine.value(`${base}/contexts/main`, "selection_start");
+            const b = engine.value(`${base}/contexts/main`, "selection_stop");
+            if (typeof a === "number" && typeof b === "number" && b > a) plan.lengthNs = Math.round((engine.secondsAt(base, b) - engine.secondsAt(base, a)) * 1e9);
+          }
           engine.setValue(path, "state", "running");
           return null;
         },
@@ -1677,7 +1853,24 @@ var MockEngine = class _MockEngine {
         open_plugin_manager: () => null,
         show_feedback: () => null,
         show_session_in_finder: () => null,
-        show_add_on: () => null,
+        // Fact 270: LUNA checks the id, answers, then shows the Add On on its main thread. A
+        // 'window' toggles (its instance goes when it closes); any other host shows it,
+        // keeping the instance a page already has there.
+        show_add_on: (data, engine) => {
+          const fail = (code, why) => new UAError(code, `show_add_on: ${why}`, { cmd: "post", path: "/gui/show_add_on" });
+          const id = typeof data?.id === "string" ? data.id.toLowerCase() : void 0;
+          if (!id) throw fail("uasrv.missing_field", "id is required");
+          const addOn = `/gui/add_ons/${id}`;
+          if (!engine.has(addOn)) throw fail("uasrv.invalid_value", `no Add On ${id}`);
+          setTimeout(() => {
+            if (!engine.has(addOn)) return;
+            const target = (engine.value(addOn, "targets") ?? ["window"])[0] ?? "window";
+            const open = engine.has(`${addOn}/instances`) ? engine.children(`${addOn}/instances`).filter((i) => engine.value(`${addOn}/instances/${i}`, "target") === target) : [];
+            if (open.length === 0) engine.openAddOnInstance(id, { target, width: 400, height: 300 });
+            else if (target === "window") for (const i of open) engine.closeAddOnInstance(id, i);
+          }, 5);
+          return null;
+        },
         // Fact 128: install_add_on's checks and codes as LUNA's. It records the request
         // instead of downloading and installing anything.
         install_add_on: (data, engine) => {
@@ -3091,9 +3284,13 @@ var MockEngine = class _MockEngine {
     const clean = normalize(nodePath);
     const node = this.nodes.get(clean);
     if (!node) throw new Error(`MockEngine: no node ${nodePath}`);
+    const stopping = property === "playing" && value !== true && node.properties.get("playing") === true && /^\/sessions\/[^/]+$/.test(clean);
+    const stopTick = stopping ? this.stopTickOf(node) : 0;
     node.properties.set(property, value);
     this.push({ path: `${clean === "/" ? "" : clean}/${property}/value`, data: value }, void 0);
+    if (stopping) this.afterStop(clean, stopTick);
     this.clipChanged(clean);
+    this.transportChanged(clean, property);
     if (property === "play_start" && /^\/sessions\/[^/]+$/.test(clean) && node.properties.get("playing") !== true) {
       this.setValue(clean, "location", this.locationAt(clean, Number(value)));
     }
@@ -3226,15 +3423,16 @@ var MockEngine = class _MockEngine {
   }
   fadeCounter = 0;
   /**
-   * @internal A clip uid free in the whole session, as LUNA's are: `clip<n>`, counting on from
-   * the clips on the playlist and skipping any uid another playlist already uses.
+   * @internal A clip uid free in the whole session, as LUNA's are: `<prefix><n>` (`clip`,
+   * `midi` or `take`), counting on from the clips on the playlist and skipping any uid any
+   * playlist already uses, so two tracks never share a clip uid.
    */
-  nextClipId(base, playlist) {
+  nextClipId(base, playlist, prefix = "clip") {
     const here = this.children(`${base}/playlists/${playlist}/clips`);
     const taken = new Set(this.children(`${base}/playlists`).flatMap((pl) => this.children(`${base}/playlists/${pl}/clips`)));
     let n = here.length + 1;
-    while (taken.has(`clip${n}`)) n++;
-    return `clip${n}`;
+    while (taken.has(`${prefix}${n}`)) n++;
+    return `${prefix}${n}`;
   }
   /** A clip's stored fade rows (`<clip>/fades/<uid>`), offsets relative to the clip edge. */
   fadeRows(clipPath) {
@@ -3311,6 +3509,8 @@ var MockEngine = class _MockEngine {
   }
   /** @internal What the last timeline copy or cut put on the clipboard: its length and each track's clips, offset from the range start. */
   timelineClipboard;
+  /** @internal Bounces that add their audio to the session: the sources {@link finishRender} files when one completes (fact 274). */
+  renderPlans = /* @__PURE__ */ new Map();
   /**
    * @internal The edit context's clip commands with focus `timeline` (fact 150), as LUNA does
    * them: on the clips of the selected tracks' active playlists inside the selected range.
@@ -3614,6 +3814,28 @@ var MockEngine = class _MockEngine {
         }
         return null;
       }
+      case "separate_and_edit_clips": {
+        if (body["property"] !== "gain") return null;
+        const isDelta = body["delta"] !== void 0;
+        const amount = wireFloat(isDelta ? body["delta"] : body["value"]);
+        const selStart = Number(this.value(ctx, "selection_start"));
+        const selStop = Number(this.value(ctx, "selection_stop"));
+        const playlists = this.value(ctx, "selection_playlists") ?? [];
+        for (const pl of Array.isArray(playlists) ? playlists : []) {
+          for (const c of clipsOf(pl).filter((c2) => c2.start >= selStart && c2.stop <= selStop)) {
+            const ctl = `${c.path}/controls/gain`;
+            const lane = this.has(ctl) ? this.children(`${ctl}/automation`) : [];
+            if (!isDelta || lane.length <= 1) for (const id of lane) this.removeNode(`${ctl}/automation/${id}`);
+            const gain = clampClipGain((isDelta ? Number(this.value(c.path, "gain") ?? 0) : 0) + amount);
+            if (this.value(c.path, "gain") !== gain) this.setValue(c.path, "gain", gain);
+            if (this.has(ctl)) {
+              for (const [prop, v] of Object.entries({ value: gain, real_value: gain, normalized_value: Taper.named(Taper.DEFAULT_NAME).toNormalized(gain), string_value: gain.toFixed(1) })) if (this.value(ctl, prop) !== v) this.setValue(ctl, prop, v);
+            }
+            this.clipChanged(c.path);
+          }
+        }
+        return null;
+      }
       case "nudge": {
         if (body["nudge_settings"] === void 0) return null;
         const settings = JSON.parse(String(body["nudge_settings"]));
@@ -3638,6 +3860,64 @@ var MockEngine = class _MockEngine {
     return null;
   }
   /** Seconds at `tick`, integrating the session's tempo map (constant tempo between events). */
+  /**
+   * @internal Start, stop or re-anchor a session's transport clock (fact 260) after a write
+   * to `property` on `nodePath`. A `location` written by anything but the clock (a test, a
+   * `sync_playback`) becomes the place the clock carries on from.
+   */
+  transportChanged(nodePath, property) {
+    if (!this.clockEnabled || !/^\/sessions\/[^/]+$/.test(nodePath)) return;
+    const clock = this.clocks.get(nodePath);
+    if (property === "playing") {
+      const playing = this.value(nodePath, "playing") === true;
+      if (playing && !clock) this.startClock(nodePath);
+      if (!playing && clock) this.stopClock(nodePath, true);
+    } else if (property === "location" && clock && !this.clockWriting) {
+      clock.tick = Number(this.value(nodePath, "location")?.tick ?? clock.tick);
+      clock.since = Date.now();
+    }
+  }
+  startClock(sessionPath) {
+    const tick = Number(this.value(sessionPath, "play_start") ?? 0);
+    const timer = setInterval(() => this.clockFrame(sessionPath), MOCK_CLOCK_MS);
+    timer.unref?.();
+    this.clocks.set(sessionPath, { timer, tick, since: Date.now() });
+    this.writeClockLocation(sessionPath, tick);
+  }
+  stopClock(sessionPath, toPlayStart) {
+    const clock = this.clocks.get(sessionPath);
+    if (!clock) return;
+    clearInterval(clock.timer);
+    this.clocks.delete(sessionPath);
+    if (toPlayStart && this.has(sessionPath)) this.writeClockLocation(sessionPath, Number(this.value(sessionPath, "play_start") ?? 0));
+  }
+  clockFrame(sessionPath) {
+    const clock = this.clocks.get(sessionPath);
+    if (!clock) return;
+    if (!this.has(sessionPath) || this.value(sessionPath, "playing") !== true) {
+      this.stopClock(sessionPath, false);
+      return;
+    }
+    const now = Date.now();
+    let tick = this.tickAfter(sessionPath, clock.tick, (now - clock.since) / 1e3);
+    const loopStart = Number(this.value(sessionPath, "loop_start") ?? 0);
+    const loopStop = Number(this.value(sessionPath, "loop_stop") ?? 0);
+    if (this.value(sessionPath, "looping") === true && loopStop > loopStart && clock.tick < loopStop && tick >= loopStop) {
+      tick = loopStart + (tick - loopStop) % (loopStop - loopStart);
+      clock.tick = tick;
+      clock.since = now;
+    }
+    this.writeClockLocation(sessionPath, tick);
+  }
+  writeClockLocation(sessionPath, tick) {
+    this.clockWriting = true;
+    try {
+      this.setValue(sessionPath, "location", this.locationAt(sessionPath, tick));
+    } finally {
+      this.clockWriting = false;
+    }
+  }
+  /** @internal */
   secondsAt(sessionPath, tick) {
     const beatTicks = 96e9;
     const tempos = this.children(`${sessionPath}/tempo_map`).map((id) => this.nodes.get(`${sessionPath}/tempo_map/${id}`).properties).map((p) => ({ tick: Number(p.get("tick") ?? 0), tempo: Number(p.get("tempo") ?? 120) })).sort((a, b) => a.tick - b.tick);
@@ -3705,6 +3985,12 @@ var MockEngine = class _MockEngine {
     if (options.error !== void 0) this.setValue(path, "error_message", options.error);
     if (options.state) {
       if (options.state === "completed") this.setValue(path, "percent_complete", 100);
+      const plan = this.renderPlans.get(uid);
+      this.renderPlans.delete(uid);
+      if (plan && options.state === "completed") {
+        const pkg = String(this.value(`/sessions/${plan.sessionUid}`, "session_package_uid"));
+        for (const fileUid of plan.fileUids) this.addSource(pkg, fileUid, { name: plan.name, ...plan.lengthNs !== void 0 ? { lengthNs: plan.lengthNs } : {} });
+      }
       this.setValue(path, "state", options.state);
     }
     if (options.remove) this.removeNode(path);
@@ -3988,6 +4274,12 @@ var MockEngine = class _MockEngine {
         body.track_uid.forEach((id, i) => {
           if (engine.value(`${base}/buses/${id}`, "bus_type") === "master") return;
           const copy = body.destination_track_uid?.[i] || `${id}_copy`;
+          const bus = `${base}/buses/${id}`;
+          if (engine.has(bus)) {
+            engine.addBus(uid, copy, { name: `${String(engine.value(bus, "name"))} copy `, busType: String(engine.value(bus, "bus_type") ?? "aux"), stemFormat: String(engine.value(bus, "stem_format") ?? "stereo") });
+            out.push(copy);
+            return;
+          }
           const src = `${base}/tracks/${id}`;
           engine.addTrack(uid, copy, { name: `${String(engine.value(src, "name"))} copy`, trackType: String(engine.value(src, "track_type") ?? "audio"), stemFormat: String(engine.value(src, "stem_format") ?? "mono") });
           out.push(copy);
@@ -4037,8 +4329,8 @@ var MockEngine = class _MockEngine {
         return null;
       },
       // Fact 251: undo_uid moves first, then the restored values are pushed.
-      undo: (_d, engine) => engine.undoRedo(uid, "undo"),
-      redo: (_d, engine) => engine.undoRedo(uid, "redo"),
+      undo: (d, engine) => engine.undoRedo(uid, "undo", d?.count),
+      redo: (d, engine) => engine.undoRedo(uid, "redo", d?.count),
       save_session: () => null,
       // While playing, 'now' restarts from the play start; next_bar and loop_end defer, and
       // stopped it does nothing (fact 90). The mock applies 'now' only.
@@ -4110,6 +4402,20 @@ var MockEngine = class _MockEngine {
             ...body.alg_type !== void 0 ? { alg_type: body.alg_type } : {}
           }
         });
+        if (copyPath) {
+          const newPath = `${base}/playlists/${playlist}/clips/${id}`;
+          for (const f of engine.children(`${copyPath}/fades`)) {
+            const props = engine.properties(`${copyPath}/fades/${f}`);
+            if (props["contributor_clip_uid"]) continue;
+            const uid2 = `fade${++engine.fadeCounter}`;
+            engine.addNode(`${newPath}/fades/${uid2}`, { properties: { ...props, uid: uid2, clip_uid: id }, readOnly: ["uid", "clip_uid", "contributor_clip_uid"] });
+          }
+          const moved = start - Number(copied["start"] ?? 0);
+          for (const w of engine.children(`${copyPath}/warps`)) {
+            const props = engine.properties(`${copyPath}/warps/${w}`);
+            engine.addNode(`${newPath}/warps/${engine.nextRow()}`, { properties: { ...props, start: Number(props["start"]) - moved } });
+          }
+        }
         if (clipType === 2) {
           const rows = copyPath && engine.has(`${copyPath}/midi/table`) ? structuredClone(engine.value(`${copyPath}/midi/table`, "row_data")) : EMPTY_MIDI_TABLE();
           engine.addNode(`${base}/playlists/${playlist}/clips/${id}/midi/table`, { properties: { row_data: rows } });
@@ -4118,9 +4424,8 @@ var MockEngine = class _MockEngine {
       },
       delete_clip: (data, engine) => {
         const body = data ?? {};
-        for (const pl of engine.children(`${base}/playlists`)) {
-          if (engine.has(`${base}/playlists/${pl}/clips/${body.uid}`)) engine.removeNode(`${base}/playlists/${pl}/clips/${body.uid}`);
-        }
+        const path = engine.findClip(base, String(body.uid ?? ""));
+        if (path) engine.removeNode(path);
         return null;
       },
       bring_to_front: () => null,
@@ -4144,33 +4449,43 @@ var MockEngine = class _MockEngine {
           if (!engine.has(path)) throw new UAError("uasrv.invalid_object", `set_inserts: no slot ${slot}`, { cmd: "post", path: `${base}/set_inserts` });
           const empty = !ins.plugin_id;
           const known = !empty && engine.has(`/plugins/${ins.plugin_id}`);
-          if (empty || engine.value(path, "plugin_id") !== ins.plugin_id) {
+          const swap = empty || engine.value(path, "plugin_id") !== ins.plugin_id;
+          if (swap) {
             engine.setValue(path, "plugin_power", true);
             engine.setValue(path, "preset_name", null);
             engine.setValue(path, "preset_uid", null);
           }
           engine.setValue(path, "plugin_id", empty ? null : ins.plugin_id);
-          engine.setValue(path, "plugin_name", null);
+          if (empty) engine.setValue(path, "plugin_name", null);
+          else if (ins.plugin_name !== void 0) engine.setValue(path, "plugin_name", ins.plugin_name);
           if (!empty && ins.preset_name !== void 0) engine.setValue(path, "preset_name", ins.preset_name);
           if (!empty && ins.preset_uid !== void 0) {
             engine.setValue(path, "preset_uid", ins.preset_uid);
             const preset = `/presets/plugins/${ins.plugin_id}/presets/${ins.preset_uid}`;
             if (engine.has(preset)) engine.setValue(path, "preset_name", engine.value(preset, "preset_name"));
           }
-          engine.setValue(path, "plugin_error", empty || known ? null : "mixer.missing_plug-in");
-          engine.setValue(path, "external_sdk_instance_id", known ? engine.nextRow() : null);
-          if (empty || !known) {
-            engine.setValue(path, "bypass_control", null);
-            for (const c of engine.children(`${path}/controls`)) {
-              engine.setValue(`${path}/controls/${c}`, "initialized", null);
-              engine.setValue(`${path}/controls/${c}`, "normalized_value", null);
+          const formats = known ? (engine.value(`/plugins/${ins.plugin_id}`, "manifest") ?? {}).supported_stream_formats?.primary : void 0;
+          const channelFormat = String(engine.value(channel, "stem_format") ?? "");
+          const fits = !formats || !channelFormat || formats.some(([i, o]) => (i === channelFormat || i === "any") && (o === channelFormat || o === "any"));
+          const error = empty ? null : !known ? "mixer.missing_plug-in" : !fits ? "mixer.audio_unit_channel_format_mismatch" : null;
+          const outcome = () => {
+            engine.setValue(path, "plugin_error", error);
+            engine.setValue(path, "external_sdk_instance_id", !empty && !error ? engine.nextRow() : null);
+            if (empty || error) {
+              engine.setValue(path, "bypass_control", null);
+              for (const c of engine.children(`${path}/controls`)) {
+                engine.setValue(`${path}/controls/${c}`, "initialized", null);
+                engine.setValue(`${path}/controls/${c}`, "normalized_value", null);
+              }
+            } else {
+              engine.setValue(path, "bypass_control", "bypass");
+              engine.setValue(path, "bypass_control_active_low", false);
+              engine.addControl(`${path}/controls/bypass`, "parameter", { discrete: true, value: 0, real: false, str: "in", automatable: true });
+              engine.addControl(`${path}/controls/input`, "parameter", { discrete: false, value: 0.5, real: 0, str: "0.0", automatable: true, normalized: 0.5 });
             }
-          } else {
-            engine.setValue(path, "bypass_control", "bypass");
-            engine.setValue(path, "bypass_control_active_low", false);
-            engine.addControl(`${path}/controls/bypass`, "parameter", { discrete: true, value: 0, real: false, str: "in", automatable: true });
-            engine.addControl(`${path}/controls/input`, "parameter", { discrete: false, value: 0.5, real: 0, str: "0.0", automatable: true, normalized: 0.5 });
-          }
+          };
+          if (empty) outcome();
+          else if (swap) engine.afterReply(outcome);
         }
         return null;
       },
@@ -4390,11 +4705,13 @@ var MockEngine = class _MockEngine {
       },
       move_clips: (data, engine) => engine.clipEdit(base, "move_clips", data),
       get_clip_info: (data, engine) => {
-        const uid2 = String(data?.clip_uid ?? "");
-        if (!engine.findClip(base, uid2)) throw new UAError("uasrv.invalid_object", "get_clip_info: no such clip", { cmd: "post", path: `${base}/get_clip_info` });
-        const clipPath = engine.findClip(base, uid2);
+        const clipUid = String(data?.clip_uid ?? "");
+        if (!engine.findClip(base, clipUid)) throw new UAError("uasrv.invalid_object", "get_clip_info: no such clip", { cmd: "post", path: `${base}/get_clip_info` });
+        const clipPath = engine.findClip(base, clipUid);
         const playlistUid = clipPath.split("/")[4] ?? "";
-        return { sample_rate: 48e3, compiled_clips: [], playlist_uid: playlistUid, track_uid: String(engine.value(`${base}/playlists/${playlistUid}`, "track_uid") ?? "") };
+        const info = { sample_rate: 48e3, playlist_uid: playlistUid, track_uid: String(engine.value(`${base}/playlists/${playlistUid}`, "track_uid") ?? "") };
+        if (!engine.batchOpen(uid)) info["compiled_clips"] = [];
+        return info;
       },
       set_bar_one: () => null,
       set_marker: (data, engine) => {
@@ -4427,7 +4744,7 @@ var MockEngine = class _MockEngine {
             if (occupant !== void 0) engine.removeNode(`${base}/chords/${occupant}`);
             if (engine.has(path)) engine.setValue(path, "location", body.location);
           }
-          if (body.name) engine.setValue(path, "name", normalizeChordName(body.name));
+          if (body.name) engine.renameChord(path, body.name);
           return null;
         }
         if (body.location === void 0) throw new UAError("uasrv.missing_field", "set_chord: location is required to add a chord", { cmd: "post", path: `${base}/set_chord` });
@@ -4548,8 +4865,10 @@ var MockEngine = class _MockEngine {
     this.addNode(`${base}/tracks`);
     this.addNode(`${base}/playlists`);
     this.addNode(`${base}/buses`);
+    this.addNode(`${base}/undo_queues`, { properties: { type: "undo_queues" } });
+    this.addNode(`${base}/undo_queues/${UNDO_ORIGIN}`, { properties: { type: "undo_queue", rowid: 1, uid: UNDO_ORIGIN, name: "origin" }, readOnly: ["rowid", "uid"] });
     this.addNode(`${base}/contexts/main`, {
-      properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", settings: "{}" }
+      properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", grid_modifier: "normal", settings: "{}" }
     });
     this.addNode(`${base}/contexts/main/commands`, {
       commands: {
@@ -4738,6 +5057,7 @@ var MockEngine = class _MockEngine {
         },
         nudge: (data, engine) => engine.clipEdit(base, "nudge", data),
         separate_clips: (data, engine) => engine.clipEdit(base, "separate_clips", data),
+        separate_and_edit_clips: (data, engine) => engine.clipEdit(base, "separate_and_edit_clips", data),
         heal_separation: (data, engine) => engine.clipEdit(base, "heal_separation", data),
         move_clips: (data, engine) => engine.clipEdit(base, "move_clips", data),
         set_fade: (data, engine) => engine.clipEdit(base, "set_fade", data),
@@ -4854,6 +5174,23 @@ var MockEngine = class _MockEngine {
     }
     return made.length === 1 ? { uid: made[0] } : made.map((uid) => ({ uid }));
   }
+  /**
+   * Do what clicking a track or bus in LUNA does: select only it in the main context
+   * (`selection_tracks`) and make it the focused channel (`last_selected_track`), so
+   * `session.focusedChannel` and `session.focusedTrack` follow. Writing `selection_tracks`
+   * alone, as `context.select({ trackUids })` does, leaves `last_selected_track` where it was,
+   * in LUNA too: its timeline and mixer write both on a click (fact 282).
+   *
+   * @example
+   * engine.selectTrack('abc', 't1');
+   * await engine.settled();
+   * expect(session.focusedChannel.value?.id).toBe('t1');
+   */
+  selectTrack(sessionUid, trackUid) {
+    const ctx = `/sessions/${sessionUid}/contexts/main`;
+    this.setValue(ctx, "selection_tracks", [trackUid]);
+    this.setValue(ctx, "last_selected_track", trackUid);
+  }
   addTrack(sessionUid, id, options = {}) {
     const base = `/sessions/${sessionUid}`;
     const order = this.channelIds(sessionUid).length + 1;
@@ -4895,6 +5232,11 @@ var MockEngine = class _MockEngine {
       },
       options.stemFormat === "stereo"
     );
+    const trackType = options.trackType ?? "audio";
+    if (["audio", "instrument", "multi_output", "click", "count_in"].includes(trackType)) {
+      const on = trackType === "click" || trackType === "count_in";
+      this.addControl(`${base}/tracks/${id}/controls/solo_safe`, "solo_safe", { discrete: true, value: on ? 1 : 0, real: on, str: on ? "true" : "false", automatable: false });
+    }
     this.routeCues(sessionUid, `${base}/tracks/${id}`);
     this.addNode(`${base}/playlists/${playlist}`, { properties: { uid: playlist, name: "V1", track_uid: id, version: 1, stem_format: options.stemFormat ?? "mono", frozen: false, enable_compiled_clips: false } });
     this.addNode(`${base}/playlists/${playlist}/clips`);
@@ -5237,7 +5579,7 @@ var MockEngine = class _MockEngine {
     const playlist = String(this.value(`${base}/tracks/${trackUid}`, "playlist_uid"));
     const pkg = String(this.value(base, "session_package_uid"));
     const n = this.children(`${base}/playlists/${playlist}/clips`).length + 1;
-    const clipUid = `take${n}`;
+    const clipUid = this.nextClipId(base, playlist, "take");
     const sourceUid = `src_${trackUid}_${clipUid}`;
     const startTick = options.startTick ?? 0;
     const stopTick = options.stopTick ?? startTick + 96e9 * 4;
@@ -5276,9 +5618,7 @@ var MockEngine = class _MockEngine {
   /** @internal */
   addMidiClipToPlaylist(sessionPath, playlistUid, options) {
     const clips = `${sessionPath}/playlists/${playlistUid}/clips`;
-    let n = this.children(clips).length + 1;
-    while (this.has(`${clips}/midi${n}`)) n++;
-    const clipUid = `midi${n}`;
+    const clipUid = this.nextClipId(sessionPath, playlistUid, "midi");
     const start = options.startTick ?? 0;
     const stop = options.stopTick ?? start + 96e9 * 4;
     this.addNode(`${clips}/${clipUid}`, {
@@ -5310,8 +5650,24 @@ var MockEngine = class _MockEngine {
     const existing = this.chordAt(sessionUid, tick);
     if (existing !== void 0) this.removeNode(`${base}/${existing}`);
     const rowid = this.nextRow();
-    this.addNode(`${base}/${rowid}`, { properties: { rowid, location: tick, name: normalizeChordName(name) } });
+    const stored = normalizeChordName(name);
+    const chord = this.chordStructure ? mockChordJson(stored) : void 0;
+    this.addNode(`${base}/${rowid}`, { properties: { rowid, location: tick, name: stored, ...chord === void 0 ? {} : { chord } }, readOnly: ["chord"] });
     return rowid;
+  }
+  /**
+   * @internal Rename a chord as `set_chord` and a `set` of its `name` do: `♭`/`♯` stored as
+   * `b`/`#` (fact 100), and from 3.1.3 its `chord` rewritten with it (fact 263).
+   */
+  renameChord(path, name) {
+    const stored = normalizeChordName(name);
+    if (this.chordStructure) {
+      const chord = mockChordJson(stored);
+      if (chord === void 0) this.nodes.get(path)?.properties.delete("chord");
+      else this.setValue(path, "chord", chord);
+    }
+    this.setValue(path, "name", stored);
+    return stored;
   }
   /** @internal The rowid of the chord at `tick`, if any. */
   chordAt(sessionUid, tick) {
@@ -5329,10 +5685,11 @@ var MockEngine = class _MockEngine {
     const order = this.channelIds(sessionUid).length + 1;
     this.addChannel(
       `${base}/buses/${id}`,
-      { uid: id, name: options.name ?? id, bus_type: busType, order, stem_format: options.stemFormat ?? "stereo", color: options.color ?? 4282400832, folder_mode: "none", folder_uid: null, automation_mode: "read", frozen: false, enabled: true, comments: "", preset_uid: null, preset_name: null },
+      { uid: id, name: options.name ?? id, bus_type: busType, order, stem_format: options.stemFormat ?? "stereo", color: options.color ?? 4282400832, folder_mode: "none", folder_uid: null, automation_mode: "read", frozen: false, enabled: true, comments: "", preset_uid: null, preset_name: null, name_modified: false },
       stereo,
       !busType.startsWith("cue_")
     );
+    this.addControl(`${base}/buses/${id}/controls/solo_safe`, "solo_safe", { discrete: true, value: 0, real: false, str: "false", automatable: false });
     if (!busType.startsWith("cue_")) this.routeCues(sessionUid, `${base}/buses/${id}`);
   }
   /** @internal True when `id` is a bus of the session whose folder_mode is not none (fact 136). */
@@ -5499,7 +5856,10 @@ var MockEngine = class _MockEngine {
       this.addNode(`${path}/outputs/${out}/meters/level`, { properties: { type: "meter", name: "Level", enabled: true, num_streams: stereo ? 2 : 1, level: stereo ? [0, 0] : [0], peak: stereo ? [0, 0] : [0], clip: stereo ? [0, 0] : [0] } });
     }
     this.addNode(`${path}/effects`);
-    for (const slot of ["tape", "console", "reserved_0", ...Array.from({ length: 8 }, (_, i) => `effect_${i}`), "sidechain_filter", ...Array.from({ length: 4 }, (_, i) => `record_fx_${i}`)]) {
+    const effects = Array.from({ length: 8 }, (_, i) => `effect_${i}`);
+    const midi = properties["track_type"] === "instrument" || properties["track_type"] === "multi_output";
+    const slotNames = midi ? ["midi_0", "instrument", "tape", "console", "reserved_0", ...effects, "sidechain_filter"] : ["tape", "console", "reserved_0", ...effects, "sidechain_filter", ...Array.from({ length: 4 }, (_, i) => `record_fx_${i}`)];
+    for (const slot of slotNames) {
       this.addNode(`${path}/effects/${slot}`, {
         properties: { uid: `${path}_${slot}`, insert_type: slot, plugin_id: null, plugin_name: null, external_sdk_instance_id: null, bypass_control: null, bypass_control_active_low: null, enabled: true, plugin_power: true, preset_name: null, preset_uid: null, preset_uid_dirty: false, frozen: false, sidechain_allowed: false, sidechain_in_use: false, plugin_error: null, plugin_license_error: null },
         readOnly: ["uid", "insert_type", "plugin_id", "plugin_name"]
@@ -5563,6 +5923,24 @@ var MockEngine = class _MockEngine {
     const engine = new _MockEngine(options);
     engine.addSession("demo", { name: "Demo", tracks: ["Vocal", "Guitar", "Bass", "Drums"] });
     return engine;
+  }
+  /**
+   * @internal Run an engine-side change after the reply and the pushes already queued, the
+   * way LUNA's mixer reports a plugin load after `set_inserts` answers. {@link settled}
+   * waits for it.
+   */
+  afterReply(change) {
+    this.pendingDeliveries++;
+    setTimeout(() => {
+      setTimeout(() => {
+        try {
+          change();
+        } finally {
+          this.pendingDeliveries--;
+          this.maybeSettled();
+        }
+      }, 0);
+    }, 0);
   }
   /** Resolves once every queued push has been delivered. */
   settled() {
@@ -5721,6 +6099,9 @@ var MockEngine = class _MockEngine {
     if (name === "solo_mode" && /^\/sessions\/[^/]+$/.test(nodePath) && data !== "latching" && data !== "exclusive") {
       throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
     }
+    if (/^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath) && (name === "grid" && !MOCK_GRIDS.has(String(data)) || name === "grid_modifier" && !MOCK_GRID_MODIFIERS.has(String(data)))) {
+      throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
+    }
     const isTrack = /^\/sessions\/[^/]+\/tracks\/[^/]+$/.test(nodePath);
     if (isTrack && name === "input_monitor" && data === true && this.value("/preferences", "record_mute") === true) {
       throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
@@ -5730,9 +6111,17 @@ var MockEngine = class _MockEngine {
       return null;
     }
     if (isTrack && name === "name" && params["name_modified"] === "true") this.setValue(nodePath, "name_modified", true);
+    if (name === "name" && typeof data === "string" && /^\/sessions\/[^/]+\/chords\/[^/]+$/.test(nodePath)) {
+      this.renameChord(nodePath, data);
+      return null;
+    }
+    if (name === "gain" && typeof data === "number" && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath)) data = clampClipGain(data);
     if (data === null && NULL_STRING_SELECTION.has(name) && /^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath)) data = "null";
+    const stopping = name === "playing" && data !== true && node.properties.get("playing") === true && /^\/sessions\/[^/]+$/.test(nodePath);
+    const stopTick = stopping ? this.stopTickOf(node) : 0;
     node.properties.set(name, data);
     this.push({ path: `${nodePath}/${name}/value`, data }, from);
+    if (stopping) this.afterStop(nodePath, stopTick);
     const ctxOf = /^(\/sessions\/[^/]+)\/contexts\/[^/]+$/.exec(nodePath);
     if (name === "selection_grouping" && ctxOf) {
       for (const c of this.children(`${ctxOf[1]}/contexts`)) {
@@ -5740,13 +6129,10 @@ var MockEngine = class _MockEngine {
         if (other !== nodePath && this.nodes.get(other)?.properties.has(name) && this.value(other, name) !== data) this.setValue(other, name, data);
       }
     }
-    if (name === "gain" && typeof data === "number" && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath) && this.has(`${nodePath}/controls/gain`)) {
-      const ctl = `${nodePath}/controls/gain`;
-      for (const [prop, v] of Object.entries({ value: data, real_value: data, normalized_value: Taper.named(Taper.DEFAULT_NAME).toNormalized(data), string_value: data.toFixed(1) })) if (this.value(ctl, prop) !== v) this.setValue(ctl, prop, v);
-    }
     this.clipChanged(nodePath);
     if (name === "enable_compiled_clips" && /^\/sessions\/[^/]+\/playlists\/[^/]+$/.test(nodePath)) this.compilePlaylist(nodePath);
     if (name === "record_enabled" && /^\/sessions\/[^/]+$/.test(nodePath)) this.runRecord(nodePath, data === true || data === 1);
+    this.transportChanged(nodePath, name);
     if (name === "play_start" && /^\/sessions\/[^/]+$/.test(nodePath) && node.properties.get("playing") !== true) this.setValue(nodePath, "location", this.locationAt(nodePath, Number(data)));
     if (isTrack && name === "input_monitor") this.setValue(nodePath, "input_monitor_state", data === true);
     if (isTrack && name === "input_node_uid") this.routingChanged(nodePath);
@@ -5796,6 +6182,43 @@ var MockEngine = class _MockEngine {
     }
   }
   /**
+   * LUNA's stop bookkeeping (`Sesn_Session::CheckPlayFromStopLocation`, fact 272), run
+   * `stopSettleMs` after a stop: with `play_from_stop_location` on, the play start moves to
+   * where playback stopped (and the loop marks with it when they are equal, or to the loop start
+   * when it stopped at the loop end); off, the current play start is written again. Either way
+   * `play_start` is pushed. {@link settled} waits for it.
+   */
+  /** Where a playing session's node is about to stop: its live location. */
+  stopTickOf(node) {
+    return Number(node.properties.get("location")?.tick ?? node.properties.get("play_start") ?? 0);
+  }
+  afterStop(sessionPath, stopTick) {
+    this.pendingDeliveries++;
+    const timer = setTimeout(() => {
+      try {
+        if (!this.has(sessionPath) || this.value(sessionPath, "playing") === true) return;
+        const playStart = Number(this.value(sessionPath, "play_start") ?? 0);
+        if (this.value("/preferences", "play_from_stop_location") !== true) {
+          this.setValue(sessionPath, "play_start", playStart);
+          return;
+        }
+        const loopStart = Number(this.value(sessionPath, "loop_start") ?? 0);
+        const loopStop = Number(this.value(sessionPath, "loop_stop") ?? 0);
+        if (loopStart === loopStop) {
+          this.setValue(sessionPath, "play_start", stopTick);
+          this.setValue(sessionPath, "loop_start", stopTick);
+          this.setValue(sessionPath, "loop_stop", stopTick);
+        } else {
+          this.setValue(sessionPath, "play_start", stopTick >= loopStop - 1 ? loopStart : stopTick);
+        }
+      } finally {
+        this.pendingDeliveries--;
+        this.maybeSettled();
+      }
+    }, this.stopSettleMs);
+    timer.unref?.();
+  }
+  /**
    * Model LUNA's record pass (fact 75): arming the session rolls the transport and punches in
    * once any count-in is over; disarming finalizes a take on every armed track, but only when
    * the punch point lay inside the loop marks — outside them LUNA rolls and captures nothing.
@@ -5807,12 +6230,16 @@ var MockEngine = class _MockEngine {
       this.setValue(sessionPath, "punched_in", true);
       const armedTracks2 = this.children(`${sessionPath}/tracks`).filter((t) => this.value(`${sessionPath}/tracks/${t}`, "record_enabled") === true);
       this.recording.set(uid, armedTracks2);
+      this.punchedAt.set(uid, Date.now());
       const punchAt2 = Number(this.value(sessionPath, "play_start") ?? 0);
       for (const track of armedTracks2) this.startRecordTake(sessionPath, track, punchAt2);
       return;
     }
     const armedTracks = this.recording.get(uid) ?? [];
     this.recording.delete(uid);
+    const punchedAt = this.punchedAt.get(uid) ?? Date.now();
+    this.punchedAt.delete(uid);
+    const progress = new Map(armedTracks.map((t) => [t, Number(this.value(`${sessionPath}/record/clips/${t}/rec_${t}`, "stop") ?? 0)]));
     for (const track of armedTracks) {
       const sourceUid = this.value(`${sessionPath}/record/clips/${track}/rec_${track}`, "source_uid");
       this.removeNode(`${sessionPath}/record/clips/${track}`);
@@ -5824,7 +6251,12 @@ var MockEngine = class _MockEngine {
     this.setValue(sessionPath, "punched_in", false);
     this.setValue(sessionPath, "playing", false);
     if (!(punchAt >= loopStart && punchAt < loopStop)) return;
-    for (const track of armedTracks) this.finishTake(uid, track, { startTick: punchAt, stopTick: punchAt + 96e9 * 4 });
+    const elapsed = Math.max(0, (Date.now() - punchedAt) / 1e3);
+    const end = Math.min(this.tickAfter(sessionPath, punchAt, elapsed), loopStop);
+    for (const track of armedTracks) {
+      const stopTick = Math.max(Math.min(progress.get(track) ?? 0, loopStop), end, punchAt + 1);
+      this.finishTake(uid, track, { startTick: punchAt, stopTick: Math.round(stopTick) });
+    }
   }
   /** @internal Tracks armed when each session's record pass began. */
   recording = /* @__PURE__ */ new Map();
@@ -5950,7 +6382,7 @@ var MockEngine = class _MockEngine {
     const sessionUid = /^\/sessions\/([^/]+)\//.exec(controlPath)?.[1];
     if (!before || sessionUid === void 0 || this.transactionsOpen(sessionUid) > 0) return;
     if (_MockEngine.CONTROL_VIEWS.every((v) => before[v] === after[v])) return;
-    const entry = { uid: `undo${++this.undoSerial}`, restore: [{ path: controlPath, before, after }] };
+    const entry = { uid: `undo${++this.undoSerial}`, name: undoEntryName(controlPath), restore: [{ path: controlPath, before, after }] };
     const record = () => this.recordUndo(sessionUid, entry);
     if (this.undoEntryDelayMs > 0) {
       this.pendingDeliveries++;
@@ -5961,42 +6393,75 @@ var MockEngine = class _MockEngine {
       }, this.undoEntryDelayMs);
     } else record();
   }
+  /**
+   * Record an undo entry named `name` on a session as a new action would, with nothing for an
+   * undo to restore: it becomes the current entry in `undo_queues`, and the entries an undo
+   * left to redo are removed (fact 281). For testing an undo history without driving edits.
+   *
+   * @example
+   * engine.addUndoEntry('abc', 'Set Marker');
+   * await engine.settled();
+   */
+  addUndoEntry(sessionUid, name) {
+    const uid = `undo${++this.undoSerial}`;
+    this.recordUndo(sessionUid, { uid, name, restore: [] });
+    return uid;
+  }
+  undoHistory(sessionUid) {
+    let history = this.undoHistories.get(sessionUid);
+    if (!history) {
+      history = { entries: [], pos: 0 };
+      this.undoHistories.set(sessionUid, history);
+    }
+    return history;
+  }
   recordUndo(sessionUid, entry) {
-    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
-    stacks.undo.push(entry);
-    stacks.redo = [];
-    this.undoStacks.set(sessionUid, stacks);
+    const history = this.undoHistory(sessionUid);
+    const queues = `/sessions/${sessionUid}/undo_queues`;
+    for (const gone of history.entries.splice(history.pos)) this.removeNode(`${queues}/${gone.uid}`);
+    const recorded = { ...entry, rowid: ++this.undoRowid };
+    history.entries.push(recorded);
+    for (const gone of history.entries.splice(0, Math.max(0, history.entries.length - MOCK_UNDO_LIMIT))) this.removeNode(`${queues}/${gone.uid}`);
+    history.pos = history.entries.length;
+    if (this.has(queues)) {
+      this.addNode(`${queues}/${recorded.uid}`, { properties: { type: "undo_queue", rowid: recorded.rowid, uid: recorded.uid, name: recorded.name }, readOnly: ["rowid", "uid"] });
+    }
     this.publishUndo(sessionUid);
   }
   publishUndo(sessionUid) {
-    const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+    const history = this.undoHistory(sessionUid);
     const path = `/sessions/${sessionUid}`;
-    this.setValue(path, "undo_uid", stacks.undo.at(-1)?.uid ?? null);
-    this.setValue(path, "can_undo", stacks.undo.length > 0);
-    this.setValue(path, "can_redo", stacks.redo.length > 0);
+    this.setValue(path, "undo_uid", history.entries[history.pos - 1]?.uid ?? null);
+    this.setValue(path, "can_undo", history.pos > 0);
+    this.setValue(path, "can_redo", history.pos < history.entries.length);
   }
   /**
-   * @internal `undo`/`redo`: moves `undo_uid`, then pushes the restored values, and answers
-   * `{ uid }`, or `null` with nothing to undo or redo (fact 251). A redone entry gets a new uid.
+   * @internal `undo`/`redo` of `count` steps (default 1), one at a time: each moves `undo_uid`,
+   * then pushes the values it restored (fact 251). Answers `{ uid }` of the entry it ended on
+   * (the origin's after undoing everything), or `null` with nothing to undo or redo. An entry
+   * keeps its uid when redone (fact 281).
    */
-  undoRedo(sessionUid, which) {
-    const stacks = this.undoStacks.get(sessionUid);
-    const from = which === "undo" ? stacks?.undo : stacks?.redo;
-    const entry = from?.pop();
-    if (stacks && entry) {
-      if (which === "redo") entry.uid = `undo${++this.undoSerial}`;
-      (which === "undo" ? stacks.redo : stacks.undo).push(entry);
+  undoRedo(sessionUid, which, count = 1) {
+    const history = this.undoHistories.get(sessionUid);
+    let steps = 0;
+    while (history && steps < Math.max(1, count)) {
+      const entry = which === "undo" ? history.entries[history.pos - 1] : history.entries[history.pos];
+      if (!entry) break;
+      history.pos += which === "undo" ? -1 : 1;
+      steps++;
       this.publishUndo(sessionUid);
       for (const r of entry.restore) {
         const values = which === "undo" ? r.before : r.after;
         for (const [prop, v] of Object.entries(values)) if (this.has(r.path)) this.setValue(r.path, prop, v);
       }
     }
-    return entry ? { uid: entry.uid } : null;
+    if (!history || steps === 0) return null;
+    return { uid: history.entries[history.pos - 1]?.uid ?? UNDO_ORIGIN };
   }
-  /** The undo entries of a session, oldest first, as uids. */
+  /** The applied undo entries of a session, oldest first, as uids (not those left to redo). */
   undoEntries(sessionUid) {
-    return (this.undoStacks.get(sessionUid)?.undo ?? []).map((e) => e.uid);
+    const history = this.undoHistories.get(sessionUid);
+    return history ? history.entries.slice(0, history.pos).map((e) => e.uid) : [];
   }
   /** @internal Open a transaction on a session (`begin_transaction`). */
   openTransaction(sessionUid, continuous) {
@@ -6015,6 +6480,10 @@ var MockEngine = class _MockEngine {
       for (const h of held) this.push(h.message, h.except);
     }
     return true;
+  }
+  /** @internal True while a batch (not a continuous) transaction is open on a session (fact 258). */
+  batchOpen(sessionUid) {
+    return this.openTransactions.get(sessionUid)?.includes(false) ?? false;
   }
   /** The number of transactions open on a session: one a client left open stays (fact 249). */
   transactionsOpen(sessionUid) {
@@ -6061,6 +6530,15 @@ function parseQuery(path) {
   }
   return params;
 }
+function subscriptionWants(sub, eventPath) {
+  if (!eventMatches(sub.path, eventPath)) return false;
+  if (excludedBelow(sub.path, eventPath, sub.wireExcluded)) return false;
+  if (sub.recursive.size === 0 && excludedBelow(sub.path, eventPath, "meters")) {
+    const rest = eventPath.slice(sub.path.length).split("/").filter((s) => s !== "");
+    return rest.length <= 1;
+  }
+  return true;
+}
 var MockPort = class {
   /** @internal */
   constructor(engine) {
@@ -6084,14 +6562,24 @@ var MockPort = class {
   post(path, data) {
     return this.request("post", path, data);
   }
-  subscribe(path, handler, _options) {
+  subscribe(path, handler, options) {
     let sub = this.subscriptions.get(path);
     if (!sub) {
-      sub = { path, handlers: /* @__PURE__ */ new Set() };
+      sub = { path, handlers: /* @__PURE__ */ new Set(), excluded: /* @__PURE__ */ new Map(), wireExcluded: "", recursive: /* @__PURE__ */ new Set() };
       this.subscriptions.set(path, sub);
-      void this.request("subscribe", path, void 0).catch(() => void 0);
     }
+    const created = sub.handlers.size === 0;
     sub.handlers.add(handler);
+    sub.excluded.set(handler, options?.recursive === true ? options.excludedNames ?? [] : []);
+    if (options?.recursive === true) sub.recursive.add(handler);
+    else sub.recursive.delete(handler);
+    const excluded = sub.recursive.size === 0 ? "" : sharedExclusions([...sub.recursive].map((h) => sub.excluded.get(h) ?? []));
+    if (created || excluded !== sub.wireExcluded) {
+      sub.wireExcluded = excluded;
+      const params = options?.recursive === true ? { recursive: "1" } : {};
+      if (excluded !== "") params["excluded_names"] = excluded;
+      void this.request("subscribe", appendParams(path, params), void 0).catch(() => void 0);
+    }
     let active = true;
     return () => {
       if (!active) return;
@@ -6099,6 +6587,9 @@ var MockPort = class {
       const current = this.subscriptions.get(path);
       if (!current) return;
       current.handlers.delete(handler);
+      current.excluded.delete(handler);
+      current.recursive.delete(handler);
+      current.wireExcluded = current.recursive.size === 0 ? "" : sharedExclusions([...current.recursive].map((h) => current.excluded.get(h) ?? []));
       if (current.handlers.size === 0) {
         this.subscriptions.delete(path);
         void this.request("unsubscribe", path, void 0).catch(() => void 0);
@@ -6135,7 +6626,7 @@ var MockPort = class {
   wantsEvent(path) {
     if (this.status !== "connected") return false;
     for (const sub of this.subscriptions.values()) {
-      if (eventMatches(sub.path, path)) return true;
+      if (subscriptionWants(sub, path)) return true;
     }
     return false;
   }
@@ -6143,7 +6634,7 @@ var MockPort = class {
   deliver(event) {
     if (this.status !== "connected") return;
     for (const sub of this.subscriptions.values()) {
-      if (!eventMatches(sub.path, event.path)) continue;
+      if (!subscriptionWants(sub, event.path)) continue;
       for (const handler of sub.handlers) handler(event);
     }
   }
@@ -6380,11 +6871,13 @@ export {
   encodePayload,
   encodeRequest,
   eventMatches,
+  excludedBelow,
   expandMulti,
   float,
   getOptionsToParams,
   joinPath,
   propertyValue,
+  sharedExclusions,
   splitPath,
   stripValueSuffix,
   toEvent

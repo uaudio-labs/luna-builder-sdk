@@ -1,6 +1,6 @@
 /**
  * Live lane for `session.record()` (fact 75) and the take in progress, `session.recordTakes`
- * (fact 149).
+ * (fact 149), and that a take punched in outside the loop marks keeps its length (fact 271).
  *
  * **This rolls the transport in record on the first device input.** It is skipped unless
  * `UA_LIVE_RECORD=1` is set as well as `UA_LIVE=1`, because the other live tests never
@@ -112,6 +112,25 @@ describe.skipIf(!live)('live: record', () => {
     // Once it is a clip the take in progress is gone.
     await Luna.settle(() => session.recordTakes.forTrack(track!).length === 0, 'take gone');
     expect(seen!.disposed).toBe(true);
+  }, 60_000);
+
+  it('keeps a whole take punched in outside the loop marks (fact 271)', async () => {
+    expect(track).toBeDefined();
+    const inputs = await luna.audioInputs();
+    const t = session.transport;
+    const loopWas = [t.loopStart.value, t.loopStop.value];
+    // Marks ending well before the punch: one bar past them used to end the take.
+    await t.setLoop(0, 4 * B);
+    try {
+      const take = await session.record({ track: track!, inputUid: inputs[0]!.uid, startTick: 32 * B, seconds: 10 });
+      if (take.sourceUid.value) sourceUids.push(take.sourceUid.value);
+      const timeline = session.musical.timeline;
+      const seconds = timeline.seconds(take.stop.value!) - timeline.seconds(take.start.value!);
+      expect(seconds).toBeGreaterThan(9.5);
+      expect([t.loopStart.value, t.loopStop.value]).toEqual([0, 4 * B]);
+    } finally {
+      if (loopWas[0] !== undefined && loopWas[1] !== undefined) await t.setLoop(loopWas[0], loopWas[1]).catch(() => undefined);
+    }
   }, 60_000);
 
   it('left nothing armed or rolling', async () => {

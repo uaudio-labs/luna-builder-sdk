@@ -207,3 +207,30 @@ describe('Effect.controls follows the plugin (fact 250)', () => {
     await luna.close();
   });
 });
+
+describe('MockEngine track slots by track type (fact 259)', () => {
+  const effects = Array.from({ length: 8 }, (_, i) => `effect_${i}`);
+
+  it('gives an instrument track a MIDI effect and an instrument slot and no record FX', async () => {
+    const { engine, session } = await connected({});
+    const [track] = await session.newTrack({ trackType: 'instrument', stemFormat: 'stereo' });
+    await track!.effects.load();
+    expect(track!.effects.items.map((e) => e.id)).toEqual(['midi_0', 'instrument', 'tape', 'console', 'reserved_0', ...effects, 'sidechain_filter']);
+    expect(engine.children(`${track!.path}/effects`)).not.toContain('record_fx_0');
+  });
+
+  it('loads an instrument into the instrument slot', async () => {
+    const SYNTH = 'uaudio_shape';
+    const { engine, session } = await connected({});
+    engine.addPlugin(SYNTH, { name: 'Shape', effectType: 'instrument' });
+    const [track] = await session.newTrack({ trackType: 'instrument', stemFormat: 'stereo' });
+    const slot = await track!.insert(SYNTH, 'instrument');
+    expect(slot?.id).toBe('instrument');
+    expect(engine.value(`${track!.path}/effects/instrument`, 'plugin_id')).toBe(SYNTH);
+  });
+
+  it('keeps the audio track layout', async () => {
+    const { vocal } = await connected({});
+    expect(vocal.effects.items.map((e) => e.id)).toEqual(['tape', 'console', 'reserved_0', ...effects, 'sidechain_filter', 'record_fx_0', 'record_fx_1', 'record_fx_2', 'record_fx_3']);
+  });
+});

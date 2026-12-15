@@ -14,7 +14,7 @@
 import type { Client } from '../client/client';
 import { derived, type Prop, type WritableProp } from '../store/prop';
 import { UAError, Unsupported } from '../wire/errors';
-import type { Unsubscribe } from '../wire/port';
+import { splitPath, type Unsubscribe } from '../wire/port';
 import { AudioSource, sourceFilePath } from './audio-source';
 import { SourceUsage } from './source-usage';
 import { SessionPackage } from './workspace';
@@ -22,6 +22,7 @@ import { Bus, type FolderMode } from './bus';
 import type { Channel } from './channel';
 import type { Effect, SetPluginOptions } from './effect';
 import { followUndo, undoEntriesRecorded } from './undo';
+import { currentUndoRowid, UNDO_ORIGIN_UID, UndoEntry } from './undo-history';
 import { Collection } from './collection';
 import { RecordTakes } from './record';
 import { Context } from './context';
@@ -31,6 +32,7 @@ import { Groups } from './groups';
 import { SessionStorage } from './storage';
 import { Musical } from './musical';
 import { Node } from './node';
+import { forgetOnFailure } from './once';
 import { requireFadeShape, type Clip } from './clip';
 import type { FadeShape } from './compiled-clip';
 import { Playlist } from './playlist';
@@ -39,7 +41,7 @@ import { plannedOrder } from './order';
 import { requireTick, settle } from './settle';
 import { Render } from './system';
 import { Track, type TrackType } from './track';
-import { TICKS_PER_BEAT } from './ticks';
+import { TICKS_PER_BEAT, secondsToTicks } from './ticks';
 import { Transport } from './transport';
 
 /**
@@ -51,10 +53,31 @@ export type SoloMode = 'latching' | 'exclusive';
 const SYSTEM_TRACK_TYPES = new Set<string>(['click', 'count_in']);
 
 /**
- * How far past the punch point {@link Session.record} widens `loop_stop` when it has to.
- * One bar of 4/4 at any tempo is plenty: the gate is on the punch point, not the take's end.
+ * Session folders that grow with the session (a playlist holds its clips, a track or bus its
+ * plugins and their parameters). `ready()` reads them one member at a time.
+ */
+const SPLIT_FOLDERS: ReadonlySet<string> = new Set(['playlists', 'tracks', 'buses']);
+
+/** Left out of the session subscription `ready()` makes (fact 262). */
+const SESSION_EXCLUDED_NAMES = ['meters'] as const;
+
+/** Reads `ready()` keeps in flight at once. */
+const READ_CONCURRENCY = 4;
+
+/**
+ * No longer used: {@link Session.record} now widens `loop_stop` past the longest take the pass
+ * can make, because LUNA stops capturing at `loop_stop` (fact 271). The gate is on the take's
+ * end as well as the punch point, so a fixed one-bar margin cut takes short.
+ *
+ * @deprecated Kept so code that imports it still builds; it will be removed.
  */
 export const RECORD_LOOP_MARGIN_TICKS = TICKS_PER_BEAT * 4;
+
+/**
+ * Seconds past the longest take that {@link Session.record} leaves before `loop_stop`, for the
+ * stop itself to land (fact 271).
+ */
+const RECORD_STOP_MARGIN_SECONDS = 10;
 
 /** Properties a clip needs before a take can be drawn. */
 const CLIP_PROPS = ['uid', 'name', 'start', 'stop', 'source_start', 'source_stop', 'source_uid', 'clip_type', 'gain', 'bypass', 'render_source_uid', 'render_state', 'midi_source_start'];
@@ -70,7 +93,7 @@ export interface RecordOptions {
   seconds?: number;
   /** Abort the pass early. */
   signal?: AbortSignal;
-  /** Cap on a signal-only pass. Default 600. */
+  /** Cap on the pass, in seconds, with or without `seconds`. Default 600. */
   maxSeconds?: number;
 }
 
@@ -127,6 +150,24 @@ export interface BounceOptions {
   outputPaths?: string[];
   /** Absolute ticks to render; applied as the timeline selection and restored afterwards. */
   range?: { startTick: number; stopTick: number };
+}
+
+/** Options for {@link Session.bounceRange}. */
+export interface BounceRangeOptions {
+  /** The track or bus to render, or its uid. */
+  track: string | { readonly id: string };
+  /** Absolute ticks to render, start included. */
+  startTick: number;
+  /** Absolute ticks, after `startTick`. The source is this range long. */
+  stopTick: number;
+  /** The new source's name. Default `'Bounce'`. */
+  name?: string;
+  /** Where in the channel to take the audio. Default `'post_pan'`, as {@link Session.bounce}. */
+  recordPoint?: BounceOptions['recordPoint'];
+  /** Render in real time instead of offline. */
+  realTime?: boolean;
+  /** How long to wait for the workspace to list the new source after the render ends. Default 30 s. */
+  timeoutMs?: number;
 }
 
 export interface ExportOptions {
@@ -188,9 +229,16 @@ export interface InsertClipOptions {
   startTick: number;
   /** Timeline stop, in ticks; after `startTick`. */
   stopTick: number;
-  /** Offset into the source, in nanoseconds. With `copyOf`, defaults to that clip's. */
+  /**
+   * Offset into the source, in nanoseconds. Default 0; with `copyOf`, that clip's.
+   */
   sourceStartNs?: number;
-  /** End in the source, in nanoseconds. With `copyOf`, defaults to that clip's. */
+  /**
+   * End in the source, in nanoseconds, after `sourceStartNs`. Required for an audio or video
+   * clip (with `copyOf`, defaults to that clip's): without it LUNA makes a clip that plays but
+   * never draws its waveform (fact 264), so the SDK rejects the call with `out_of_range`. The
+   * whole file is `sourceStartNs: 0, sourceStopNs: source.length.value`. A MIDI clip ignores it.
+   */
   sourceStopNs?: number;
   /** With `copyOf`, defaults to that clip's name. */
   name?: string;
@@ -305,11 +353,27 @@ export class Session extends Node {
   readonly canUndo: Prop<boolean>;
   readonly canRedo: Prop<boolean>;
   /**
-   * The uid of the newest undo entry, `null` when there is none: it moves when an edit is
-   * recorded and on every undo or redo. A touched control write's entry is recorded about
-   * 100 ms after the write resolves (fact 251).
+   * The uid of the current undo entry, the one the next undo would undo: it moves to a new
+   * entry when an edit is recorded, and back and forth on every undo or redo. `null` with no
+   * entry to undo. A touched control write's entry is recorded about 100 ms after the write
+   * resolves (fact 251). Read-only: LUNA refuses a write (fact 281); use {@link undoTo}.
    */
   readonly undoUid: Prop<string | null>;
+  /**
+   * The undo history, origin first in rowid order: the applied entries and those an undo
+   * left to redo, each with its {@link UndoEntry.state} (fact 281). Entries from every client
+   * appear. `await session.undoHistory.load()` before the first read.
+   *
+   * @example
+   * await session.undoHistory.load();
+   * session.undoHistory.items.map((e) => `${e.state.value === 'current' ? '>' : ' '} ${e.name.value}`);
+   */
+  get undoHistory(): Collection<UndoEntry> {
+    this.undoCollection ??= new Collection<UndoEntry>(this.client, `${this.path}/undo_queues`, (p) => new UndoEntry(this.client, p, this.currentUndoRowid), { levels: 2, commands: false, flatvalue: true });
+    return this.undoCollection;
+  }
+  private undoCollection: Collection<UndoEntry> | undefined;
+  private readonly currentUndoRowid: Prop<number>;
   readonly changeCount: Prop<number>;
   /**
    * The session's solo mode, writable (fact 157). LUNA refuses any value but the two
@@ -370,7 +434,7 @@ export class Session extends Node {
    * const muteFocused = async () => {
    *   const channel = session.focusedChannel.value;
    *   if (!channel) return; // nothing focused: do nothing rather than guess
-   *   await channel.mute.set(!channel.mute.value);
+   *   await channel.mute.toggle(); // or channel.mute.real.set(true) for an explicit state
    * };
    * session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));
    */
@@ -393,6 +457,7 @@ export class Session extends Node {
     this.canUndo = this.prop<boolean>('can_undo');
     this.canRedo = this.prop<boolean>('can_redo');
     this.undoUid = this.prop<string | null>('undo_uid');
+    this.currentUndoRowid = currentUndoRowid(() => this.undoHistory, this.undoUid);
     this.changeCount = this.prop<number>('change_count');
     this.soloMode = this.writableProp<SoloMode>('solo_mode');
     this.tempoEstablished = this.prop<boolean>('tempo_established');
@@ -444,13 +509,62 @@ export class Session extends Node {
    * Idempotent; resolves when the initial state is in the cells.
    */
   ready(): Promise<void> {
-    if (!this.readyPromise) {
-      const watch = this.client.store.watch(this.path, { recursive: true, load: { flatvalue: true, commands: false } });
-      this.watchRelease = watch.release;
-      // Open plugin editors live in /gui, outside the session subtree (effect.editorOpen, fact 126).
-      this.readyPromise = watch.ready.then(() => Promise.all([this.tracks.load(), this.buses.load(), this.playlists.load(), this.musical.ready(), this.markers.load(), this.contexts.load(), this.recordTakes.load(), this.client.gui.watchPluginWindows()])).then(() => undefined);
-    }
+    this.readyPromise ??= this.startReady();
     return this.readyPromise;
+  }
+
+  private startReady(): Promise<void> {
+    // Subscribe to the whole subtree, but read it in pieces: LUNA builds a read's reply on its
+    // main thread, so one recursive read of a big session froze LUNA for seconds (about
+    // 0.15 ms per clip, HBH-36849). Pieces let LUNA's UI run between them.
+    // Without meters: LUNA pushes every meter's level many times a second, and a page that
+    // shows none would get them all (HBH-36852). `Meter.onChange` subscribes its own meter.
+    const watch = this.client.store.watch(this.path, { recursive: true, excludedNames: SESSION_EXCLUDED_NAMES, load: false });
+    this.watchRelease = watch.release;
+    // Open plugin editors live in /gui, outside the session subtree (effect.editorOpen, fact 126).
+    const ready = this.loadTree()
+      .then(() => Promise.all([this.tracks.load(), this.buses.load(), this.playlists.load(), this.musical.ready(), this.markers.load(), this.contexts.load(), this.recordTakes.load(), this.client.gui.watchPluginWindows()]))
+      .then(() => undefined);
+    // A failed read (a timeout while LUNA is busy loading, say) must not answer every later
+    // call: as a failed first load of a watch does, drop the subscription, so the next call
+    // subscribes and reads again.
+    return forgetOnFailure(ready, (failed) => {
+      if (this.readyPromise !== failed) return;
+      watch.release();
+      if (this.watchRelease === watch.release) this.watchRelease = undefined;
+      this.readyPromise = undefined;
+    });
+  }
+
+  /**
+   * Read the whole session subtree as {@link ready} needs it, a piece at a time: the session
+   * node with its folder names, then each folder, with the folders that grow with the
+   * session ({@link SPLIT_FOLDERS}) read one member at a time. At most
+   * {@link READ_CONCURRENCY} reads are in flight, so LUNA's main thread is free between them.
+   */
+  private async loadTree(): Promise<void> {
+    const store = this.client.store;
+    const opts = { flatvalue: true, commands: false } as const;
+    await store.load(this.path, { ...opts, levels: 1 });
+    const folders = store.children(this.path).value ?? [];
+    // Each folder's own read comes before its members' reads: a member read sent later is newer,
+    // so the folder's bare listing of a member never overwrites what the member read brought.
+    const memberReads: string[] = [];
+    await inPool(folders, READ_CONCURRENCY, async (folder) => {
+      const path = `${this.path}/${folder}`;
+      if (!SPLIT_FOLDERS.has(folder)) {
+        await store.load(path, { ...opts, recursive: true });
+        return;
+      }
+      await store.load(path, { ...opts, levels: 1 });
+      for (const name of store.children(path).value ?? []) memberReads.push(`${path}/${name}`);
+    });
+    await inPool(memberReads, READ_CONCURRENCY, async (path) => {
+      await store.load(path, { ...opts, recursive: true });
+      // Removed since its folder was listed: the read brought back an empty node, not a member.
+      const { node, name } = splitPath(path);
+      if (!(store.children(node).value ?? []).includes(name)) store.forget(path);
+    });
   }
 
   /**
@@ -589,6 +703,32 @@ export class Session extends Node {
   }
 
   /**
+   * LUNA's click (metronome) track, once tracks are loaded: the system track with
+   * `trackType` `'click'`. `undefined` before then. Its outputs are the click's main and
+   * cue sends.
+   *
+   * @example
+   * await session.tracks.load();
+   * const click = session.clickTrack;
+   * label.textContent = click ? `${click.name.value}: ${click.outputs.items.length} outputs` : 'No click track';
+   */
+  get clickTrack(): Track | undefined {
+    return this.tracks.items.find((t) => t.trackType.value === 'click');
+  }
+
+  /**
+   * LUNA's count-in track, once tracks are loaded: the system track with `trackType`
+   * `'count_in'`. `undefined` before then.
+   *
+   * @example
+   * await session.tracks.load();
+   * label.textContent = session.countInTrack?.name.value ?? '';
+   */
+  get countInTrack(): Track | undefined {
+    return this.tracks.items.find((t) => t.trackType.value === 'count_in');
+  }
+
+  /**
    * Every track and bus in LUNA's order (fact 137): one `order` runs 1..N across both, each
    * folder followed at once by everything inside it. This includes LUNA's system tracks
    * (click, count-in) and buses (master, cues); filter on `trackType` and `busType` for what
@@ -637,7 +777,7 @@ export class Session extends Node {
    * // A track and its clip as one undo entry.
    * await session.transaction('Add loop', async () => {
    *   const [track] = await session.newTrack({ name: 'Loop', stemFormat: 'stereo' });
-   *   await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+   *   await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
    * });
    */
   async newTrack(options: NewTrackOptions = {}): Promise<Track[]> {
@@ -898,6 +1038,47 @@ export class Session extends Node {
     return this.undoOrRedo('redo', count);
   }
 
+  /**
+   * Undo or redo until `uid` is the current entry, in one `undo` or `redo` command, as clicking
+   * a line of LUNA's undo history does (fact 281). Loads {@link undoHistory} if needed. Resolves
+   * once {@link undoUid} is `uid` and LUNA has pushed what changed; nothing is sent when it
+   * already is. Rejects with `not_found` for a uid not in the history, and with `undo_stopped`
+   * (naming the entry LUNA stopped on) when LUNA ends elsewhere.
+   *
+   * @example
+   * await session.undoHistory.load();
+   * const steps = session.undoHistory.items;
+   * await session.undoTo(steps[steps.length - 3]!.id);   // two steps back, in one command
+   */
+  async undoTo(uid: string): Promise<void> {
+    await this.ready();
+    const history = this.undoHistory;
+    await history.load();
+    await history.membersReady();
+    await undoEntriesRecorded(this.client, this.uid);
+    const where = { path: `${this.path}/undo_queues` };
+    const target = history.byId(uid);
+    if (!target || target.rowid.value === undefined) throw new UAError('not_found', `undoTo(): no undo entry ${uid} in this session`, where);
+    if (this.undoUid.value === undefined) throw new UAError('unavailable', "undoTo(): LUNA has not reported the session's undo_uid", { path: this.path });
+    const at = (u: string | null | undefined) => history.byId(u ?? UNDO_ORIGIN_UID);
+    const current = at(this.undoUid.value)?.rowid.value;
+    if (current === undefined) throw new UAError('not_found', `undoTo(): the current undo entry ${String(this.undoUid.value)} is not in the history`, where);
+    const goal = target.rowid.value;
+    if (goal === current) return;
+    const lo = Math.min(goal, current);
+    const hi = Math.max(goal, current);
+    const steps = history.items.filter((e) => (e.rowid.value ?? -1) > lo && (e.rowid.value ?? -1) <= hi).length;
+    // LUNA answers `{ uid }` of the entry it ended on (fact 281): judge by that, not by how far
+    // the `undo_uid` pushes have got, which arrive one per step.
+    const reply = (await this.undoOrRedo(goal < current ? 'undo' : 'redo', steps)) as { uid?: string } | null | undefined;
+    const landed = reply?.uid;
+    if (landed !== uid && !(landed === undefined && (this.undoUid.value ?? UNDO_ORIGIN_UID) === uid)) {
+      const name = landed === undefined ? undefined : at(landed)?.name.value;
+      throw new UAError('undo_stopped', `undoTo(): LUNA stopped on ${name ? `"${name}" (${landed})` : String(landed ?? this.undoUid.value)}, not ${uid}`, { path: this.path });
+    }
+    await settle(() => (this.undoUid.value ?? UNDO_ORIGIN_UID) === uid, 'undoTo()', { path: this.path, disposed: () => this.disposed });
+  }
+
   private async undoOrRedo(command: 'undo' | 'redo', count: number): Promise<unknown> {
     await undoEntriesRecorded(this.client, this.uid);
     // Nothing to follow when the session's undo state is not followed, or inside a transaction.
@@ -1074,16 +1255,23 @@ export class Session extends Node {
    * nanoseconds (fact 16).
    *
    * `sourceUid` is required for every clip type, MIDI included: LUNA answers
-   * `uasrv.invalid_property` without one (fact 112). To start a MIDI clip of your own, write
+   * `uasrv.invalid_property` without one (fact 112). An audio or video clip also needs the part
+   * of its source it plays: `sourceStopNs` (and `sourceStartNs` when not 0), nanoseconds into
+   * the file, `source.length.value` for all of it. LUNA would store a missing span as 0..0, a
+   * clip that plays but never draws its waveform, so the SDK rejects the call with
+   * `out_of_range` before sending it (fact 264). To start a MIDI clip of your own, write
    * its notes with {@link Playlist.createNotes}, which makes the clip. With `copyOf` the new
    * clip is a copy of another (its gain, fades, warps and MIDI), and the source, its offsets
    * and the name default to that clip's (fact 135).
    *
    * Inside a batch {@link transaction} this resolves at once to the clip with its `id` set
    * and its props `undefined` until the commit, as {@link newTrack} does.
+   * For a track made in that same batch, give `playlistUid` or make the track before the batch:
+   * otherwise the SDK asks LUNA for the clip's playlist with `get_clip_info`, which can hang
+   * LUNA 3.1.2 and earlier until it is force quit (fact 258).
    *
    * @example
-   * const clip = await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: Luna.WHOLE_NOTE });
+   * const clip = await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: source.length.value! });
    * clip.start.value; // 0
    *
    * @example
@@ -1097,9 +1285,21 @@ export class Session extends Node {
     if (options.trackUid !== undefined) payload['track_uid'] = options.trackUid;
     if (options.playlistUid !== undefined) payload['playlist_uid'] = options.playlistUid;
     // LUNA's copy overwrites these with what the call sends, 0 or '' when left out (fact 135).
-    const sourceStart = options.sourceStartNs ?? copy?.sourceStart.value;
+    let sourceStart = options.sourceStartNs ?? copy?.sourceStart.value;
     const sourceStop = options.sourceStopNs ?? copy?.sourceStop.value;
     const name = options.name ?? copy?.name.value;
+    // LUNA stores a missing span as 0..0: the clip plays, but its waveform never draws
+    // (fact 264). An audio or video clip must say which part of its source it shows. With no
+    // source at all LUNA's own refusal (fact 112) says more, so that goes through.
+    const kind = copy ? copy.clipType.value : (options.clipType ?? 'audio');
+    if (kind !== 'midi' && sourceUid) {
+      sourceStart ??= 0;
+      const where = { path: `${this.path}/insert_clip` };
+      const fix = 'give sourceStopNs (and sourceStartNs if not 0), in nanoseconds: the whole file is sourceStartNs: 0, sourceStopNs: source.length.value';
+      if (sourceStop === undefined) throw new UAError('out_of_range', `insertClip(): no source span; ${fix}`, where);
+      if (!Number.isFinite(sourceStart) || sourceStart < 0) throw new UAError('out_of_range', `insertClip(): sourceStartNs must be 0 or more; ${fix}`, where);
+      if (!Number.isFinite(sourceStop) || sourceStop <= sourceStart) throw new UAError('out_of_range', `insertClip(): sourceStopNs must be after sourceStartNs; ${fix}`, where);
+    }
     if (sourceStart !== undefined) payload['source_start'] = sourceStart;
     if (sourceStop !== undefined) payload['source_stop'] = sourceStop;
     if (name !== undefined) payload['name'] = name;
@@ -1112,7 +1312,8 @@ export class Session extends Node {
     if (!uid) throw new UAError('invalid_response', 'insert_clip answered without a clip uid', { path: `${this.path}/insert_clip` });
 
     // The playlist: given, the track's active one, or (a track made in this same batch) LUNA's
-    // record of the clip, which reads the session database the batch writes to (fact 135).
+    // record of the clip, which reads the session database the batch writes to (fact 135). On
+    // LUNA 3.1.2 and earlier that call can hang LUNA inside a batch (fact 258).
     let playlistUid = options.playlistUid ?? (options.trackUid !== undefined ? this.tracks.byId(options.trackUid)?.playlistUid.value : undefined);
     if (!playlistUid) {
       const info = (await this.post('get_clip_info', { session_uid: this.uid, clip_uid: uid })) as { playlist_uid?: unknown } | null;
@@ -1360,7 +1561,7 @@ export class Session extends Node {
    *   bytes: fileInput.files[0],
    *   onProgress: (sent, total) => (bar.value = sent / total),
    * });
-   * await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+   * await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value! });
    */
   async uploadFile(options: UploadOptions): Promise<AudioSource> {
     await this.ready();
@@ -1431,7 +1632,7 @@ export class Session extends Node {
    * const [path] = await luna.gui.chooseFiles({ filters: ['*.wav'] });
    * if (path) {
    *   const source = await session.importPath(path);
-   *   await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT });
+   *   await session.insertClip({ trackUid: track.id, sourceUid: source.id, startTick: 0, stopTick: 4 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value! });
    * }
    * const midi = await session.importPath('/Users/me/groove.mid', { type: 'midi' });   // { uid, type: 'midi', name }
    */
@@ -1538,6 +1739,37 @@ export class Session extends Node {
   }
 
   /**
+   * Render `track` (a track or bus) from `startTick` to `stopTick` into a new audio source in
+   * this session, and resolve to it once the render has finished and the workspace lists it
+   * (fact 274). The source is the range's length; no track or clip is made, so pass its `id`
+   * to {@link insertClip} to place it. A wrapper of {@link bounce}: the timeline selection is
+   * set for the render and put back after. A render that is aborted or fails rejects as
+   * `render.done()` does.
+   *
+   * @example
+   * const B = Luna.TICKS_PER_BEAT;
+   * const source = await session.bounceRange({ track: vocal, startTick: 4 * B, stopTick: 12 * B, name: 'Vocal bars 2-3' });
+   * await session.insertClip({ trackUid: copy.id, sourceUid: source.id, startTick: 0, stopTick: 8 * B, sourceStopNs: source.length.value! });
+   */
+  async bounceRange(options: BounceRangeOptions): Promise<AudioSource> {
+    requireTick(options.startTick, 'startTick');
+    requireTick(options.stopTick, 'stopTick');
+    if (!(options.stopTick > options.startTick)) throw new UAError('out_of_range', `bounceRange(): stopTick ${options.stopTick} is not after startTick ${options.startTick}`, { path: this.path });
+    const channelUid = typeof options.track === 'string' ? options.track : options.track.id;
+    await this.loadSources();
+    const bounceOptions: BounceOptions = { channelUids: [channelUid], name: options.name ?? 'Bounce', range: { startTick: options.startTick, stopTick: options.stopTick } };
+    if (options.recordPoint !== undefined) bounceOptions.recordPoint = options.recordPoint;
+    if (options.realTime !== undefined) bounceOptions.realTime = options.realTime;
+    const { render, fileUids } = await this.bounce(bounceOptions);
+    await render.done();
+    const source = await this.listedSource(fileUids[0]!, options.timeoutMs ?? 30_000);
+    // The folder can push the new name before its properties are read: read them, so
+    // `length` and `name` are there when this resolves.
+    if (source.length.value === undefined) await source.reload({ children: false, commands: false, flatvalue: true });
+    return source;
+  }
+
+  /**
    * LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
    * 320 kbit/s VBR), into the package's `Exported Files` folder, named
    * `<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
@@ -1627,7 +1859,9 @@ export class Session extends Node {
    *
    * LUNA punches in only when the punch point lies inside `loop_start..loop_stop`, looping on
    * or not; outside it the transport rolls, the count-in completes and nothing is captured.
-   * The marks are therefore widened around the punch and put back afterwards.
+   * It also stops capturing at `loop_stop` (fact 271). The marks are therefore widened from the
+   * punch to past the longest take the pass can make (`seconds`, capped by `maxSeconds`, at the
+   * session's tempo), and put back once the transport has stopped.
    *
    * The capture is always stopped and the track disarmed, even on error.
    *
@@ -1664,25 +1898,35 @@ export class Session extends Node {
     await this.client.store.load(this.path, { children: false, commands: false, propfilter: ['play_start', 'loop_start', 'loop_stop'] });
     const punchAt = options.startTick ?? this.transport.playStart.value ?? 0;
     const loopWas = { start: this.transport.loopStart.value, stop: this.transport.loopStop.value };
+    const maxSeconds = options.maxSeconds ?? 600;
+    const takeEnd = this.tickAfterSeconds(punchAt, Math.min(options.seconds ?? maxSeconds, maxSeconds) + RECORD_STOP_MARGIN_SECONDS);
     let widened = false;
-    if (loopWas.start !== undefined && loopWas.stop !== undefined && !(punchAt >= loopWas.start && punchAt < loopWas.stop)) {
-      await this.transport.setLoop(Math.min(loopWas.start, punchAt), Math.max(loopWas.stop, punchAt + RECORD_LOOP_MARGIN_TICKS));
+    if (loopWas.start !== undefined && loopWas.stop !== undefined && !(punchAt >= loopWas.start && takeEnd <= loopWas.stop)) {
+      await this.transport.setLoop(Math.min(loopWas.start, punchAt), Math.max(loopWas.stop, takeEnd));
       widened = true;
     }
 
     const before = new Set(lane.clips.items.map((c) => c.id));
+    let rolled = false;
     try {
       await this.transport.recordEnabled.set(true);
+      rolled = true;
       await settle(() => this.transport.punchedIn.value === true, 'punch in', {
         path: this.path,
         timeoutMs: 30_000,
         refresh: () => this.client.store.load(this.path, { children: false, commands: false, propfilter: ['punched_in', 'counting_in', 'playing'] }),
         flush: () => this.client.store.scheduler.flush(),
       });
-      await captureWindow(options.seconds, options.maxSeconds ?? 600, options.signal);
+      await captureWindow(options.seconds, maxSeconds, options.signal);
     } finally {
-      await this.transport.recordEnabled.set(false).catch(() => {});
-      await this.transport.playing.set(false).catch(() => {});
+      const stop = async (): Promise<void> => {
+        await this.transport.recordEnabled.set(false).catch(() => {});
+        await this.transport.playing.set(false).catch(() => {});
+      };
+      // Disarming may stop the transport by itself. Either way, wait for LUNA's own play start
+      // write after the stop (fact 272), so putting the loop marks back below comes after it.
+      if (rolled) await this.transport.stopping(stop).catch(() => {});
+      else await stop();
       await track.recordEnabled.set(false).catch(() => {});
       // Own writes echo as derived properties, not `value` (fact 14): re-read what was written
       // so the transport and the track read false to the caller.
@@ -1715,6 +1959,16 @@ export class Session extends Node {
     return take!;
   }
 
+  /**
+   * The tick `seconds` after `tick` at the session's tempo. Before the tempo map is loaded, a
+   * fast 999 BPM, so a span measured with it is never too short.
+   */
+  private tickAfterSeconds(tick: number, seconds: number): number {
+    const timeline = this.musical.timeline;
+    if (timeline.tempoLoaded) return Math.ceil(timeline.tickAtSeconds(timeline.seconds(tick) + seconds));
+    return tick + secondsToTicks(seconds, 999);
+  }
+
   /** Close this session. */
   close(): Promise<unknown> {
     return this.wire.post('/sessions/close_session', { session_uid: this.uid });
@@ -1730,6 +1984,7 @@ export class Session extends Node {
     this.groups.dispose();
     this.storage.dispose();
     this.contexts.dispose();
+    this.undoCollection?.dispose();
     this.recordTakes.dispose();
     this.sourcesCollection?.dispose();
     this.sourcesRelease?.();
@@ -1741,6 +1996,15 @@ export class Session extends Node {
     this.readyPromise = undefined;
     this.client.store.forget(this.path);
   }
+}
+
+/** Run `fn` over `items`, at most `limit` at a time; rejects with the first failure. */
+async function inPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) await fn(items[next++]!);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
 /** Hold for `seconds` (capped by `maxSeconds`) or until `signal` aborts, whichever ends first. */
