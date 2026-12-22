@@ -54,12 +54,50 @@ manifests, the catalogs carry none, and Bamboo names its releases from it too (t
 `UA_VERSION_FILE` in uapkgspec). A version change touches no other file and no other repo;
 `npm run check:plugin` asserts the built output carries one version everywhere.
 
+## Which branch
+
+| Stage | Branch |
+|---|---|
+| Dev, Beta | `master` |
+| Final | `release/<version>` (e.g. `release/3.1.4`), made by the Final bump |
+| Update | the `release/<version>` branch its Final was made on |
+
+`master` moves on to the next version once a Final is cut. Switch branches only with a clean
+tree, and `git fetch --tags origin` first.
+
+- **Final**: make the branch from an up-to-date `master` and do the whole bump on it:
+
+  ```bash
+  git switch master && git pull --ff-only
+  git switch -c release/3.1.4
+  ```
+
+  If the branch already exists, here or on `origin`, stop and ask. If `master` has commits
+  to this folder since the last Beta, show them and ask whether to cut another Beta first or
+  to branch from the last Beta's tag instead (`git switch -c release/3.1.4 v3.1.4-b2`).
+- **Update**: `git switch release/3.1.4 && git pull --ff-only`. Only what is on that branch
+  ships. If the fixes for the Update are only on `master`, list them and ask which to
+  cherry-pick; never merge `master` into a release branch. If the version was finalled before
+  release branches (3.1.3 and earlier), there is no branch: ask before making one from its last tag.
+- **Dev, Beta**: on `master`. From a release branch, switch back first.
+
+A bump on a release branch does not reach `master` by itself. After an Update, offer to bring
+its notes sections, and any fix made only on the release branch, to `master`, so the
+changelog there stays complete. When the work is done, switch back to `master`.
+
+The release branch is not built by itself: the index names `master` for this repo
+(`index/sdk/luna/repo.info`), so the installer's Bamboo build needs an index branch, and
+plans, that name `release/<version>`. Tell the user after making the branch; don't change
+the index or run plan generation unless asked.
+
 ## 1. Choose the stage and version
 
 The user names a stage: `dev`, `beta`, `final` or `update`. If they did not ("bump luna-builder-sdk
 version"), show the next tag for each stage and ask.
 
-The version is the one in `package.json`, unless:
+The version is the one in `package.json`, unless (an Update without a version named is of the
+latest Final; "bump luna-builder-sdk update 2" names the Update's number, so check it is the
+next one):
 - the user named one ("bump luna-builder-sdk to 3.2.0 beta") — set it (step 4) and start
   both counters at 1;
 - `package.json`'s version already has a Final tag and the stage is not `update` — that
@@ -80,6 +118,9 @@ This folder lives inside the `sdk-luna` repo alongside other packages, so scope 
 2. the previous Final: the highest plain `vX.Y.Z` tag
    (`git tag --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1`).
    If Updates of that Final exist, the last of them (`v3.1.1-u<N>`) instead.
+
+Updates are tagged on a release branch, so after one `git log <tag>..HEAD` on `master` can list
+a change again that was cherry-picked to it. Leave out what an Update's notes already cover.
 
 An Update's notes cover the changes since the previous Update of this version
 (`v3.1.1-u<N-1>`), or, for Update 1, its Final (`v3.1.1`).
@@ -192,7 +233,8 @@ git tag v3.1.1-b2
 
 Include the regenerated `docs/api/` files — they are tracked. Do not push (or push the
 tag) unless the user asks; show them the commit and tag so they can review first. When
-they do, push both: `git push origin HEAD v3.1.1-b2`.
+they do, push both: `git push origin HEAD v3.1.1-b2`. For a Final, that also puts its new branch
+on Stash; add `-u` (`git push -u origin HEAD v3.1.1`).
 
 ## 7. Final only: sync to GitHub
 

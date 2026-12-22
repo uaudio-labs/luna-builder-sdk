@@ -2,6 +2,149 @@
 
 Versions of `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries.
 
+## 3.1.4 Beta 1
+
+Measured against LUNA 3.1.4.4732 (Release, macOS), 2026-12-22.
+
+Added
+- `session.newTrack({ uid })` makes the track under a uid the Add On chooses, so it can find
+  the same track again in a session it made earlier (`session.tracks.byId(uid)`). The uid is a
+  uuid, 32 hex digits or dashed, in either case; LUNA keeps it lowercase without dashes, as
+  the track's `id` (fact 283). Refused before `new_track` is sent: with `count` above 1, or a uid
+  that is not a uuid or is the nil uuid (`out_of_range`); and when a track or bus of the
+  session has it (LUNA is asked, not only the SDK's lists), when a track made earlier in the
+  same batch transaction has it, or while another `newTrack` call is making a track with it
+  (`uid_in_use`). LUNA would otherwise make a track under a bus's uid, and a refusal inside a
+  batch undoes the whole batch. If LUNA makes the track under another uid, the call rejects
+  `invalid_response`. Call `await session.ready()` before looking the track up with
+  `session.tracks.byId(uid)` on a session you have not loaded.
+- `Luna.MockEngine`'s `new_track` honours `track_uid` as LUNA does: a uuid is kept, normalised,
+  for the first track only; a uid of a listed track answers `device.database_error`, and a
+  bus's uid is taken.
+- `effect.meters` (`Luna.Meters`): the meters of the plugin in a slot, by the engine's meter id,
+  each a `Luna.Meter` with its name and value. From its first use the list holds a subscription on
+  the slot's `meters` folder, so it follows the slot's plugin (a load, swap, clear, undo or redo);
+  each meter subscribes only while it is watched or read (facts 288, 289).
+- `Meter.name`, `Meter.units` and `Meter.value` (stream 0's level as the engine sends it).
+- `Luna.MockEngine.addPlugin(id, { meters })` gives a mock plugin meters, listed under the slot
+  that loads it; drive them with `engine.setValue(<meter path>, 'level', [x])`. Every mock slot
+  now has an empty `meters` folder, as LUNA's do.
+- `session.setActivePlaylist(track, playlist)` makes one of a track's existing takes active by
+  its playlist uid, in one undo step, and resolves once `track.playlistUid` shows it. No take is
+  made and no other track changes, edit-grouped or not (fact 290). The take must be listed as
+  the track's, else it rejects `uasrv.invalid_property` before anything is sent: LUNA itself
+  would move another track's take onto this one. Right before it posts it also asks LUNA whose
+  take it is, so a take another client has just moved away is refused before that move reaches
+  this client; a move that lands between the check and the switch is still undone by the
+  switch. LUNA refuses a take of another stem format and a frozen track with the same code. A
+  track the session does not list rejects `uasrv.invalid_property`, and a disposed `Track`
+  handle (also once its track was made again under its uid) rejects `disposed`. A take already
+  playing resolves without a new undo entry. Inside a batch transaction a take or track made in
+  that batch is not listed yet, so make it before the batch.
+- `MockEngine.addPlaylist(session, track, version)` adds a take to a track in a test; the
+  track's next `new_playlists` take counts on from the highest version added.
+- Add On presets (facts 293-296; needs a LUNA with Add On presets): `luna.presets.addOn(id)`
+  returns a `Luna.AddOnPresets` for the Add On with manifest `id`, kept at
+  `/presets/add_ons/<id>`. See `docs/MANIFEST.md`, "Presets".
+  - `list` (a `Luna.AddOnPreset` each: `uid`, `name`, `folder`, `factory`, `version`), `read()`,
+    and `installed`, `userRoot`, `factoryRoot` and `listed`.
+  - `save(name, data, { folder, addOnVersion })`, `update(uid, data)`, `loadPreset(uid)`,
+    `rename`, `move`, `delete`, `newFolder`, `renameFolder`, `deleteFolder`, `import` and
+    `export`. Data is any JSON value up to `Luna.MAX_ADD_ON_PRESET_BYTES` (1 MB); names and
+    folders are checked before sending and refused with `out_of_range`.
+  - Manifest `presets`: LUNA lists only Add Ons whose entry declares it. `true` for user
+    presets only, or a folder in the Add On of factory presets, one `.json` file each
+    (`{ "name", "data" }`), listed read-only. `ua-builder` rejects a folder LUNA would ignore
+    (absolute, with `..`, missing, the Add On's own folder, leading outside it, overlapping
+    another entry's, or at the top level of the `add_ons` shape) and a preset file that is not
+    JSON, has no `data` or holds more than 1 MB; it notes files that are not `.json`.
+  - `Luna.MockEngine.addAddOnPresets(id, { name, installed, factory })` and
+    `uninstallAddOnPresets(id)` model it, with every command.
+- `examples/add-on-presets.html`: a few settings saved as Add On presets, with factory presets
+  in `examples/add-on-presets/` (named by the examples manifest's `presets`), folders, and
+  export and import of the user's presets.
+- Add Ons on another device: an Add On that lists `"remote"` in its manifest `targets` can
+  also open in a browser on a paired phone, tablet or computer on the same network, through
+  LUNA's **Add Ons > Open on Device...** (not in released LUNA builds yet). See
+  `docs/MANIFEST.md`, "On another device".
+  - `Luna.addOnTarget()` returns `'remote'` there, and `Luna.connect()` connects as usual.
+  - `ua-builder` accepts `"remote"` in `targets` (not as a host: an Add On listing only
+    `"remote"` is a window and needs `width` and `height`) and refuses `"target": "remote"`.
+  - `luna.secrets` reports `storage` `'none'` there and its calls reject with
+    `Luna.Unsupported`; so do `luna.gui.chooseFiles`, `chooseFolders`, `chooseSavePath`,
+    `addBlessedFolder` and `serveMediaFile`, without asking LUNA.
+- Manifest `keep_aspect_ratio` (boolean, default `false`) for `"window"` Add Ons: with `true`
+  every resize keeps the page at the ratio of the manifest's `width` to `height` (the user's,
+  a size the page asks for, and a size saved before the field was set), within `min_*`/`max_*`;
+  full screen and maximize still fill the screen. Needs a LUNA that reads the field; an older
+  one ignores it. See `docs/MANIFEST.md`.
+  - `Luna.AddOn.keepAspectRatio` reads it as LUNA applies it (`false` for a `fixed_size`
+    window).
+  - `ua-builder` rejects a non-boolean, and warns when LUNA would ignore it (not a window, or
+    `fixed_size`) or when the limits allow no size at the ratio.
+  - `Luna.MockEngine` keeps a `keep_aspect_ratio` instance at the ratio it opened at
+    (`openAddOnInstance`'s `width`:`height`).
+- `examples/plugins.html`: the plugin catalog as a table (manufacturer, name, categories,
+  plugin id) with a search field that filters every column as you type and an "Installed only"
+  switch. It follows the catalog through `luna.plugins.watch()`.
+- `Luna.connect()` and `Luna.WebSocketPort` pick `wss://` on an `https:` page, which WebKit
+  (LUNA's web view) needs since it refuses `ws://` there, with no setting: when the first
+  `wss://` attempt does not open (an older LUNA, `enable_local_tls` off, or a browser that does
+  not trust LUNA's certificate) they try `ws://` once. Reconnects reuse whichever opened. A new
+  `secure` option forces one scheme with no fallback; `url` still wins (fact 297).
+
+Changed (breaking)
+- `Luna.MockEngine`'s `set_playlists` did nothing; it now switches takes by uid or by version
+  as LUNA does, without edit groups, including LUNA's refusals and its making a missing version
+  (fact 290); by version it passes over a take of another stem format, as LUNA does, except on
+  an instrument or multi-output track. Its `new_playlists` makes the new take the active one in
+  the track's stem format, as LUNA does; it left the old take active, always mono. It also
+  numbers new takes as LUNA does, one version for every track named and never a deleted one
+  again (it counted takes, so a deleted version came back twice), makes one take for a repeated
+  track uid and none on a frozen track, and with `duplicate` copies the playing take's clips
+  (it made an empty take). Check tests that relied on any of these.
+
+Changed
+- The `Meter` docs say what the values are: a track's or bus's level is LUNA's 0..1 taper, a
+  plugin meter carries the plugin's own number, which can be negative or above 1 (fact 288).
+- `effect.meters` is made on first use, as `clip.controls` is.
+- `AddOnInstance.resize(width, height)` writes the height first, then the width, so the width
+  decides for a `keep_aspect_ratio` window (LUNA takes one dimension per write and fits the
+  other to it). Other windows end at the same size as before.
+
+Fixed
+- `channel.insert()`, `effect.setPlugin()` and `effect.waitForPlugin()` resolve once the plugin's
+  parameters are published, so `effect.params` lists them all; the engine can report a plugin
+  loaded before that (fact 287). `Luna.MockEngine` now reports a load in that order too. A test
+  that adds a plugin's controls to the mock itself must set each one's `initialized` to `true`,
+  or the insert times out.
+- `session.bounce()`, `bounceMain()` and `bounceRange()` with a range leave nothing selected when
+  nothing was. They left the rendered range selected; a selection the user had was already put back.
+- `Luna.MockEngine`'s `delete_tracks` deletes the track's playlists with it, as LUNA does
+  (fact 284). They stayed behind, so a track made again under the uid showed the deleted
+  track's playlist and clips.
+- After a swap between plugins with the same meter ids, `effect.meters` lists a new `Meter` for
+  each id, which moves with LUNA. The old one kept the store's dropped cells and stopped (fact 289).
+- A plugin meter that drops off `effect.meters` on a read, after a removal the page was not told
+  of (the session's subscription leaves meters out), has its old name and level forgotten, so a
+  meter added later with that id is read again rather than shown with them.
+- A collection member that LUNA removes and adds again under the same name in one batch (a
+  renamed or moved Add On preset, fact 296) is now a fresh object on the new values: it kept
+  the old one, which read the values from before. The old object is disposed. A collection
+  whose own folder LUNA removes and lists again follows the new folder, and `onChange` now
+  fires when a member goes that was still waiting for its first read.
+- `examples/plugins.html` no longer shows a plugin LUNA has just added as a bare id for a
+  frame before its properties are read.
+- `plugin.manufacturer` falls back to the manifest's `author` when it has no `manufacturer`, as
+  LUNA's plugins browser does (fact 291). UA's own plugins name themselves only there, so it was
+  `undefined` for them; `luna.plugins.find()` now matches them by manufacturer too.
+  `Luna.MockEngine.addPlugin` takes `author`.
+
+Known issues
+- LUNA 3.1.4 can leave out an Add On's factory presets that are in subfolders of its presets
+  folder, when the subfolders were added or replaced while LUNA already knew the folder. Presets
+  at the top level of the folder are listed.
+
 ## 3.1.3 Beta 3
 
 Measured against a LUNA 3.1.3 development build (macOS), 2026-12-15.

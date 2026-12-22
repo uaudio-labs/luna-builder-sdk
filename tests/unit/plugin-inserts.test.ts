@@ -183,6 +183,60 @@ describe('A transaction left open (fact 249)', () => {
   });
 });
 
+describe('A load waits for its parameters (fact 287)', () => {
+  const initialized = (slot: Luna.Effect) => slot.controls.items.filter((c) => c.initialized.value === true).length;
+
+  it('insert() resolves with every parameter initialized, though the engine initializes them after the instance id', async () => {
+    const { vocal } = await connected();
+    const slot = (await vocal.insert(PLUGIN))!;
+    expect(slot.loaded.value).toBe(true);
+    expect(slot.params.map((p) => p.id)).toEqual(['bypass', 'input']);
+  });
+
+  it('the mock, like the engine, reports the instance id before the parameters are initialized', async () => {
+    const { engine, luna, vocal } = await connected();
+    const slot = vocal.effectSlots[0]!;
+    const seen: string[] = [];
+    const off = luna.store.onEvent((e) => {
+      if (e.path === `${slot.path}/external_sdk_instance_id` && e.data !== null) seen.push('instance');
+      else if (e.path.startsWith(`${slot.path}/controls/`) && e.path.endsWith('/initialized') && e.data === true) seen.push('initialized');
+    });
+    await slot.setPlugin(PLUGIN, { wait: false });
+    await engine.settled();
+    off();
+    // Each push can reach the Store through more than one watch: compare first occurrences.
+    expect(seen.indexOf('instance')).toBeGreaterThanOrEqual(0);
+    expect(seen.indexOf('instance')).toBeLessThan(seen.indexOf('initialized'));
+    expect(initialized(slot)).toBe(2);
+  });
+
+  it('waitForPlugin() after a batch commit waits for the parameters of the load it sent', async () => {
+    const { session, vocal, bass } = await connected();
+    const slots = await session.insertPlugins([{ channel: vocal, pluginId: PLUGIN }, { channel: bass, pluginId: PLUGIN }], { name: 'Two' });
+    for (const slot of slots) expect(slot.params).toHaveLength(2);
+  });
+
+  it('does not wait for leftovers in a slot that held another plugin (fact 86), and resolves when a load announces no parameters', async () => {
+    const { engine, luna, vocal } = await connected();
+    engine.addPlugin('com.example.other', { name: 'Other' });
+    const slot = (await vocal.insert(PLUGIN))!;
+    await slot.clear();
+    await engine.settled();
+    // The mock's load reuses the leftovers' nodes and announces no add: nothing to wait for.
+    await slot.setPlugin('com.example.other', { timeoutMs: 1_000 });
+    expect(slot.loaded.value).toBe(true);
+    await engine.settled();
+    await luna.settled();
+    await slot.controls.load();
+    expect(slot.params).toHaveLength(2);
+  });
+
+  it('a failed load does not wait for parameters', async () => {
+    const { vocal } = await connected();
+    await expect(vocal.insert('com.example.missing')).rejects.toMatchObject({ code: 'mixer.missing_plug-in' });
+  });
+});
+
 describe('Effect.controls follows the plugin (fact 250)', () => {
   it('reads the controls again when the plugin changes, once they were loaded', async () => {
     const { engine, luna, session, vocal } = await connected({});

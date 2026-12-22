@@ -1,9 +1,9 @@
 /** `readManifest()` is stricter than LUNA: it rejects what LUNA would drop or silently correct. */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { addOnClashes, entryTargets, missingCategoryNotes, networkEntryProblem, readManifest } from '../../cli/util';
+import { addOnClashes, aspectRatioOutsideLimits, entryTargets, missingCategoryNotes, networkEntryProblem, readManifest } from '../../cli/util';
 import { ADD_ON_CATEGORIES, suggestAddOnCategories } from '../../src/model/add-on-categories';
 
 const dirs: string[] = [];
@@ -280,6 +280,38 @@ describe('readManifest', () => {
     expect(() => readManifest(addOn({ fixed_size: 1 }))).toThrow(/"fixed_size" must be true or false/);
   });
 
+  it('accepts keep_aspect_ratio true, false, or absent, and rejects a non-boolean (SUB-522)', () => {
+    expect(readManifest(addOn({ keep_aspect_ratio: true })).entries[0]!.keep_aspect_ratio).toBe(true);
+    expect(readManifest(addOn({ keep_aspect_ratio: false })).entries[0]!.keep_aspect_ratio).toBe(false);
+    expect(readManifest(addOn({})).entries[0]!.keep_aspect_ratio).toBeUndefined();
+    expect(() => readManifest(addOn({ keep_aspect_ratio: 'yes' }))).toThrow(/"keep_aspect_ratio" must be true or false/);
+  });
+
+  it('warns when LUNA ignores keep_aspect_ratio, or its limits allow no size of the ratio', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const warned = () => warn.mock.calls.map((c) => String(c[0])).join('\n');
+    readManifest(addOn({ keep_aspect_ratio: true, min_width: 200, max_width: 800 }));
+    expect(warned()).not.toMatch(/keep_aspect_ratio|ratio/);
+    readManifest(addOn({ target: 'browser', keep_aspect_ratio: true }));
+    expect(warned()).toMatch(/"keep_aspect_ratio" applies to a "window" only/);
+    warn.mockClear();
+    readManifest(addOn({ fixed_size: true, keep_aspect_ratio: true }));
+    expect(warned()).toMatch(/LUNA ignores "keep_aspect_ratio"/);
+    warn.mockClear();
+    // 4:3 with a width of at least 800 but a height of at most 300 (a width of at most 400).
+    readManifest(addOn({ keep_aspect_ratio: true, min_width: 800, max_height: 300 }));
+    expect(warned()).toMatch(/no size within its "min_\*" and "max_\*" has the ratio/);
+  });
+
+  it('works out whether the limits allow a size of the ratio as LUNA does', () => {
+    expect(aspectRatioOutsideLimits({ width: 400, height: 300 })).toBe(false);
+    expect(aspectRatioOutsideLimits({ width: 400, height: 300, min_width: 800, max_height: 600 })).toBe(false);  // 800x600
+    expect(aspectRatioOutsideLimits({ width: 400, height: 300, min_width: 801, max_height: 600 })).toBe(false);  // within a pixel
+    expect(aspectRatioOutsideLimits({ width: 400, height: 300, min_width: 800, max_height: 500 })).toBe(true);
+    expect(aspectRatioOutsideLimits({ width: 400, height: 300, min_height: 600, max_width: 700 })).toBe(true);
+    expect(aspectRatioOutsideLimits({ height: 300, min_width: 800, max_height: 10 })).toBe(false);
+  });
+
   it('accepts whole-number min/max size limits and rejects bad or crossed ones', () => {
     const entry = readManifest(addOn({ min_width: 300, min_height: 200, max_width: 900, max_height: 700 })).entries[0]!;
     expect([entry.min_width, entry.min_height, entry.max_width, entry.max_height]).toEqual([300, 200, 900, 700]);
@@ -304,10 +336,30 @@ describe('readManifest', () => {
     expect(readManifest(addOn({ targets: ['page'] })).entries[0]!.targets).toEqual(['page']);
     expect(readManifest(addOn({ targets: ['browser', 'wasm', 'window'] })).entries[0]!.targets).toEqual(['browser', 'wasm', 'window']);
     // "wasm" is accepted but not offered: wasm support is not released.
-    expect(() => readManifest(addOn({ targets: ['browser', 'panel'] }))).toThrow(/"targets" can only list "window", "browser", "editor", "app", "page", not "panel"/);
+    expect(() => readManifest(addOn({ targets: ['browser', 'panel'] }))).toThrow(/"targets" can only list "window", "browser", "editor", "app", "page", "remote", not "panel"/);
     expect(() => readManifest(addOn({ targets: [] }))).toThrow(/"targets" must be a non-empty array/);
     expect(() => readManifest(addOn({ targets: 'window' }))).toThrow(/"targets" must be a non-empty array/);
     expect(readManifest(addOn({ target: 'wasm', targets: ['window'] })).entries[0]!.target).toBe('wasm');
+  });
+
+  it('accepts "remote" in targets as no host, and refuses it as the target', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(readManifest(addOn({ targets: ['browser', 'remote', 'window'] })).entries[0]!.targets).toEqual(['browser', 'remote', 'window']);
+      expect(entryTargets({ targets: ['browser', 'remote', 'window'] })).toEqual(['browser', 'window']);
+      // Only "remote": LUNA lists it as a window, so it needs a size.
+      expect(entryTargets({ targets: ['remote'] })).toEqual(['window']);
+      expect(entryTargets({ targets: ['wasm', 'remote'] })).toEqual(['window']);
+      expect(() => readManifest(addOn({ targets: ['remote'] }, ['width']))).toThrow(/"width" must be a number/);
+      // "remote" beside an app is not one of the "other targets" LUNA ignores.
+      readManifest(addOn({ target: 'app', targets: ['app', 'remote'] }));
+      expect(warn).not.toHaveBeenCalled();
+      expect(() => readManifest(addOn({ target: 'remote' }))).toThrow(/"remote" goes in "targets", not "target"/);
+      // Offered in the message, beside the hosts.
+      expect(() => readManifest(addOn({ targets: ['panel'] }))).toThrow(/can only list "window", "browser", "editor", "app", "page", "remote", not "panel"/);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('warns about a repeated target, a target targets does not list, and other hosts on an app or page', () => {
@@ -429,5 +481,67 @@ describe('addOnClashes', () => {
 
   it('leaves a different id and name alone', () => {
     expect(addOnClashes([{ id: 'com.example.b', name: 'B' }], installed)).toEqual([]);
+  });
+});
+
+describe('readManifest "presets" (facts 293, 296)', () => {
+  function withPresets(presets: unknown, files: Record<string, string>, extra: Record<string, unknown> = {}): string {
+    const dir = addOn({ presets, ...extra });
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(dir, path, '..'), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    }
+    return dir;
+  }
+
+  it('accepts a folder of .json presets, subfolders included, and notes files LUNA skips', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dir = withPresets('presets', {
+      'presets/Init.json': JSON.stringify({ name: 'Init', data: { a: 1 } }),
+      'presets/Keys/Pad.json': JSON.stringify({ data: 2 }),
+      'presets/README.txt': 'hi',
+    });
+    expect(readManifest(dir).entries[0]!.presets).toBe('presets');
+    expect(warn.mock.calls.flat().join('\n')).toMatch(/README\.txt is not a \.json file/);
+  });
+
+  it('rejects a folder LUNA would ignore', () => {
+    expect(() => readManifest(withPresets('', {}))).toThrow(/"presets" must be true, or the name of a folder/);
+    expect(() => readManifest(withPresets(3, {}))).toThrow(/"presets" must be true, or the name of a folder/);
+    expect(() => readManifest(withPresets('../elsewhere', {}))).toThrow(/with no "\.\."/);
+    expect(() => readManifest(withPresets('/tmp', {}))).toThrow(/with no "\.\."/);
+    expect(() => readManifest(withPresets('missing', {}))).toThrow(/"presets" folder not found/);
+    expect(() => readManifest(withPresets('.', { 'x.json': '{"data":1}' }))).toThrow(/not the Add On's own folder/);
+  });
+
+  it('rejects a link that leads out of the Add On', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'ua-outside-'));
+    dirs.push(outside);
+    const dir = addOn({ presets: 'presets' });
+    symlinkSync(outside, join(dir, 'presets'));
+    expect(() => readManifest(dir)).toThrow(/leads outside the Add On/);
+  });
+
+  it('rejects a preset file that is not JSON, has no data, or holds more than 1 MB', () => {
+    expect(() => readManifest(withPresets('presets', { 'presets/Bad.json': '{' }))).toThrow(/Bad\.json is not valid JSON/);
+    expect(() => readManifest(withPresets('presets', { 'presets/NoData.json': '{"name":"x"}' }))).toThrow(/NoData\.json must be an object with "data"/);
+    expect(() => readManifest(withPresets('presets', { 'presets/Big.json': JSON.stringify({ data: 'x'.repeat(1024 * 1024) }) }))).toThrow(/larger than 1 MB/);
+  });
+
+  it('accepts true for user presets only, and false', () => {
+    expect(readManifest(withPresets(true, {})).entries[0]!.presets).toBe(true);
+    expect(readManifest(withPresets(false, {})).entries[0]!.presets).toBe(false);
+  });
+
+  it('wants "presets" per Add On, each with a folder of its own', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ua-manifest-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, 'index.html'), '<!doctype html>');
+    mkdirSync(join(dir, 'presets', 'b'), { recursive: true });
+    const entry = (id: string, presets: string) => ({ id, name: id, html: 'index.html', width: 400, height: 300, categories: ['Utility'], presets });
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ add_ons: [entry('com.example.a', 'presets'), entry('com.example.b', 'presets/b')] }));
+    expect(() => readManifest(dir)).toThrow(/overlaps entry 0/);
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ presets: 'presets', add_ons: [entry('com.example.b', 'presets/b')] }));
+    expect(() => readManifest(dir)).toThrow(/top level: "presets" goes on each Add On/);
   });
 });

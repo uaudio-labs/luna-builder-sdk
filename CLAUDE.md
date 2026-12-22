@@ -138,7 +138,7 @@ LUNA's side reads the value from each manifest, so a bump is a change to this re
    (`templates/add-on-basic/manifest.json`, `templates/add-on-typescript/manifest.json`),
    `examples/manifest.json`,
    `examples/addon/manifest.json` and the manifest example in `docs/MANIFEST.md`. Set each to
-   the new value. Also update `packages/add-ons/studiolo/src/manifest.json` (`add-ons` repo).
+   the new value. Also update `packages/add-ons/luna/studiolo/src/manifest.json` (`add-ons` repo).
 3. Leave these alone:
    - "LUNA releases before 3.1.1 do not check it" in the `docs/MANIFEST.md` field table, which
      names the first LUNA that checks the field, not the minimum.
@@ -192,7 +192,7 @@ npm run check       # all of the above
 The SDK source lives at `packages/sdk/luna/builder/sdk` in the `sdk-luna` repo (it moved
 there from the `uaudio-labs/luna-builder-sdk` GitHub repo); it is not a pac target. `npm ci`
 builds `dist/` and `plugins/` through `prepare`. Two sibling tree targets consume it:
-`sdk/luna/builder/installer` (`npm pack` of it) and `add-ons/studiolo`
+`sdk/luna/builder/installer` (`npm pack` of it) and `add-ons/luna/studiolo`
 (npm-installs it), so package.json `files` is the one list of what ships.
 `design/PLATFORM.md` maps every piece of the platform.
 

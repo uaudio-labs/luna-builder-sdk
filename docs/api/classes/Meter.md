@@ -11,10 +11,12 @@
 | <a id="client"></a> `client` | `readonly` | [`Client`](Client.md) | `undefined` | - | [`Node`](Node.md).[`client`](Node.md#client) |
 | <a id="clip"></a> `clip` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Clip indicator per stream (0/1). | - |
 | <a id="enabled"></a> `enabled` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`boolean`\> | `undefined` | - | - |
-| <a id="level"></a> `level` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Current level per stream, 0..1. | - |
+| <a id="level"></a> `level` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Current level per stream: 0..1 for a track or bus, the plugin's raw number for a plugin meter (fact 288). | - |
+| <a id="name"></a> `name` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | `undefined` | Display name from the engine (`'Input Meter'`). | - |
 | <a id="numstreams"></a> `numStreams` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`\> | `undefined` | - | - |
 | <a id="path"></a> `path` | `readonly` | `string` | `undefined` | Engine path of this object, for example `/sessions/<uid>/tracks/<id>`. | [`Node`](Node.md).[`path`](Node.md#path) |
-| <a id="peak"></a> `peak` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Held peak per stream, 0..1. | - |
+| <a id="peak"></a> `peak` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`number`[]\> | `undefined` | Held peak per stream: 0..1 for a track or bus, the plugin's raw number for a plugin meter. | - |
+| <a id="units"></a> `units` | `readonly` | [`Prop`](../interfaces/Prop.md)\<`string`\> | `undefined` | Units text; often `''`. | - |
 | <a id="read_lease_ms"></a> `READ_LEASE_MS` | `readonly` | `2000` | `2000` | How long reading a meter's `level`, `peak` or `clip` keeps it subscribed with no listener, in milliseconds. Each read extends it. | - |
 
 ## Accessors
@@ -68,7 +70,8 @@ Last path segment: the uid or name the engine addresses this node by.
 get max(): number;
 ```
 
-The highest current level across streams, 0..1: one number for a single bar.
+The highest current level across streams: one number for a single bar. 0..1 for a track
+or bus.
 
 ##### Example
 
@@ -95,6 +98,32 @@ Streams metered: `num_streams` once read, else the length of the level array, at
 ##### Returns
 
 `number`
+
+***
+
+### value
+
+#### Get Signature
+
+```ts
+get value(): number | undefined;
+```
+
+Stream 0's level as the engine sends it: LUNA's 0..1 taper for a track or bus (the left
+channel of a stereo one; use [max](#max) there), the plugin's own raw number for a plugin
+meter (fact 288). `undefined` until known. Reading it leases the meter, as `max` does. A
+plugin meter with more than one stream has the others in `level.value`.
+
+##### Example
+
+```ts
+const cents = slot.meters.get('devcents');
+cents.onChange(() => (label.textContent = `${cents.value?.toFixed(1)} cents`));
+```
+
+##### Returns
+
+`number` \| `undefined`
 
 ## Methods
 

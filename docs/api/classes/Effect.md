@@ -122,6 +122,47 @@ get isEmpty(): boolean;
 
 ***
 
+### meters
+
+#### Get Signature
+
+```ts
+get meters(): Meters;
+```
+
+The meters of the plugin in this slot, by the engine's meter id, with their raw values: a
+plugin meter is the plugin's own number, not LUNA's 0..1 taper (fact 288). Empty for an empty
+slot. From its first use the list subscribes to the slot's `meters` folder and so follows the
+slot's plugin (a load, swap, clear, undo or redo), which the session's subscription leaves
+out (facts 262, 289). To show one meter, follow it as below: only that meter subscribes.
+`onAnyChange` with `props: ['level']` subscribes every meter the plugin has (see [Meters](Meters.md)).
+
+##### Example
+
+```ts
+// One meter, across a swap, clear or re-insert: rebind when the list changes.
+await slot.meters.load();
+let meter: Luna.Meter | undefined;
+let off: (() => void) | undefined;
+const bind = () => {
+  if (slot.meters.byId('curnote') === meter) return;
+  off?.();
+  meter = slot.meters.byId('curnote');
+  off = meter?.onChange(draw);
+  draw();
+};
+const stop = slot.meters.onChange(bind);
+bind();
+function draw() { label.textContent = String(meter?.value ?? ''); }
+// later: stop(); off?.();
+```
+
+##### Returns
+
+[`Meters`](Meters.md)
+
+***
+
 ### params
 
 #### Get Signature
@@ -601,7 +642,7 @@ setPlugin(pluginId, options): Promise<unknown>;
 ```
 
 Load a plugin into this slot (replacing any current one) and resolve once it has
-loaded. `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
+loaded and its parameters are published: [params](#params) lists them all (fact 287). `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
 slot is the proof: an unknown or unusable plugin rejects with the slot's
 `plugin_error` as the code (for example `mixer.missing_plug-in`, or
 `mixer.audio_unit_channel_format_mismatch` for a stereo-only plugin on a mono track), and
@@ -731,8 +772,11 @@ waitForPlugin(timeoutMs, pluginId?): Promise<void>;
 ```
 
 Resolve once the slot holds a loaded plugin (it has an instance id) or reports a
-`plugin_error` (fact 86). With `pluginId`, wait for that plugin rather than whatever
-the slot held before. Rejects with [RequestTimeout](RequestTimeout.md) after `timeoutMs`.
+`plugin_error` (fact 86). For a load this client sent ([setPlugin](#setplugin), waiting or not),
+it also waits for the plugin's parameters, which the engine publishes after the instance id
+(fact 287): [params](#params) lists them all once this resolves. With `pluginId`, wait for that
+plugin rather than whatever the slot held before. Rejects with [RequestTimeout](RequestTimeout.md) after
+`timeoutMs`.
 
 #### Parameters
 

@@ -42,6 +42,9 @@
   .param label { display: flex; justify-content: space-between; font-size: 12px; opacity: .8; }
   .param .display { font-variant-numeric: tabular-nums; opacity: 1; }
   .param input[type=range] { width: 100%; }
+  .meters { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 16px; margin-top: 8px; font-size: 12px; }
+  .meter { display: flex; justify-content: space-between; opacity: .8; }
+  .meter .value { font-variant-numeric: tabular-nums; }
   .actions { display: flex; gap: 6px; }
   .picker { display: flex; gap: 8px; align-items: center; padding: 8px 14px; border-bottom: 1px solid #2a2a30; flex-wrap: wrap; }
   .picker input[type=search] { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid #3a3a42; background: #26262c; color: inherit; width: 160px; }
@@ -225,7 +228,7 @@
   function slotRow(slot) {
     const el = document.createElement('div');
     el.className = 'slot' + (slot.isEmpty ? ' empty' : '');
-    el.innerHTML = `<div class="idx">slot ${slotIndex(slot) + 1}</div><div><div class="name"></div><div class="params"></div></div><div class="actions"></div>`;
+    el.innerHTML = `<div class="idx">slot ${slotIndex(slot) + 1}</div><div><div class="name"></div><div class="params"></div><div class="meters"></div></div><div class="actions"></div>`;
     let name = el.querySelector('.name');
     if (!slot.isEmpty) {
       // The name opens and closes the plugin's editor window in LUNA. openEditor() resolves
@@ -276,7 +279,47 @@
     renderParams();
     if (!slot.isEmpty) slot.controls.load().then(renderParams, () => {});
     rowOffs.push(() => { gone = true; for (const off of paramOffs) off(); paramOffs = []; });
+    if (!slot.isEmpty) rowOffs.push(meterList(slot, el.querySelector('.meters')));
     return el;
+  }
+
+  // The plugin's meters, with the plugin's own numbers (a tuner's cents can be negative). The
+  // list follows the slot's plugin; one listener redraws it, at most once a frame, and writes a
+  // readout only when its text changed.
+  function meterList(slot, box) {
+    let frame = 0;
+    const paint = () => {
+      frame = 0;
+      const meters = slot.meters.items;
+      if (box.children.length !== meters.length || meters.some((m, i) => box.children[i].dataset.id !== m.id)) {
+        box.replaceChildren(...meters.map((m) => {
+          const row = Object.assign(document.createElement('div'), { className: 'meter' });
+          row.dataset.id = m.id;
+          row.innerHTML = '<span class="label"></span><span class="value"></span>';
+          row.querySelector('.label').textContent = m.name.value ?? m.id;
+          row.title = m.id;
+          return row;
+        }));
+      }
+      meters.forEach((m, i) => {
+        const v = m.value;
+        const text = v === undefined ? '' : String(Math.round(v * 1000) / 1000);
+        const cell = box.children[i].querySelector('.value');
+        if (cell.textContent !== text) cell.textContent = text;
+      });
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(paint); };
+    // Listen once the list is read: a listener bound before the read subscribes each meter the
+    // page already knew, and the read then makes each of those again. A failed read still binds,
+    // so later meters show.
+    let off = () => {};
+    let stopped = false;
+    slot.meters.load().catch(() => {}).then(() => {
+      if (stopped) return;
+      off = slot.meters.onAnyChange(schedule, { props: ['level'] });
+      schedule();
+    });
+    return () => { stopped = true; off(); if (frame) cancelAnimationFrame(frame); };
   }
 
   // A slider per parameter: drives normalized 0..1; the label shows the plugin's own string.

@@ -41,6 +41,10 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
    others. If the request is too vague to say yet, scaffold without `--categories` and ask
    again once the feature has taken shape.
 
+   If the user wants it on a phone, tablet or other computer too, it keeps its LUNA target
+   and gets `"remote"` added to `targets` after scaffolding (`docs/MANIFEST.md`, "On another
+   device"). Do not offer this unasked: Open on Device is not in released LUNA builds yet.
+
 2. Scaffold with the answers as explicit flags. From the folder that should contain the
    Add On:
    ```sh
@@ -131,13 +135,22 @@ description: Scaffold a new LUNA Add On with @uaudio/luna-builder-sdk, connect i
 - Inside LUNA the page reaches no server but LUNA unless `manifest.json` lists it in `network`
   (docs/MANIFEST.md, "Network"): add every web API, CDN or font host the Add On uses, https
   only, and tell the user LUNA will ask them to allow it.
+- An Add On with `"remote"` in `targets` also runs in a browser on another device
+  (docs/MANIFEST.md, "On another device"). Check `Luna.addOnTarget() === 'remote'` to lay it
+  out for touch, and hide what is refused there with `Luna.Unsupported`: `luna.secrets`, the
+  file, folder and save dialogs, `addBlessedFolder` and `serveMediaFile`.
 - API keys and tokens go in `luna.secrets` (docs/MANIFEST.md, "Secrets"), never in
   `localStorage`, IndexedDB, cookies, the manifest or a file in the Add On. Name them by
   service (`openai.api_key`), and say so in the UI when `luna.secrets.storage` is `'memory'`.
-  Presets, settings and anything else the user would mind losing go in
+  Settings and anything else the user would mind losing go in
   `luna.storage.context(id)`, which survives updates; do not count on web storage
   (`localStorage`, IndexedDB) surviving one, so keep it for caches and data other Add Ons must not read, with
   keys namespaced by the Add On's `id` (docs/MANIFEST.md, "Keeping data across updates").
+- Presets of the Add On's own settings (a user names, saves and recalls them) go in
+  `luna.presets.addOn(id)` (docs/MANIFEST.md, "Presets"); copy `examples/add-on-presets.html`.
+  Declare them in the manifest entry, or LUNA does not list the id: `"presets": true`, or the
+  folder of factory presets you ship as `.json` files (`{ "name", "data" }`). Save `addOnVersion` with each one and apply loaded data tolerantly:
+  a key may be missing or extra.
 - The scaffold's manifest has `"unload_on_close": true`: closing the Add On frees its page, and
   reopening starts it fresh. Keep what the user expects back (a selection, a view) in
   `session.storage` as it changes. Set it `false` only if reopening must be instant, and keep

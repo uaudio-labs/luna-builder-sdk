@@ -16,6 +16,16 @@ export interface LocationOptions {
   engineUrl?: string;
   /** @hidden The site whose browser storage the wasm engine keeps its files in: `<meta name="luna-engine-store">`. */
   engineStore?: string;
+  /**
+   * @hidden The plug-ins the wasm engine loads, exactly (empty for none): `?engine_plugins=a,b`,
+   * else `<meta name="luna-engine-plugins" content="a,b">`. Absent: the engine's default set.
+   */
+  enginePlugins?: string[];
+}
+
+/** `a,b` as `['a', 'b']`, blanks dropped. */
+function idList(text: string): string[] {
+  return text.split(',').map((id) => id.trim()).filter(Boolean);
 }
 
 function search(): string | undefined {
@@ -68,6 +78,8 @@ export function locationOptions(): LocationOptions {
   if (metaEngineUrl) out.engineUrl = metaEngineUrl;
   const store = pageMeta('luna-engine-store');
   if (store) out.engineStore = store;
+  const plugins = pageMeta('luna-engine-plugins');
+  if (plugins !== undefined) out.enginePlugins = idList(plugins);
   if (!s) return out;
   const host = params.get('host');
   const port = params.get('port');
@@ -77,22 +89,36 @@ export function locationOptions(): LocationOptions {
   if (engine === 'wasm' || engine === 'luna' || engine === 'mock') out.engine = engine;
   const engineUrl = params.get('engine_url');
   if (engineUrl) out.engineUrl = engineUrl;
+  const enginePlugins = params.get('engine_plugins');
+  if (enginePlugins !== null) out.enginePlugins = idList(enginePlugins);
   return out;
 }
 
 /**
  * The host LUNA loaded this Add On page in, from the `?target=` it puts on the page URL (fact 144):
- * `'window'`, `'browser'`, `'editor'`, `'app'` or `'page'`. `undefined` outside LUNA and on a LUNA older
- * than the parameter. Synchronous, so a page that lists several manifest `targets` can lay
+ * `'window'`, `'browser'`, `'editor'`, `'app'` or `'page'`, or `'remote'` on a page LUNA opened in a
+ * browser on another device (manifest `targets` lists `"remote"`). `undefined` outside LUNA and on a
+ * LUNA older than the parameter. Synchronous, so a page that lists several manifest `targets` can lay
  * itself out for its host before it connects. LUNA reloads the page when the user moves it to
  * another host, so it never changes while the page runs.
  *
  * @example
  * document.body.classList.add(`host-${Luna.addOnTarget() ?? 'window'}`);
  */
-export function addOnTarget(): AddOnTarget | undefined {
+export function addOnTarget(): AddOnTarget | 'remote' | undefined {
   const target = new URLSearchParams(search() ?? '').get('target');
-  return target === 'window' || target === 'browser' || target === 'editor' || target === 'app' || target === 'page' ? target : undefined;
+  // 'remote': the page is open in a browser on another device, through LUNA's Open on Device
+  // gateway, which puts ?target=remote on the URL.
+  return target === 'window' || target === 'browser' || target === 'editor' || target === 'app' || target === 'page' || target === 'remote' ? target : undefined;
+}
+
+/**
+ * True on a page LUNA opened in a browser on another device (`?target=remote`): no webview
+ * bridge, and LUNA's dialogs would open on the computer, not in front of the user.
+ * @internal
+ */
+export function isRemoteDevice(): boolean {
+  return addOnTarget() === 'remote';
 }
 
 /** True when the page was opened by LUNA (a `?port=` is on the URL). */

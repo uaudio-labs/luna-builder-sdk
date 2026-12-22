@@ -19,6 +19,15 @@ const step = async (name, fn) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+// A stereo 16-bit 48 kHz WAV of a 220 Hz tone, `seconds` long.
+const toneWav = (seconds) => {
+  const sr = 48000, n = sr * seconds, b = new ArrayBuffer(44 + n * 4), v = new DataView(b);
+  const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 4, true);
+  for (let i = 0; i < n; i++) { const x = Math.sin((i * 2 * Math.PI * 220) / sr) * 9000; v.setInt16(44 + i * 4, x, true); v.setInt16(46 + i * 4, x, true); }
+  return b;
+};
 
 (async () => {
   let luna, session, track;
@@ -111,6 +120,112 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     assert(track.effectSlots.length >= 4, 'slots ' + track.effectSlots.length);
     return `${luna.plugins.items.length} plugins, slots ${track.effectSlots.map((e) => e.id).join(',')}`;
   });
+  await step('insert resolves with the parameters published (fact 287)', async () => {
+    const plugin = luna.plugins.items.find((p) => p.id === 'uaudio_qi_eq') ?? luna.plugins.items[0];
+    assert(plugin, 'no plugin in this engine build');
+    const slot = await track.insert(plugin.id);
+    assert(slot && slot.loaded.value === true, 'loaded ' + (slot && slot.loaded.value));
+    const now = slot.params.length;
+    await slot.controls.load();
+    assert(now > 0 && now === slot.params.length, `params at resolve ${now}, after a read ${slot.params.length}`);
+    await slot.clear();
+    return `${plugin.id}: ${now} parameters at resolve`;
+  });
+  await step('plug-in meters (LUNA Channel)', async () => {
+    // Its own stereo track with a 4 s tone, LUNA Channel on effect_0 (facts 288, 289).
+    const source = await session.uploadFile({ bytes: toneWav(4), name: 'lane-meters-tone.wav' });
+    const [mt] = await session.newTrack({ name: 'Lane Meters', stemFormat: 'stereo' });
+    await session.insertClip({ trackUid: mt.id, sourceUid: source.id, startTick: 0, stopTick: 8 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
+    await mt.effects.load();
+    const slot = mt.effects.byId('effect_0');
+    const offs = [];
+    try {
+      await slot.setPlugin('uaudio_luna_channel');
+      await slot.meters.load();
+      const meters = slot.meters.items;
+      assert(meters.length > 0, 'no meters listed');
+      assert(meters.every((m) => typeof m.name.value === 'string' && typeof m.value === 'number'), 'a meter without a string name or numeric value');
+      const first = meters[0];
+      const raw = await luna.raw.get(first.path, { flatvalue: true });
+      assert(raw.properties.level[0] === first.value, `initial value ${first.value} vs raw GET ${raw.properties.level[0]}`);
+      let calls = 0;
+      const moved = new Set();
+      let lo = Infinity, hi = -Infinity;
+      const outside = new Set();
+      for (const m of meters) {
+        offs.push(m.onChange(() => {
+          calls++;
+          moved.add(m.id);
+          const x = m.value;
+          if (typeof x !== 'number') return;
+          lo = Math.min(lo, x); hi = Math.max(hi, x);
+          if (x < 0 || x > 1) outside.add(m.id);
+        }));
+      }
+      await session.transport.play();
+      await sleep(1500);
+      await session.transport.stop();
+      assert(calls > 0, 'no meter listener call in 1.5 s of audio');
+      const detail = `${meters.length} meters, ${moved.size} moved, ${calls} calls, min ${lo} max ${hi}, outside 0..1: ${[...outside].join(',') || 'none'}`;
+      for (const off of offs.splice(0)) off();
+      await slot.clear();
+      await Luna.settle(() => slot.meters.items.length === 0, 'meters gone after clear', { timeoutMs: 5000 });
+      await slot.setPlugin('uaudio_luna_channel');
+      await Luna.settle(() => slot.meters.items.length === meters.length, 'meters back after re-insert', { timeoutMs: 5000 });
+      // Listed is not live: the meters that came back must move too (fact 289).
+      let back = 0;
+      for (const m of slot.meters.items) offs.push(m.onChange(() => back++));
+      await session.transport.play();
+      await sleep(1500);
+      await session.transport.stop();
+      assert(back > 0, 'no meter moved after the re-insert');
+      return `${detail}, ${back} calls after the re-insert`;
+    } finally {
+      for (const off of offs) off();
+      await mt.delete();
+    }
+  });
+  await step('plug-in meters follow a swap to the same meter ids (fact 289)', async () => {
+    // Both Precision Enhancers have out_meter_l and out_meter_r: after a swap from one to the other
+    // the list must hand out an out_meter_l that moves. On the wasm engine of 2026-12-17 the swap's
+    // removes and adds landed in different frames, so this passed before the same-flush fix too;
+    // the frame where both land is covered by the unit tests (plugin-meters.test.ts).
+    const from = 'uaudio_precision_enhancer_hz_2', to = 'uaudio_precision_enhancer_khz_2';
+    await luna.plugins.load();
+    const missing = [from, to].filter((id) => !luna.plugins.byId(id));
+    if (missing.length) return `skipped: this engine lacks ${missing.join(', ')}`;
+    const source = await session.uploadFile({ bytes: toneWav(4), name: 'lane-swap-tone.wav' });
+    const [st] = await session.newTrack({ name: 'Lane Swap', stemFormat: 'stereo' });
+    await session.insertClip({ trackUid: st.id, sourceUid: source.id, startTick: 0, stopTick: 8 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
+    await st.effects.load();
+    const slot = st.effects.byId('effect_0');
+    let stop = () => {};
+    try {
+      await slot.setPlugin(from);
+      await slot.meters.load();
+      await Luna.settle(() => !!slot.meters.byId('out_meter_l'), 'out_meter_l listed', { timeoutMs: 5000 });
+      let draws = 0;
+      stop = slot.meters.onAnyChange(() => draws++, { props: ['level'] });
+      await slot.setPlugin(to);
+      await Luna.settle(() => slot.loaded.value === true && slot.pluginId.value === to, 'the swap', { timeoutMs: 10000 });
+      await luna.settled();
+      const meter = slot.meters.byId('out_meter_l');
+      assert(meter, 'out_meter_l not listed after the swap');
+      let calls = 0;
+      const off = meter.onChange(() => calls++);
+      draws = 0;
+      await session.transport.play();
+      await sleep(1500);
+      await session.transport.stop();
+      off();
+      assert(calls > 0, 'out_meter_l did not move after the swap');
+      assert(draws > 0, 'onAnyChange did not fire after the swap');
+      return `${from} to ${to}: out_meter_l ${calls} calls, ${draws} draws`;
+    } finally {
+      stop();
+      await st.delete();
+    }
+  });
   await step('delete track', async () => {
     await track.delete();
     await sleep(600);
@@ -122,12 +237,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
   });
   await step('serveMediaFile serves a bounce from the engine file system (fact 266)', async () => {
     // A 1 s stereo 16-bit tone, uploaded, on a track, bounced through the Main Output.
-    const sr = 48000, n = sr, b = new ArrayBuffer(44 + n * 4), v = new DataView(b);
-    const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-    w(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
-    v.setUint32(24, sr, true); v.setUint32(28, sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 4, true);
-    for (let i = 0; i < n; i++) { const x = Math.sin((i * 2 * Math.PI * 220) / sr) * 9000; v.setInt16(44 + i * 4, x, true); v.setInt16(46 + i * 4, x, true); }
-    const source = await session.uploadFile({ bytes: b, name: 'lane-tone.wav' });
+    const source = await session.uploadFile({ bytes: toneWav(1), name: 'lane-tone.wav' });
     const [tone] = await session.newTrack({ name: 'Lane Tone', stemFormat: 'stereo' });
     await session.insertClip({ trackUid: tone.id, sourceUid: source.id, startTick: 0, stopTick: 2 * Luna.TICKS_PER_BEAT, sourceStopNs: source.length.value });
     const outputPath = '/home/web_user/engine-lane-bounce.wav';
@@ -152,6 +262,15 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     assert(code === '' && JSON.stringify(got) === '{}', 'code ' + code + ', got ' + JSON.stringify(got));
     const empty = await luna.raw.get(session.path + '/markers', { properties: false, commands: false });
     return 'missing -> ' + JSON.stringify(got) + ', empty node -> ' + JSON.stringify(empty);
+  });
+  await step('set_tempo takes a whole-number tempo (fact 286)', async () => {
+    await session.musical.ready();
+    const before = session.musical.tempoAt(0);
+    await session.musical.setTempo(110, 0);
+    await luna.settled();
+    assert(session.musical.tempoAt(0) === 110, 'tempo ' + session.musical.tempoAt(0));
+    await session.musical.setTempoInEffectAt(before, 0);
+    return '110, restored to ' + before;
   });
   globalThis.__done = true;
 })().catch((e) => { results.push({ name: 'fatal', ok: false, detail: String(e) }); globalThis.__done = true; });

@@ -482,6 +482,9 @@ describe('ua-builder eject-wasm', () => {
     const { result: code, out: log } = await quietly(() => ejectWasm(parseArgs([dir, '--engine', fakeEngine(), '--out', join(parent, 'site')])));
     expect(code, log).toBe(0);
     expect(log).toMatch(/warning: the wasm engine does not have Ampex ATR-102 \(uaudio_ampex_atr-102_tape\), optional for .*; on the web it runs without it\./);
+    // It was the only one declared, so the page loads nothing at all, and the eject says so.
+    expect(log).toMatch(/warning: on the web, index\.html loads no plug-ins: the wasm engine has none of the ones its Add Ons declare \(uaudio_ampex_atr-102_tape\)/);
+    expect(log).toContain('On the web, index.html loads no plug-ins');
   });
 
   it('says nothing when the engine has one of the ids a requirement lists, or the Add On requires none', async () => {
@@ -491,6 +494,24 @@ describe('ua-builder eject-wasm', () => {
       const { result: code, out: log } = await quietly(() => ejectWasm(parseArgs([dir, '--engine', fakeEngine(), '--out', join(parent, 'site')])));
       expect(code, log).toBe(0);
       expect(log).not.toMatch(/plug-in/);
+    }
+  });
+
+  it("names the required plug-ins the engine has in the page's luna-engine-plugins meta: an empty one for [], none when nothing is declared", async () => {
+    const cases: [unknown[] | undefined, string | undefined, string][] = [
+      [[{ name: 'LUNA Channel', plugin_id: ['com.uaud.au.lchn', 'uaudio_luna_channel'] }, { ...ATR, optional: true }], '<meta name="luna-engine-plugins" content="uaudio_luna_channel">', 'loads only uaudio_luna_channel'],
+      [[], '<meta name="luna-engine-plugins" content="">', 'loads no plug-ins'],
+      [undefined, undefined, 'loads the engine\'s default set'],
+    ];
+    for (const [requires, meta, loads] of cases) {
+      const { parent, dir } = await scaffold();
+      if (requires) requirePlugins(dir, requires);
+      const { result: code, out: log } = await quietly(() => ejectWasm(parseArgs([dir, '--engine', fakeEngine(), '--out', join(parent, 'site')])));
+      expect(code, log).toBe(0);
+      expect(log).toContain(`On the web, index.html ${loads}`);
+      const html = readFileSync(join(parent, 'site', 'index.html'), 'utf8');
+      if (meta) expect(html).toContain(meta);
+      else expect(html).not.toContain('luna-engine-plugins');
     }
   });
 

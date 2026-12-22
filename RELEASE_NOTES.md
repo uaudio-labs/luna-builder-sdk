@@ -3,6 +3,37 @@
 What changed in each release of `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin
 it carries, in brief. `CHANGELOG.md` has the detail.
 
+## 3.1.4 Beta 1 — 2026-12-22
+
+- **Breaking:** the mock engine switches takes as LUNA does (`set_playlists` did nothing), and a
+  new take becomes the active one, numbered and (with `duplicate`) filled as LUNA does; check
+  tests that relied on the old behaviour. See `CHANGELOG.md`.
+- `session.newTrack({ uid })` makes a track under a uid the Add On chooses, so it can find that
+  track again when it reopens a session, and the mock engine does the same.
+- Read the meters of any plugin in a slot with `slot.meters`, with the plugin's own values, and
+  follow them as the plugin changes; `Luna.MockEngine.addPlugin()` takes `meters` for tests.
+- `session.setActivePlaylist(track, playlist)` makes one of a track's takes active by its uid,
+  without making a take or changing another track.
+- Add Ons on another device: list `"remote"` in `targets` and the user can open the Add On in a
+  browser on a paired phone or tablet on the same network (not in released LUNA builds yet).
+  See `docs/MANIFEST.md`, "On another device".
+- New manifest `keep_aspect_ratio` keeps a window Add On's page at the shape of its `width`
+  and `height` however it is resized; `Luna.AddOn.keepAspectRatio` reads it.
+- New `examples/plugins.html` lists the plugin catalog (manufacturer, name, category, plugin id)
+  with a search field.
+- `plugin.manufacturer` is now `Universal Audio` for UA's own plugins (it was `undefined`).
+- Add On presets: `luna.presets.addOn(id)` saves an Add On's settings as presets the user
+  names and files in folders, beside read-only factory presets. An Add On declares presets with
+  the new manifest field `presets`: `true`, or the folder of its factory presets (needs a LUNA
+  with Add On presets). See `docs/MANIFEST.md`,
+  "Presets", and the new `examples/add-on-presets.html`.
+- `Luna.connect()` uses `wss://` on an `https:` page with no setting, and falls back to `ws://`.
+- Inserting a plugin resolves once its parameters are there to read; a test that adds plugin
+  controls to the mock engine itself must mark them `initialized`.
+- Bouncing a range leaves nothing selected when nothing was.
+- Known issue: LUNA 3.1.4 can leave out factory presets in subfolders of an Add On's presets
+  folder; ones at the top level are listed.
+
 ## 3.1.3 Beta 3 — 2026-12-15
 
 - **Breaking:** `Luna.MockEngine` keeps an undo history like LUNA's: `undo` and `redo` answer

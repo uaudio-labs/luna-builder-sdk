@@ -1,5 +1,6 @@
 /** @hidden Self-test checks for tracks, buses, effects, presets and plug-ins (facts 165-178). */
 import type { Effect } from '../../../src/model/effect';
+import type { Session } from '../../../src/model/session';
 import type { Track } from '../../../src/model/track';
 import { BAR, audioClip, newAudioTrack, sleep, uniqueName, waitFor } from '../fixtures';
 import type { Check, CheckContext } from '../runner';
@@ -8,6 +9,9 @@ const area = 'tracks';
 
 /** How long the plug-in window check keeps the window up, so whoever runs it can see it. */
 const PLUGIN_WINDOW_HOLD_MS = 2000;
+
+/** A track's takes (playlists), as the session lists them. */
+const takesOf = (session: Session, track: Track) => session.playlists.items.filter((p) => p.trackUid.value === track.id);
 
 /** An effect plug-in this LUNA can load into an insert: an Apple AU effect if there is one. */
 async function effectPluginId(ctx: CheckContext): Promise<string> {
@@ -88,6 +92,30 @@ export const TRACK_CHECKS: Check[] = [
     },
   },
   {
+    id: 'tracks.newTrack.uid',
+    area,
+    title: 'Create a track with a chosen uid, and refuse the uid a second time',
+    facts: [283],
+    async run(ctx) {
+      const { session, luna } = ctx;
+      const uid = globalThis.crypto.randomUUID().replaceAll('-', '');
+      const [track] = await session.newTrack({ name: uniqueName('Self-test uid'), uid: uid.toUpperCase() });
+      ctx.equal(track?.id, uid, 'the track id is the uid, lowercase');
+      ctx.assert(session.tracks.byId(uid) === track, 'listed under the uid');
+      let code = '';
+      await session.newTrack({ name: uniqueName('Self-test uid again'), uid }).catch((e: { code?: string }) => (code = e.code ?? 'error'));
+      ctx.equal(code, 'uid_in_use', 'a second newTrack with the uid');
+      // LUNA itself refuses the uid of a listed track, and makes no track.
+      const before = session.tracks.items.length;
+      code = '';
+      await luna.raw.post(`${session.path}/new_track`, { uid: session.uid, name: 'Self-test duplicate', track_type: 'audio', stem_format: 'mono', track_uid: uid }).catch((e: { code?: string }) => (code = e.code ?? 'error'));
+      ctx.equal(code, 'device.database_error', "LUNA's answer to a raw new_track with the uid");
+      await session.tracks.reload();
+      ctx.equal(session.tracks.items.length, before, 'no track made by the refused new_track');
+      ctx.assert(track?.name.value?.startsWith('Self-test uid') === true, 'the first track keeps its name');
+    },
+  },
+  {
     id: 'tracks.playlists.delete',
     area,
     title: "Delete a track's unused playlists",
@@ -95,12 +123,38 @@ export const TRACK_CHECKS: Check[] = [
     async run(ctx) {
       const { session } = ctx;
       const track = await newAudioTrack(ctx);
-      const mine = () => session.playlists.items.filter((p) => p.trackUid.value === track.id);
+      const mine = () => takesOf(session, track);
       await session.newPlaylists([track.id]);
       await waitFor(() => mine().length >= 2, 'a second playlist');
       await session.deleteUnusedPlaylists([track]);
       await waitFor(() => mine().length === 1, 'only the active playlist left');
       ctx.equal(mine()[0]?.id, track.playlistUid.value, 'the active playlist is the one kept');
+    },
+  },
+  {
+    id: 'tracks.playlists.setActive',
+    area,
+    title: "Make a track's first take active again by its uid",
+    facts: [290],
+    async run(ctx) {
+      const { session } = ctx;
+      const track = await newAudioTrack(ctx);
+      const other = await newAudioTrack(ctx);
+      await waitFor(() => track.playlistUid.value !== undefined, 'the first take, playing');
+      const first = track.playlistUid.value!;
+      await session.newPlaylists([track.id, other.id]);
+      await waitFor(() => takesOf(session, track).length === 2 && takesOf(session, other).length === 2 && track.playlistUid.value !== first, 'a second take on each track, playing');
+      const count = session.playlists.items.length;
+      await session.setActivePlaylist(track, first);
+      ctx.equal(track.playlistUid.value, first, 'the first take plays again');
+      ctx.equal(session.playlists.items.length, count, 'no take made');
+      // A take the other track is not playing: LUNA would move it onto this track (fact 290).
+      const foreign = takesOf(session, other).find((p) => p.id !== other.playlistUid.value);
+      if (!foreign) throw new Error('the other track has no second take');
+      const refused = await session.setActivePlaylist(track, foreign).then(() => 'resolved', (e: { code?: string }) => e.code);
+      ctx.equal(refused, 'uasrv.invalid_property', "another track's take is refused");
+      ctx.equal(track.playlistUid.value, first, 'the first take still plays');
+      ctx.equal(foreign.trackUid.value, other.id, "the other track's take stays with it");
     },
   },
   {
@@ -139,6 +193,63 @@ export const TRACK_CHECKS: Check[] = [
       } else {
         ctx.note('no console slot on this track; the slot-kind guard was not exercised');
       }
+    },
+  },
+  {
+    id: 'tracks.effect.meters',
+    area,
+    title: "Read LUNA Channel's meters, and follow undo, redo, clear and a swap",
+    facts: [288, 289],
+    timeoutMs: 60_000,
+    async run(ctx) {
+      const { session, luna, note } = ctx;
+      await luna.plugins.load();
+      if (!luna.plugins.byId('uaudio_luna_channel')) ctx.skip('this LUNA lists no uaudio_luna_channel');
+      const { track } = await audioClip(ctx);
+      await track.effects.load();
+      const slot = await track.insert('uaudio_luna_channel');
+      if (!slot) throw new Error('insert() found no free slot');
+      await slot.waitForPlugin(10_000, 'uaudio_luna_channel');
+      await slot.meters.load();
+      await waitFor(() => slot.meters.items.length > 0, "LUNA Channel's meters");
+      const channelIds = slot.meters.items.map((m) => m.id);
+      ctx.equal(slot.meters.items.every((m) => typeof m.name.value === 'string'), true, 'every meter has a name');
+      let calls = 0;
+      const offs = slot.meters.items.map((m) => m.onChange(() => calls++));
+      try {
+        await session.transport.play();
+        await sleep(2000);
+        await session.transport.stop();
+      } finally {
+        for (const off of offs) off();
+      }
+      note(`${channelIds.length} meters, ${calls} listener calls in 2 s of audio`);
+      ctx.equal(calls > 0, true, 'a meter moved while playing');
+      await session.undo();
+      await waitFor(() => slot.meters.items.length === 0, 'no meters after undoing the insert');
+      await session.redo();
+      await waitFor(() => slot.meters.items.length === channelIds.length, 'the meters back after redo');
+      await slot.clear();
+      await waitFor(() => slot.meters.items.length === 0, 'no meters after clear');
+      await slot.setPlugin(await effectPluginId(ctx));
+      await waitFor(() => slot.loaded.value === true, 'the AU loaded');
+      await slot.meters.reload();
+      ctx.equal(slot.meters.items.filter((m) => channelIds.includes(m.id)).length, 0, "none of LUNA Channel's meters left");
+      note(`the AU has ${slot.meters.items.length} meters`);
+      await slot.setPlugin('uaudio_luna_channel');
+      await waitFor(() => slot.meters.items.length === channelIds.length, "LUNA Channel's meters back");
+      // Listed is not live: the meters that came back must move too (fact 289).
+      let after = 0;
+      const backOffs = slot.meters.items.map((m) => m.onChange(() => after++));
+      try {
+        await session.transport.play();
+        await sleep(2000);
+        await session.transport.stop();
+      } finally {
+        for (const off of backOffs) off();
+      }
+      note(`${after} listener calls in 2 s after LUNA Channel came back`);
+      ctx.equal(after > 0, true, 'a meter moved after LUNA Channel came back');
     },
   },
   {

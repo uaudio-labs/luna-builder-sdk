@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ADD_ON_CATEGORIES, isAddOnCategory, suggestAddOnCategories } from '../src/model/add-on-categories';
@@ -304,13 +304,16 @@ export interface ManifestEntry {
   target?: string;
   /**
    * Every host the user can swap it between: `"window"`, `"browser"` and `"editor"`. `"app"` or
-   * `"page"` here makes it that alone. (`"wasm"`, hidden: it also runs on the web.)
+   * `"page"` here makes it that alone. (`"wasm"`, hidden: it also runs on the web.) `"remote"` beside them: it
+   * also opens on another device on the network.
    */
   targets?: string[];
   floating?: boolean;
   show_with_session?: boolean;
   /** `"window"` only: open at `width` x `height` and never resize. */
   fixed_size?: boolean;
+  /** `"window"` only: every resize keeps the page at `width`:`height`. */
+  keep_aspect_ratio?: boolean;
   /** Keep running at full speed while hidden (no throttling, no suspension). */
   run_hidden?: boolean;
   /** Unload the page when the Add On is closed; reopening loads it fresh. */
@@ -335,6 +338,14 @@ export interface ManifestEntry {
   network?: string[];
   /** The plugins it needs; LUNA will not open it while one is missing or too old. Overrides a top-level one. */
   requires_plugins?: ManifestPluginRequirement[];
+  /**
+   * Whether it keeps presets (`luna.presets.addOn(id)`): LUNA lists only Add Ons that declare
+   * them. `true` for the user's own presets only, or its factory presets: a folder inside the
+   * Add On, relative to manifest.json, holding a `.json` file per preset (`{ "name": ...,
+   * "data": ... }`), in subfolders if you like, which LUNA lists read-only beside the user's
+   * own. Per entry only.
+   */
+  presets?: boolean | string;
   /**
    * @hidden On the web only, when the wasm engine has no session: `"new"` has the ejected page
    * make an empty session of its own on the first visit and reopen it on every later one;
@@ -399,6 +410,64 @@ function unnamedRequirementNotes(value: unknown, where: string): string[] {
 /** A manifest `description` as LUNA reads it: a string, or an array of strings it concatenates. */
 function isDescription(d: unknown): boolean {
   return typeof d === 'string' || (Array.isArray(d) && d.every((s) => typeof s === 'string'));
+}
+
+/** Largest preset `data`, as JSON text, LUNA keeps: 1 MB. */
+const MAX_PRESET_DATA_BYTES = 1024 * 1024;
+
+/**
+ * Problems with an entry's `presets` (`true`, `false` or a folder), `where` naming the entry, and
+ * notes on its preset files. LUNA lists only Add Ons that declare presets, and ignores a folder
+ * that is not relative, has a `..` part, resolves (links followed) outside the Add On's folder or
+ * is that folder itself, leaving the Add On with user presets only (facts 293, 296).
+ */
+export function presetsProblems(value: unknown, dir: string, where: string): { problems: string[]; notes: string[]; folder?: string } {
+  const problems: string[] = [];
+  const notes: string[] = [];
+  if (typeof value === 'boolean') return { problems, notes };
+  if (typeof value !== 'string' || value.trim() === '') return { problems: [`${where}: "presets" must be true, or the name of a folder inside the Add On holding factory presets, such as "presets"`], notes };
+  const parts = value.split(/[\\/]+/);
+  if (value.startsWith('/') || /^[a-zA-Z]:/.test(value) || parts.includes('..')) {
+    return { problems: [`${where}: "presets" must be a folder inside the Add On, relative to manifest.json, with no ".." ("${value}")`], notes };
+  }
+  const folder = join(dir, value);
+  if (!existsSync(folder) || !statSync(folder).isDirectory()) return { problems: [`${where}: "presets" folder not found: ${value}`], notes };
+  const real = realpathSync(folder);
+  const root = realpathSync(dir);
+  if (real === root) return { problems: [`${where}: "presets" must be a folder inside the Add On, not the Add On's own folder`], notes };
+  if (!real.startsWith(root + sep)) return { problems: [`${where}: "presets" (${value}) leads outside the Add On; LUNA ignores it`], notes };
+
+  const walk = (at: string, rel: string): void => {
+    for (const name of readdirSync(at).sort()) {
+      if (name.startsWith('.')) continue;
+      const path = join(at, name);
+      const shown = rel ? `${rel}/${name}` : name;
+      if (statSync(path).isDirectory()) {
+        walk(path, shown);
+        continue;
+      }
+      if (!name.toLowerCase().endsWith('.json')) {
+        notes.push(`${where}: ${value.replace(/[\\/]+$/, '')}/${shown} is not a .json file; LUNA does not read it as a preset`);
+        continue;
+      }
+      let preset: unknown;
+      try {
+        preset = JSON.parse(readFileSync(path, 'utf8'));
+      } catch (e) {
+        problems.push(`${where}: preset ${shown} is not valid JSON: ${(e as Error).message}`);
+        continue;
+      }
+      if (typeof preset !== 'object' || preset === null || Array.isArray(preset) || !('data' in preset)) {
+        problems.push(`${where}: preset ${shown} must be an object with "data" (and a "name"; the file name is used without one)`);
+        continue;
+      }
+      const p = preset as { name?: unknown; data?: unknown };
+      if (p.name !== undefined && typeof p.name !== 'string') problems.push(`${where}: preset ${shown}: "name" must be a string`);
+      if (Buffer.byteLength(JSON.stringify(p.data) ?? '') > MAX_PRESET_DATA_BYTES) problems.push(`${where}: preset ${shown}: "data" is larger than 1 MB as JSON, which LUNA refuses to load`);
+    }
+  };
+  walk(real, '');
+  return { problems, notes, folder: real };
 }
 
 /**
@@ -526,6 +595,14 @@ export const LISTABLE_TARGETS = [...SWAPPABLE_TARGETS, 'app', 'page'] as const;
  * target of.
  */
 export const WASM_TARGET = 'wasm';
+/**
+ * `"remote"` in `targets`: the Add On can also open in a browser on another device on the
+ * same network (LUNA's Add Ons > Open on Device..., not in released LUNA builds yet). Not a host: LUNA lists
+ * the Add On by its other targets, a `"window"` when there are none.
+ */
+export const REMOTE_TARGET = 'remote';
+/** The names `targets` may hold that are not hosts. */
+const FLAG_TARGETS: readonly unknown[] = [WASM_TARGET, REMOTE_TARGET];
 
 /** The targets that fill LUNA's main window: an `"app"` stands on its own, a `"page"` relies on the rest of LUNA. */
 export const FULL_PAGE_TARGETS = ['app', 'page'] as const;
@@ -537,7 +614,7 @@ export function isFullPage(target: unknown): target is (typeof FULL_PAGE_TARGETS
 
 /**
  * Every host an entry can be shown in, default first, as LUNA reads it (Rack_AddOn::AddEntry()).
- * `"wasm"` is not a host, and in `target` counts as no `target`. An `"app"` or `"page"` in either
+ * `"wasm"` and `"remote"` are not hosts, and `"wasm"` in `target` counts as no `target`. An `"app"` or `"page"` in either
  * makes it that alone: `target` decides when it names one, else the first listed. Otherwise the
  * usable names in `targets` (duplicates once), with `target` moved to the front when the list
  * holds it, or just `target` (default `"window"`) when there is no usable list. Empty for an Add On
@@ -687,7 +764,9 @@ export function readManifest(dir: string, options: { quiet?: boolean } = {}): { 
   if (Array.isArray(manifest.add_ons) && manifest.network !== undefined) problems.push(...networkProblems(manifest.network, 'top level'));
   if (Array.isArray(manifest.add_ons) && manifest.web_session !== undefined) problems.push(...webSessionProblems(manifest.web_session, 'top level'));
   if (manifest.web_store !== undefined) problems.push(...webStoreProblems(manifest.web_store, 'top level'));
+  if (Array.isArray(manifest.add_ons) && (manifest as { presets?: unknown }).presets !== undefined) problems.push('top level: "presets" goes on each Add On in "add_ons", not at the top level: each Add On has its own presets folder');
   const notes: string[] = [];
+  const presetFolders = new Map<string, string>();
   if (Array.isArray(manifest.add_ons) && manifest.requires_plugins !== undefined) {
     problems.push(...requiresPluginsProblems(manifest.requires_plugins, 'top level'));
     notes.push(...unnamedRequirementNotes(manifest.requires_plugins, 'top level'));
@@ -711,16 +790,17 @@ export function readManifest(dir: string, options: { quiet?: boolean } = {}): { 
     if ((e.html ? 1 : 0) + (e.url ? 1 : 0) !== 1) problems.push(`${where}: exactly one of "html" or "url" is required`);
     // LUNA loads "index.html?page=x" as index.html with the query on its URL: only the file must exist.
     if (e.html && !existsSync(join(dir, e.html.split(/[?#]/)[0]!))) problems.push(`${where}: html file not found: ${e.html}`);
-    if (e.target !== undefined && !['window', 'app', 'page', 'browser', 'editor', WASM_TARGET].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
+    if (e.target === REMOTE_TARGET) problems.push(`${where}: "remote" goes in "targets", not "target"`);
+    else if (e.target !== undefined && !['window', 'app', 'page', 'browser', 'editor', WASM_TARGET].includes(e.target)) problems.push(`${where}: unknown target "${e.target}"`);
     if (e.targets !== undefined) {
       if (!Array.isArray(e.targets) || !e.targets.length) problems.push(`${where}: "targets" must be a non-empty array`);
       else {
         for (const t of e.targets) {
-          // "wasm" is accepted but left out of the message: wasm support is not released.
-          if (t !== WASM_TARGET && !(LISTABLE_TARGETS as readonly unknown[]).includes(t)) problems.push(`${where}: "targets" can only list ${LISTABLE_TARGETS.map((n) => `"${n}"`).join(', ')}, not ${JSON.stringify(t)}`);
+          // "wasm" is accepted but left out of the message: it is not released.
+          if (!FLAG_TARGETS.includes(t) && !(LISTABLE_TARGETS as readonly unknown[]).includes(t)) problems.push(`${where}: "targets" can only list ${[...LISTABLE_TARGETS, REMOTE_TARGET].map((n) => `"${n}"`).join(', ')}, not ${JSON.stringify(t)}`);
         }
         if (new Set(e.targets).size !== e.targets.length) warn(`manifest.json ${where}: "targets" lists a target twice; LUNA keeps the first`);
-        const listedHosts = e.targets.filter((t) => t !== WASM_TARGET);
+        const listedHosts = e.targets.filter((t) => !FLAG_TARGETS.includes(t));
         const full = isFullPage(e.target) ? e.target : listedHosts.find(isFullPage);
         if (full) {
           if (listedHosts.some((t) => t !== full) || (e.target !== undefined && e.target !== WASM_TARGET && e.target !== full)) {
@@ -737,7 +817,7 @@ export function readManifest(dir: string, options: { quiet?: boolean } = {}): { 
       }
     }
     if (!hosts.length) warn(`manifest.json ${where}: its only target is "${WASM_TARGET}", so LUNA does not list it`);
-    for (const k of ['floating', 'show_with_session', 'fixed_size', 'run_hidden', 'unload_on_close'] as const) if (e[k] !== undefined && typeof e[k] !== 'boolean') problems.push(`${where}: "${k}" must be true or false`);
+    for (const k of ['floating', 'show_with_session', 'fixed_size', 'keep_aspect_ratio', 'run_hidden', 'unload_on_close'] as const) if (e[k] !== undefined && typeof e[k] !== 'boolean') problems.push(`${where}: "${k}" must be true or false`);
     if (hosts[0] === 'page' && e.show_with_session !== undefined) warn(`manifest.json ${where}: a "page" Add On always goes with the open session; LUNA ignores "show_with_session" on it`);
     // LUNA drops a limit that is not a positive integer, and both of a min above its max.
     for (const k of ['min_width', 'min_height', 'max_width', 'max_height'] as const) {
@@ -752,6 +832,11 @@ export function readManifest(dir: string, options: { quiet?: boolean } = {}): { 
     if (!canBeWindow && ['min_width', 'min_height', 'max_width', 'max_height'].some((k) => e[k] !== undefined)) {
       warn(`manifest.json ${where}: "min_*" and "max_*" apply to a "window" only; LUNA ignores them here`);
     }
+    if (e.keep_aspect_ratio === true) {
+      if (!canBeWindow) warn(`manifest.json ${where}: "keep_aspect_ratio" applies to a "window" only; LUNA ignores it here`);
+      else if (e.fixed_size === true) warn(`manifest.json ${where}: a "fixed_size" window cannot be resized, so LUNA ignores "keep_aspect_ratio"`);
+      else if (aspectRatioOutsideLimits(e)) warn(`manifest.json ${where}: no size within its "min_*" and "max_*" has the ratio of "width" to "height"; LUNA keeps the limits and lets the ratio go`);
+    }
     if (e.manufacturer !== undefined && typeof e.manufacturer !== 'string') problems.push(`${where}: "manufacturer" must be a string`);
     if (e.description !== undefined && !isDescription(e.description)) problems.push(`${where}: "description" must be a string or an array of strings`);
     if (e.categories !== undefined) problems.push(...categoryProblems(e.categories, where));
@@ -759,6 +844,17 @@ export function readManifest(dir: string, options: { quiet?: boolean } = {}): { 
     if (e.requires_plugins !== undefined) {
       problems.push(...requiresPluginsProblems(e.requires_plugins, where));
       notes.push(...unnamedRequirementNotes(e.requires_plugins, where));
+    }
+    if (e.presets !== undefined) {
+      const checked = presetsProblems(e.presets, dir, where);
+      problems.push(...checked.problems);
+      notes.push(...checked.notes);
+      if (checked.folder) {
+        // deviced gives a factory folder to one Add On only (fact 293).
+        const overlap = [...presetFolders].find(([f]) => f === checked.folder || f.startsWith(checked.folder + sep) || checked.folder!.startsWith(f + sep));
+        if (overlap) problems.push(`${where}: its "presets" folder overlaps ${overlap[1]}'s; each Add On needs a folder of its own, or LUNA lists the presets for one of them only`);
+        else presetFolders.set(checked.folder, where);
+      }
     }
     if (e.web_session !== undefined) problems.push(...webSessionProblems(e.web_session, where));
     // One store per site: Add Ons sharing a manifest share its pages, so they can't differ.
@@ -838,4 +934,22 @@ export const COMMANDS: readonly string[] = ['new', 'serve', 'test', 'install', '
 export function helpRequest(command: string | undefined, args: Args): string | undefined {
   if (command === undefined || !COMMANDS.includes(command) || !wantsHelp(args)) return undefined;
   return commandUsage(command);
+}
+
+/**
+ * Whether a `keep_aspect_ratio` window's `min_*`/`max_*` allow no size at its `width`:`height`
+ * (more than a pixel out), as LUNA works it out when it reads the manifest: then LUNA keeps
+ * the limits. False when the size or the limits are not usable numbers (other checks report those).
+ */
+export function aspectRatioOutsideLimits(e: { width?: unknown; height?: unknown; min_width?: unknown; min_height?: unknown; max_width?: unknown; max_height?: unknown }): boolean {
+  const pos = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined);
+  const width = pos(e.width);
+  const height = pos(e.height);
+  if (width === undefined || height === undefined) return false;
+  const ratio = width / height;
+  const minH = pos(e.min_height);
+  const maxH = pos(e.max_height);
+  const low = Math.max(pos(e.min_width) ?? 0, minH !== undefined ? minH * ratio : 0);
+  const high = Math.min(pos(e.max_width) ?? Infinity, maxH !== undefined ? maxH * ratio : Infinity);
+  return low > high + 1;
 }

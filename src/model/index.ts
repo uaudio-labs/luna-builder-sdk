@@ -18,6 +18,7 @@ export { Shortcuts, bindShortcuts, DEFAULT_SHORTCUTS, EDIT_SHORTCUTS } from './s
 export type { ShortcutCommand, ShortcutPlatform, ShortcutKeyEvent, KeyCombo, ShortcutBindings, ShortcutsOptions, ShortcutsBinding } from './shortcuts';
 export { Controls } from './controls';
 export { Meter } from './meter';
+export { Meters } from './meters';
 export { Output, SEND_COUNT, CUE_COUNT } from './output';
 export type { OutputAssignment, Destination } from './output';
 export { Channel } from './channel';
@@ -91,6 +92,8 @@ export type { SettleOptions } from './settle';
 export { Plugin, Plugins, pluginVersionMeets } from './plugins';
 export type { PluginManifest, PluginQueryOptions, PluginRow, PluginRequirement, PluginSdkType } from './plugins';
 export { Presets, PresetSelection, TrackPresetSelection, Assistant, TRACK_PRESET_CATEGORIES } from './presets';
+export { AddOnPresets, AddOnPreset, MAX_ADD_ON_PRESET_BYTES } from './add-on-presets';
+export type { AddOnPresetInfo, AddOnPresetData, AddOnPresetImport } from './add-on-presets';
 export type { PresetRow, TrackPresetPlugin, PresetQueryOptions, PresetTagGroup, PresetRecommendation, PresetSelectionOptions, TrackPresetSelectionOptions, TrackPresetCategory } from './presets';
 export { Musical, Timeline, TempoEvent, TimeSignature, KeySignature } from './musical';
 export { Workspace, SessionPackage, RecentSessions } from './workspace';

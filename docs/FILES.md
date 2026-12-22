@@ -139,6 +139,10 @@ if (Luna.canDropPaths()) {
   for the File route and path drops for the session.
 - `Luna.onPathDrop` throws `Luna.Unsupported` outside LUNA; check `Luna.canDropPaths()` and
   fall back to an HTML `drop` listener.
+- On another device (`Luna.addOnTarget() === 'remote'`; MANIFEST.md, "On another device"),
+  `chooseFiles`, `chooseFolders`, `chooseSavePath`, `addBlessedFolder` and `serveMediaFile`
+  reject with `Luna.Unsupported`: the dialogs would open on the computer, and a served URL
+  loads only inside LUNA. `listFiles` and `importPath` still work on the computer's paths.
 - Path drops are page-wide, not per element. To route a drop to a zone, hit-test its `x`, `y`
   (page pixels): `document.elementFromPoint(x, y)?.closest('.zone')`.
 - Check the file type yourself on both routes: a picker's `accept` and `chooseFiles`'

@@ -1173,6 +1173,11 @@ Inside a batch [transaction](#transaction) LUNA holds the new tracks back until 
 74, 135), so this resolves at once to tracks whose `id` is set and whose props read
 `undefined` until then. They are the objects `session.tracks` lists after the commit.
 
+With `uid` the track gets that uid (fact 283). [NewTrackOptions.uid](../interfaces/NewTrackOptions.md#uid) lists the uids
+the SDK refuses before sending: LUNA would make a second channel under a bus's uid, and a
+refusal inside a batch would undo the whole batch. If LUNA still makes the track under
+another uid, this rejects `invalid_response`, and that track stays in the session.
+
 #### Parameters
 
 | Parameter | Type |
@@ -1182,6 +1187,13 @@ Inside a batch [transaction](#transaction) LUNA holds the new tracks back until 
 #### Returns
 
 `Promise`\<[`Track`](Track.md)[]\>
+
+#### Throws
+
+`out_of_range` or `uid_in_use` for a `uid` refused as
+  [NewTrackOptions.uid](../interfaces/NewTrackOptions.md#uid) says; `invalid_response` when LUNA makes the track under
+  another uid; `device.database_error` from LUNA when another client made a track with the
+  uid first.
 
 #### Examples
 
@@ -1196,6 +1208,13 @@ await session.transaction('Add loop', async () => {
   const [track] = await session.newTrack({ name: 'Loop', stemFormat: 'stereo' });
   await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
 });
+```
+
+```ts
+// One track the Add On finds again whenever it opens the session.
+const BACKING_UID = '6f1c2a9e0b7d4e3f8a5c1d2e3f4a5b6c';
+await session.ready(); // byId() reads the loaded track list
+const backing = session.tracks.byId(BACKING_UID) ?? (await session.newTrack({ name: 'Backing', stemFormat: 'stereo', uid: BACKING_UID }))[0];
 ```
 
 ***
@@ -1603,6 +1622,65 @@ await session.context.paste();
 
 ***
 
+### setActivePlaylist()
+
+```ts
+setActivePlaylist(track, playlist): Promise<void>;
+```
+
+Make one of a track's existing takes active, by the take's playlist uid, in one undo step.
+No take is made, and no other track changes, edit-grouped or not. Resolves once
+`track.playlistUid` shows it. A take that is already active resolves without a new undo
+entry. Inside a batch [transaction](#transaction) it resolves once LUNA has the command, and
+`track.playlistUid` follows at the commit.
+
+The SDK checks that the take is one of this track's, because LUNA does not: given another
+track's take that the other track is not playing, LUNA moves that take onto this track
+(fact 290). It checks the session's list of takes, then asks LUNA whose take it is right
+before it posts, so a take another client moved away is refused even before that move
+reaches this client. The check and the switch are still two steps: a move that lands
+between them is undone by the switch, and only LUNA could prevent that. A take or track
+made earlier in the same batch is not listed until the commit, so it is refused too: make
+it before the batch.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `track` | `string` \| [`Track`](Track.md) |
+| `playlist` | `string` \| [`Playlist`](Playlist.md) |
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Throws
+
+`uasrv.invalid_property` when the session lists no such track, when the
+playlist is not one of this track's takes (unknown, another track's, or not listed yet),
+when its stem format differs from the track's, or when the track is frozen. The active
+take stays as it was.
+
+#### Throws
+
+when `track` is a handle the engine removed, also once a track has been
+made again under its uid: look the track up again with `session.tracks.byId()`.
+
+#### Example
+
+```ts
+// List a track's takes, oldest first, and play the first one.
+await session.playlists.load();
+await session.playlists.membersReady();
+const takes = session.playlists.items
+  .filter((p) => p.trackUid.value === track.id)
+  .sort((a, b) => (a.version.value ?? 0) - (b.version.value ?? 0));
+await session.setActivePlaylist(track, takes[0]!);
+track.playlistUid.value === takes[0]!.id; // true
+```
+
+***
+
 ### setFadeCurve()
 
 ```ts
@@ -1644,7 +1722,10 @@ await session.setFadeCurve([seg.fadeIn.value], { shape: 'equal_power', curvature
 setPlaylist(trackUid, version): Promise<unknown>;
 ```
 
-Make a playlist version active on a track.
+Make a playlist version active on a track, by its version number. LUNA makes the version
+when the track has none with that number (named `V<version>`), and applies the change to
+the tracks edit-grouped with it (fact 290). To make one of a track's existing takes
+active by its uid, without making one, use [setActivePlaylist](#setactiveplaylist).
 
 #### Parameters
 

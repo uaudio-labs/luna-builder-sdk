@@ -125,8 +125,12 @@ fails the check: move it to `luna.secrets` (docs/MANIFEST.md, "Secrets"). Inside
 key, close and reopen the Add On, and confirm it is still there.
 
 In the same search, look for presets, settings or mappings kept in web storage: an update of
-the Add On can empty it. Move them to `luna.storage` unless other Add Ons must not read them
-(docs/MANIFEST.md, "Keeping data across updates").
+the Add On can empty it. Move them to `luna.presets.addOn(id)` (presets the user names) or
+`luna.storage` unless other Add Ons must not read them (docs/MANIFEST.md, "Presets" and
+"Keeping data across updates"). An Add On with presets: save one from the page, read it back
+with a second client (`luna.presets.addOn(id).read()`), load each factory preset, and confirm
+the manifest entry declares `presets` (`true` or its folder; without it LUNA does not list the
+id) and `ua-builder install` accepted it.
 
 ## 4. Leave the session as you found it
 

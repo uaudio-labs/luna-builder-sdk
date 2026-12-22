@@ -293,7 +293,9 @@ resize(width?, height?): Promise<void>;
 ```
 
 Ask LUNA to resize a `'window'` instance's window to this page size, in points. A size left
-out keeps the current one. LUNA clamps it to the manifest's `min_*`/`max_*`, leaves full
+out keeps the current one, except for a `keep_aspect_ratio` window ([AddOn.keepAspectRatio](AddOn.md#keepaspectratio)),
+where LUNA sets the other from the one given to keep the ratio; given both, the width
+decides. LUNA clamps it to the manifest's `min_*`/`max_*`, leaves full
 screen first, keeps the window's top-left corner, and saves it as it would a user resize
 (with the session, for a `show_with_session` window). Resolves once the size LUNA applied is
 in [width](#resize-1) and [height](#resize-1). Rejects with `uasrv.read_only` for another

@@ -7,6 +7,8 @@
 | [ActiveAudioEngine](classes/ActiveAudioEngine.md) | The audio engine LUNA is running (the root's read-only `active_audio_engine`, fact 190): whether audio is on, which kind of engine, and which drivers it uses. Lets an Add On tell when audio is down. |
 | [AddOn](classes/AddOn.md) | - |
 | [AddOnInstance](classes/AddOnInstance.md) | One page of an installed Add On open in LUNA (fact 143): `/gui/add_ons/<id>/instances/<add_on_inst>`. LUNA gives every Add On page an `add_on_inst` in its URL; [Gui.thisInstance](classes/Gui.md#thisinstance) finds the page's own. A window keeps its instance while it exists, and a `show_with_session` window keeps it in the session, so it is the same after the session is closed and opened again: a page can key its own `session.storage` records by it. |
+| [AddOnPreset](classes/AddOnPreset.md) | One preset in [AddOnPresets.list](classes/AddOnPresets.md#list). Its data is not here: [AddOnPresets.loadPreset](classes/AddOnPresets.md#loadpreset) reads it. Hold on to its `uid`, not to this object: a rename or a move makes a new object for the same uid in the list and disposes this one (fact 296). |
+| [AddOnPresets](classes/AddOnPresets.md) | The presets of one Add On id: `luna.presets.addOn(id)`. [list](classes/AddOnPresets.md#list) follows LUNA once [watch](classes/AddOnPresets.md#watch)ed; every command waits until the list it read shows the change. |
 | [AnalysisNode](classes/AnalysisNode.md) | One analysis of a source. `count` and `md5` change when the analysis does: a recording's overview `count` grows as LUNA writes it (its `md5` stays `null` until the take is stored), and a finished analysis gets its digest (facts 205, 206). |
 | [Assistant](classes/Assistant.md) | `/assistant`: whether UA Assistant is connected to LUNA. Preset recommendations need it (fact 121). Call `watch()` to follow it. |
 | [AudioSource](classes/AudioSource.md) | - |
@@ -61,6 +63,7 @@
 | [Marker](classes/Marker.md) | - |
 | [Markers](classes/Markers.md) | An observable ordered collection with id lookup. |
 | [Meter](classes/Meter.md) | - |
+| [Meters](classes/Meters.md) | An observable ordered collection with id lookup. |
 | [MidiClip](classes/MidiClip.md) | The MIDI of one clip, reached as `clip.midi`. Both lists notify once per frame, like every other [List](interfaces/List.md). An audio clip's table is empty. |
 | [MidiDevice](classes/MidiDevice.md) | `/devices/<LUNA>/midi/<uid>`: a MIDI device LUNA sees, as its MIDI settings list it. Besides the real devices, LUNA lists `All` and `None`, whose settings read `null`; `isPhysical` is false for those two (fact 123). |
 | [MidiDevices](classes/MidiDevices.md) | `/devices/<LUNA>/midi`: the MIDI devices LUNA sees. The folder is outside any session, so `watch()` it to follow devices plugged in or removed (fact 34). |
@@ -125,6 +128,9 @@
 | [ActiveAudioEngineInfo](interfaces/ActiveAudioEngineInfo.md) | The value of the root's `active_audio_engine` property (fact 190). |
 | [AddLyricOptions](interfaces/AddLyricOptions.md) | Options for [Lyrics.add](classes/Lyrics.md#add). |
 | [AddOnCategoryInfo](interfaces/AddOnCategoryInfo.md) | One Add On category: its `name`, as a manifest writes it, and what belongs in it. |
+| [AddOnPresetData](interfaces/AddOnPresetData.md) | A preset with its data, from [AddOnPresets.loadPreset](classes/AddOnPresets.md#loadpreset) or [AddOnPresets.export](classes/AddOnPresets.md#export). |
+| [AddOnPresetImport](interfaces/AddOnPresetImport.md) | One preset for [AddOnPresets.import](classes/AddOnPresets.md#import). |
+| [AddOnPresetInfo](interfaces/AddOnPresetInfo.md) | A preset as the commands report it. |
 | [AffectedTracksOptions](interfaces/AffectedTracksOptions.md) | - |
 | [AudioDeviceInfo](interfaces/AudioDeviceInfo.md) | - |
 | [AudioHealth](interfaces/AudioHealth.md) | Audio-path health as the engine reports it. |
@@ -192,10 +198,12 @@
 | [MidiRow](interfaces/MidiRow.md) | One row of a clip's MIDI table: a single MIDI message at a clip-relative tick. |
 | [MidiRowData](interfaces/MidiRowData.md) | The wire shape of `midi/table/row_data`: a whole table, or one delta against it (fact 40). |
 | [MockEngineOptions](interfaces/MockEngineOptions.md) | - |
+| [MockFactoryPreset](interfaces/MockFactoryPreset.md) | A factory preset for [MockEngine.addAddOnPresets](classes/MockEngine.md#addaddonpresets). |
 | [MockJobPlan](interfaces/MockJobPlan.md) | How [MockEngine.startJob](classes/MockEngine.md#startjob) ends the next job; see [MockEngine.planNextJob](classes/MockEngine.md#plannextjob). |
 | [MockMidiRow](interfaces/MockMidiRow.md) | A row for [MockEngine.midiEdit](classes/MockEngine.md#midiedit). |
 | [MockMidiSent](interfaces/MockMidiSent.md) | One live MIDI message the mock delivered, in [MockEngine.midiSent](classes/MockEngine.md#midisent). |
 | [MockNodeSpec](interfaces/MockNodeSpec.md) | - |
+| [MockPluginMeter](interfaces/MockPluginMeter.md) | One meter of a mock plugin, for [MockEngine.addPlugin](classes/MockEngine.md#addplugin). LUNA lists it at `<slot>/meters/<id>` while the plugin is loaded there (fact 288). `level` defaults to zeros, one per stream. |
 | [MoveToFolderOptions](interfaces/MoveToFolderOptions.md) | - |
 | [NestedFileEntry](interfaces/NestedFileEntry.md) | One entry of [Gui.listAllFiles](classes/Gui.md#listallfiles): a [FileEntry](interfaces/FileEntry.md) anywhere below the listed folder. |
 | [NewBusOptions](interfaces/NewBusOptions.md) | - |
@@ -333,7 +341,7 @@
 | [QwertyKeyEvent](type-aliases/QwertyKeyEvent.md) | The parts of a `KeyboardEvent` the keyboard reads. |
 | [RecPlayMode](type-aliases/RecPlayMode.md) | - |
 | [Releasable](type-aliases/Releasable.md) | Something [Bindings](classes/Bindings.md) can release: an unsubscribe function or an object with `dispose()`. |
-| [SecretStorage](type-aliases/SecretStorage.md) | Where [Secrets](classes/Secrets.md) keeps values: the OS credential store, or page memory. |
+| [SecretStorage](type-aliases/SecretStorage.md) | Where [Secrets](classes/Secrets.md) keeps values: the OS credential store, page memory, or nowhere (`'none'`, on a page LUNA opened on another device, where every call rejects). |
 | [SeekTarget](type-aliases/SeekTarget.md) | Where to seek: a tick, or a bar|beat|tick position (`beat` defaults to 1, `tick` to 0). |
 | [SessionItems](type-aliases/SessionItems.md) | `luna.sessions.items`: the open sessions, an array like `session.tracks.items`. Before 3.1.3 it was the sessions' [Collection](classes/Collection.md), so it still carries that Collection's methods ([LegacySessionItems](interfaces/LegacySessionItems.md)) for code written then; use the same methods on `luna.sessions` instead. |
 | [SessionType](type-aliases/SessionType.md) | One of [SESSION\_TYPES](variables/SESSION_TYPES.md). |
@@ -385,6 +393,7 @@
 | [LUNA\_CHANNEL\_PLUGIN\_ID](variables/LUNA_CHANNEL_PLUGIN_ID.md) | LUNA Channel's plug-in id. |
 | [LUNA\_DEVICE\_UID](variables/LUNA_DEVICE_UID.md) | The uid of LUNA's own device under `/devices`, which holds its MIDI devices (fact 123). |
 | [LUNA\_EXTENSION\_PLUGIN\_IDS](variables/LUNA_EXTENSION_PLUGIN_IDS.md) | The plug-in ids of LUNA's extensions: plug-ins LUNA hosts as part of itself (the summing consoles, tape, the sampler, the hardware insert, LUNA Channel), whose window is LUNA's own. This list mirrors LUNA's and must track it: an extension added in a later LUNA is not in it until the SDK is updated. |
+| [MAX\_ADD\_ON\_PRESET\_BYTES](variables/MAX_ADD_ON_PRESET_BYTES.md) | Largest `data` LUNA keeps, as JSON text: 1 MB (fact 294). |
 | [MAX\_CUE\_BUSES](variables/MAX_CUE_BUSES.md) | LUNA's cue buses: `cue_0` .. `cue_63`. |
 | [MAX\_SECRET\_BYTES](variables/MAX_SECRET_BYTES.md) | Largest secret value, in UTF-8 bytes (Windows Credential Manager's limit, applied everywhere). |
 | [MAX\_SECRET\_NAME\_LENGTH](variables/MAX_SECRET_NAME_LENGTH.md) | Longest secret name, in characters. |
@@ -418,7 +427,7 @@
 
 | Function | Description |
 | ------ | ------ |
-| [addOnTarget](functions/addOnTarget.md) | The host LUNA loaded this Add On page in, from the `?target=` it puts on the page URL (fact 144): `'window'`, `'browser'`, `'editor'`, `'app'` or `'page'`. `undefined` outside LUNA and on a LUNA older than the parameter. Synchronous, so a page that lists several manifest `targets` can lay itself out for its host before it connects. LUNA reloads the page when the user moves it to another host, so it never changes while the page runs. |
+| [addOnTarget](functions/addOnTarget.md) | The host LUNA loaded this Add On page in, from the `?target=` it puts on the page URL (fact 144): `'window'`, `'browser'`, `'editor'`, `'app'` or `'page'`, or `'remote'` on a page LUNA opened in a browser on another device (manifest `targets` lists `"remote"`). `undefined` outside LUNA and on a LUNA older than the parameter. Synchronous, so a page that lists several manifest `targets` can lay itself out for its host before it connects. LUNA reloads the page when the user moves it to another host, so it never changes while the page runs. |
 | [audioNsAtTick](functions/audioNsAtTick.md) | The file offset (ns) that plays at a timeline tick inside a clip: the clip's audio start plus the tempo-map seconds between the clip start and the tick. Linear in seconds, not in ticks, so a tempo change inside the clip bends the mapping exactly as the engine does. |
 | [automationModeOrdinal](functions/automationModeOrdinal.md) | Commands take the mode as an integer ordinal; the track property reports it as a string. |
 | [beatsToTicks](functions/beatsToTicks.md) | Beats to ticks. |

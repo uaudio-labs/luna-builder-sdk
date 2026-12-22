@@ -286,9 +286,9 @@ session.musical.keySignatureAt(session.transport.tick)?.sharpsAndFlats.value;   
 setTempo(bpm, tick): Promise<unknown>;
 ```
 
-Add a tempo event at a tick with `set_tempo` (default: the session start). On the measured
-build `set_tempo` answered `device.database_error`; to change the tempo in effect, use
-[setTempoInEffectAt](#settempoineffectat).
+Set the tempo at a tick with `set_tempo` (default: the session start), rewriting the tempo
+event there or adding one (fact 286). To change the tempo in effect wherever its event is,
+use [setTempoInEffectAt](#settempoineffectat).
 
 #### Parameters
 
@@ -300,6 +300,12 @@ build `set_tempo` answered `device.database_error`; to change the tempo in effec
 #### Returns
 
 `Promise`\<`unknown`\>
+
+#### Example
+
+```ts
+await session.musical.setTempo(100, Luna.WHOLE_NOTE * 8);   // a tempo change at bar 9
+```
 
 ***
 

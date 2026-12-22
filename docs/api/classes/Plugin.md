@@ -86,6 +86,17 @@ Last path segment: the uid or name the engine addresses this node by.
 get manufacturer(): string | undefined;
 ```
 
+Who makes it, as LUNA's plugins browser names them (fact 291): the manifest's
+`manufacturer`, else its `author`, which is where UA's own plugins say `Universal Audio`.
+`undefined` when the manifest has neither.
+
+##### Example
+
+```ts
+await luna.plugins.load();
+luna.plugins.byId('uaudio_paradise_guitar_studio')?.manufacturer; // 'Universal Audio'
+```
+
 ##### Returns
 
 `string` \| `undefined`

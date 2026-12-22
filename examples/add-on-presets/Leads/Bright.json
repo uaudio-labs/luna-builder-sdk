@@ -1,0 +1,1 @@
+{ "name": "Bright", "data": { "wave": "sawtooth", "cutoff": 12000, "resonance": 4, "attack": 0.02, "release": 0.4, "gain": 0.5 } }

@@ -307,8 +307,13 @@ interface SocketLike {
 }
 type SocketConstructor = new (url: string) => SocketLike;
 interface WebSocketPortOptions {
-    /** Full URL. Overrides `host`/`port`. */
+    /** Full URL. Overrides `host`/`port`/`secure`. */
     url?: string;
+    /**
+     * `true` for `wss://`, `false` for `ws://`, either with no fallback. Default: `wss://` on an
+     * `https:` page, falling back to `ws://` once if the first attempt fails; `ws://` elsewhere.
+     */
+    secure?: boolean;
     /** Default `localhost`. */
     host?: string;
     /** Default 4718, LUNA's engine. */
@@ -333,7 +338,9 @@ interface WebSocketPortOptions {
 }
 declare const DEFAULT_LUNA_PORT = 4718;
 declare class WebSocketPort implements Port {
-    readonly url: string;
+    private currentUrl;
+    /** `ws://` to try once if the first `wss://` attempt fails (an inferred `secure` only). */
+    private fallbackUrl;
     private readonly Socket;
     private readonly requestTimeoutMs;
     private readonly reconnectEnabled;
@@ -355,6 +362,14 @@ declare class WebSocketPort implements Port {
     private reconnectDelay;
     private heartbeatTimer;
     constructor(options?: WebSocketPortOptions);
+    /**
+     * The URL this port connects to: after a `wss://` → `ws://` fallback, the `ws://` one.
+     *
+     * @example
+     * const port = new WebSocketPort({ secure: true });
+     * port.url; // 'wss://localhost:4718'
+     */
+    get url(): string;
     get connected(): boolean;
     /**
      * Connect. Resolves once the socket is open. Rejects with {@link NotRunning} if the first
@@ -369,6 +384,8 @@ declare class WebSocketPort implements Port {
     onStatus(listener: StatusListener): Unsubscribe;
     close(): Promise<void>;
     private request;
+    /** The first `wss://` attempt failed: try `ws://` once, still `connecting`. */
+    private fallBack;
     private fireAndForget;
     private sendSubscribe;
     /** Recompute what `sub` leaves out; true when it changed. */
@@ -382,7 +399,29 @@ declare class WebSocketPort implements Port {
     private setStatus;
 }
 
+/** A factory preset for {@link MockEngine.addAddOnPresets}. */
+interface MockFactoryPreset {
+    name: string;
+    data: unknown;
+    /** Its folder inside the factory presets, as `A/B`. */
+    folder?: string;
+    uid?: string;
+}
+
 type CommandHandler = (data: unknown, engine: MockEngine, nodePath: string) => unknown;
+/**
+ * One meter of a mock plugin, for {@link MockEngine.addPlugin}. LUNA lists it at
+ * `<slot>/meters/<id>` while the plugin is loaded there (fact 288). `level` defaults to zeros,
+ * one per stream.
+ */
+interface MockPluginMeter {
+    id: string;
+    /** Display name; defaults to the id. */
+    name?: string;
+    units?: string;
+    numStreams?: number;
+    level?: number[];
+}
 interface MockNodeSpec {
     properties?: Record<string, unknown>;
     readOnly?: string[];
@@ -479,6 +518,8 @@ interface MockEngineOptions {
 }
 declare class MockEngine {
     private readonly nodes;
+    /** Each plugin's meters, from {@link addPlugin}, put on a slot that loads it (fact 288). */
+    private readonly pluginMeters;
     private readonly ports;
     private readonly faults;
     /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
@@ -534,7 +575,9 @@ declare class MockEngine {
      * `/gui/add_ons/<id>/instances/<add_on_inst>` with its `target` and size. The target is
      * `options.target`, one of the Add On's `targets` (the host the user swapped it to), or else
      * the first, its default. Width and height are writable for a `'window'` and clamped to the
-     * Add On's `min_*`/`max_*`. Returns the id.
+     * Add On's `min_*`/`max_*`. For an Add On whose `keep_aspect_ratio` is `true`, a write keeps
+     * the page at the ratio the instance opened at (`options.width`:`options.height`, standing
+     * in for the manifest's `width`:`height`), the dimension written deciding. Returns the id.
      *
      * @example
      * const inst = engine.openAddOnInstance('com.example.demo', { width: 400, height: 300 });
@@ -547,6 +590,8 @@ declare class MockEngine {
     }): string;
     /** Close a page opened with {@link openAddOnInstance}. */
     closeAddOnInstance(addOnId: string, instanceId: string): void;
+    /** The `width / height` each Add On instance opened at, for `keep_aspect_ratio` (SUB-522). */
+    private readonly addOnInstanceRatios;
     private resizeAddOnInstance;
     /** What the next mock file dialog "selects"; empty means the user cancelled. */
     nextDialogFiles: string[];
@@ -654,22 +699,54 @@ declare class MockEngine {
     /**
      * Add a plugin to the catalog. `effectType` is the manifest's (comma separated, `effect`
      * when absent); `formats` the `[input, output]` stem formats it runs in (any when absent);
-     * `version` its installed version (`1.0.0` when absent).
+     * `version` its installed version (`1.0.0` when absent). With `author` and no `manufacturer`,
+     * the manifest carries only `author`, as UA's own plugins do (fact 291). `meters` are listed
+     * under a slot's `meters` folder while the plugin is loaded there; drive them with
+     * `engine.setValue('<slot>/meters/<id>', 'level', [x])`.
+     *
+     * @example
+     * engine.addPlugin('com.example.tuner', { meters: [{ id: 'curnote', name: 'CurNote' }, { id: 'devcents' }] });
      */
     addPlugin(pluginId: string, options?: {
         name?: string;
         manufacturer?: string;
+        author?: string;
         categories?: string[];
         effectType?: string;
         formats?: [string, string][];
         favorite?: boolean;
         version?: string;
         sdkType?: string;
+        meters?: MockPluginMeter[];
     }): void;
     /** `/plugins/query` (fact 127), with LUNA's slot rules. Categories pass through untranslated. */
     queryPlugins(data: unknown): {
         plugins: Record<string, unknown>[];
     };
+    /**
+     * Make Add On `id`'s presets available at `/presets/add_ons/<id>` (fact 293), as LUNA does for
+     * an installed Add On whose manifest entry declares `"presets"`, with its read-only `factory`
+     * presets (the folder `"presets"` names). Called
+     * again for the same id, it replaces the factory presets and keeps the user presets, as an
+     * update of the Add On does. Returns the factory presets' uids.
+     *
+     * @example
+     * engine.addAddOnPresets('com.example.synth', { factory: [{ name: 'Init', data: { cutoff: 1 } }, { name: 'Pad', folder: 'Keys', data: { cutoff: 0.4 } }] });
+     */
+    addAddOnPresets(id: string, options?: {
+        name?: string;
+        installed?: boolean;
+        factory?: MockFactoryPreset[];
+    }): string[];
+    /**
+     * Uninstall Add On `id` as far as its presets go (fact 293): its factory presets go, its user
+     * presets stay, and with none left the id is no longer listed.
+     *
+     * @example
+     * engine.uninstallAddOnPresets('com.example.synth');
+     * await engine.settled(); // presets.installed.value is false, or presets.listed.value with no user presets
+     */
+    uninstallAddOnPresets(id: string): void;
     /**
      * Add a preset for a plugin to the library (fact 98), with any `tags` (fact 120). Returns
      * its uid.
@@ -717,8 +794,37 @@ declare class MockEngine {
     }): string;
     private static readonly SLOT_STATE;
     private slotState;
+    /** Each child of `folder`, by name, with a copy of its properties. */
+    private childProperties;
     private applySlotState;
     private clearSlot;
+    /**
+     * Add an empty playlist version (a take) to a track, named `V<version>`, with the track's
+     * stem format unless `stemFormat` says otherwise, and answer its uid (`pl_<track>_<version>`,
+     * made unique). The track keeps the take it plays, and its next `new_playlists` take counts
+     * on from the highest version added. For setting up a session with takes without driving
+     * `new_playlists`, or a take whose stem format differs from its track's.
+     *
+     * @example
+     * engine.addSession('abc', { tracks: ['Vocal'] });
+     * const take = engine.addPlaylist('abc', 'Vocal', 2); // 'pl_Vocal_2'
+     */
+    addPlaylist(sessionUid: string, trackUid: string, version: number, options?: {
+        stemFormat?: string;
+    }): string;
+    /** An empty take on a track, as {@link addPlaylist}, leaving the track's last version alone. */
+    private makePlaylist;
+    /**
+     * Each track's `last_version` (key `<session>/<track>`), which LUNA keeps in its database and
+     * does not publish (fact 290). A new track starts at 1; `new_playlists` sets it to the version
+     * it made; `delete_playlists` with a context counts it again from the track's takes left; the
+     * version form of `set_playlists` leaves it alone.
+     */
+    private readonly lastVersions;
+    /** A track's `last_version`, else (a track no command made) its highest unfrozen take's. */
+    private lastVersionOf;
+    /** The highest version among a track's unfrozen takes, 0 with none (UpdateTrackLastPlaylistVersion). */
+    private highestVersion;
     /**
      * `post /presets/devices/track/load` (fact 132): a track preset or an instrument plugin's
      * preset onto a track. The track records the preset and takes its name unless its
@@ -1343,4 +1449,4 @@ declare class MockPort implements Port {
     private setStatus;
 }
 
-export { type CommandHandler, ConnectionLost, DEFAULT_LUNA_PORT, Disposed, type Event, type EventHandler, FloatLiteral, type GetOptions, type LogFn, type LogLevel, MockEngine, type MockEngineOptions, type MockJobPlan, type MockMidiRow, type MockMidiSent, type MockNodeSpec, MockPort, NoSessionOpen, NotRunning, type Operation, type Port, type PortStatus, RequestTimeout, type SocketConstructor, type SocketLike, type StatusListener, type SubscribeOptions, UAError, type Unsubscribe, Unsupported, type Verb, WebSocketPort, type WebSocketPortOptions, type WireMessage, appendParams, consoleLog, correlationId, decodeMessage, encodePayload, encodeRequest, eventMatches, excludedBelow, expandMulti, float, getOptionsToParams, joinPath, propertyValue, sharedExclusions, splitPath, stripValueSuffix, toEvent };
+export { type CommandHandler, ConnectionLost, DEFAULT_LUNA_PORT, Disposed, type Event, type EventHandler, FloatLiteral, type GetOptions, type LogFn, type LogLevel, MockEngine, type MockEngineOptions, type MockJobPlan, type MockMidiRow, type MockMidiSent, type MockNodeSpec, type MockPluginMeter, MockPort, NoSessionOpen, NotRunning, type Operation, type Port, type PortStatus, RequestTimeout, type SocketConstructor, type SocketLike, type StatusListener, type SubscribeOptions, UAError, type Unsubscribe, Unsupported, type Verb, WebSocketPort, type WebSocketPortOptions, type WireMessage, appendParams, consoleLog, correlationId, decodeMessage, encodePayload, encodeRequest, eventMatches, excludedBelow, expandMulti, float, getOptionsToParams, joinPath, propertyValue, sharedExclusions, splitPath, stripValueSuffix, toEvent };

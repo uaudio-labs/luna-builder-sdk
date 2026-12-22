@@ -1,5 +1,8 @@
 /**
- * A level meter (`.../meters/level`). Arrays have one entry per stream (1 mono, 2 stereo).
+ * A meter: a track's or bus's level meter (`.../meters/level`), or one of a plugin's meters
+ * (`<slot>/meters/<id>`, listed by {@link Effect.meters}). Arrays have one entry per stream
+ * (1 mono, 2 stereo). A track or bus level is LUNA's 0..1 taper; a plugin meter carries the
+ * plugin's own number, which can be negative or above 1 (fact 288). The SDK converts neither.
  *
  * LUNA sends a meter only to pages that subscribe to it, not with the rest of the session
  * (fact 262), and a meter changes many times a second, so the meter subscribes only while it is
@@ -26,14 +29,18 @@ export class Meter extends Node {
    */
   static readonly READ_LEASE_MS = 2000;
 
-  /** Current level per stream, 0..1. */
+  /** Current level per stream: 0..1 for a track or bus, the plugin's raw number for a plugin meter (fact 288). */
   readonly level: Prop<number[]>;
-  /** Held peak per stream, 0..1. */
+  /** Held peak per stream: 0..1 for a track or bus, the plugin's raw number for a plugin meter. */
   readonly peak: Prop<number[]>;
   /** Clip indicator per stream (0/1). */
   readonly clip: Prop<number[]>;
   readonly enabled: Prop<boolean>;
   readonly numStreams: Prop<number>;
+  /** Display name from the engine (`'Input Meter'`). */
+  readonly name: Prop<string>;
+  /** Units text; often `''`. */
+  readonly units: Prop<string>;
 
   /** The unwrapped level cell, for `onChange`, `streams` and `max` (which must not extend the lease). */
   private readonly levelCell: Prop<number[]>;
@@ -53,6 +60,8 @@ export class Meter extends Node {
     this.clip = this.used(this.prop<number[]>('clip'));
     this.enabled = this.prop<boolean>('enabled');
     this.numStreams = this.prop<number>('num_streams');
+    this.name = this.prop<string>('name');
+    this.units = this.prop<string>('units');
   }
 
   /** Streams metered: `num_streams` once read, else the length of the level array, at least 1. */
@@ -62,7 +71,23 @@ export class Meter extends Node {
   }
 
   /**
-   * The highest current level across streams, 0..1: one number for a single bar.
+   * Stream 0's level as the engine sends it: LUNA's 0..1 taper for a track or bus (the left
+   * channel of a stereo one; use {@link max} there), the plugin's own raw number for a plugin
+   * meter (fact 288). `undefined` until known. Reading it leases the meter, as `max` does. A
+   * plugin meter with more than one stream has the others in `level.value`.
+   *
+   * @example
+   * const cents = slot.meters.get('devcents');
+   * cents.onChange(() => (label.textContent = `${cents.value?.toFixed(1)} cents`));
+   */
+  get value(): number | undefined {
+    this.read();
+    return this.levelCell.value?.[0];
+  }
+
+  /**
+   * The highest current level across streams: one number for a single bar. 0..1 for a track
+   * or bus.
    *
    * @example
    * track.meter.onChange(() => (bar.style.height = `${track.meter.max * 100}%`));
@@ -84,6 +109,18 @@ export class Meter extends Node {
       unsub();
       release();
     };
+  }
+
+  /**
+   * @internal If subscribed, drop the subscription and make it again. LUNA refuses a
+   * subscription whose node does not exist yet, so one sent before a plugin's meter appeared
+   * stays silent (fact 289); {@link Meters} calls this once, the first time a meter is listed.
+   */
+  resubscribe(): void {
+    if (!this.unwatch || this.disposed) return;
+    this.unwatch();
+    this.unwatch = undefined;
+    this.subscribe();
   }
 
   protected override release(): void {

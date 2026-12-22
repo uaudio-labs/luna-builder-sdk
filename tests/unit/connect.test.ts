@@ -28,6 +28,13 @@ describe('Luna.connect', () => {
     expect(luna.status.value).toBe('closed');
   });
 
+  it('passes secure through to the WebSocket URL (fact 297)', async () => {
+    const connecting = Luna.connect({ WebSocket: FakeSocket, secure: true });
+    expect(FakeSocket.latest.url).toBe('wss://localhost:4718');
+    FakeSocket.latest.open();
+    await (await connecting).close();
+  });
+
   it('opens a WebSocket to LUNA by default', async () => {
     const connecting = Luna.connect({ WebSocket: FakeSocket });
     expect(FakeSocket.latest.url).toBe('ws://localhost:4718');
@@ -139,6 +146,12 @@ describe('Luna.connect', () => {
     expect(Luna.addOnTarget()).toBe('browser');
     (globalThis as G).location = { search: '?port=4718&target=panel' };
     expect(Luna.addOnTarget()).toBeUndefined();
+  });
+
+  it('reads target=remote and the gateway address on a page opened on another device', () => {
+    (globalThis as G).location = { search: '?host=192.168.1.20&port=50123&target=remote&device=device-1' };
+    expect(Luna.addOnTarget()).toBe('remote');
+    expect(Luna.locationOptions()).toMatchObject({ host: '192.168.1.20', port: 50123 });
   });
 
   it('is not embedded without a port on the URL', () => {

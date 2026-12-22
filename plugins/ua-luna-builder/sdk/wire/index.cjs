@@ -321,12 +321,18 @@ function expandMulti(message) {
 // src/wire/websocket-port.ts
 var DEFAULT_LUNA_PORT = 4718;
 var OPEN = 1;
+function pageIsSecure() {
+  const loc = globalThis.location;
+  return loc?.protocol === "https:";
+}
 function unref(timer) {
   const t = timer;
   if (typeof t.unref === "function") t.unref();
 }
 var WebSocketPort = class {
-  url;
+  currentUrl;
+  /** `ws://` to try once if the first `wss://` attempt fails (an inferred `secure` only). */
+  fallbackUrl;
   Socket;
   requestTimeoutMs;
   reconnectEnabled;
@@ -348,7 +354,14 @@ var WebSocketPort = class {
   reconnectDelay;
   heartbeatTimer;
   constructor(options = {}) {
-    this.url = options.url ?? `ws://${options.host ?? "localhost"}:${options.port ?? DEFAULT_LUNA_PORT}`;
+    if (options.url !== void 0) {
+      this.currentUrl = options.url;
+    } else {
+      const address = `${options.host ?? "localhost"}:${options.port ?? DEFAULT_LUNA_PORT}`;
+      const secure = options.secure ?? pageIsSecure();
+      this.currentUrl = `${secure ? "wss" : "ws"}://${address}`;
+      if (secure && options.secure === void 0) this.fallbackUrl = `ws://${address}`;
+    }
     const Socket = options.WebSocket ?? globalThis.WebSocket;
     if (!Socket) throw new UAError("no_websocket", "No WebSocket implementation available; pass one in options.WebSocket");
     this.Socket = Socket;
@@ -361,6 +374,16 @@ var WebSocketPort = class {
     this.idKey = options.idKey ?? "ua_id";
     this.onUnhandled = options.onUnhandled;
     this.log = options.log ?? consoleLog;
+  }
+  /**
+   * The URL this port connects to: after a `wss://` → `ws://` fallback, the `ws://` one.
+   *
+   * @example
+   * const port = new WebSocketPort({ secure: true });
+   * port.url; // 'wss://localhost:4718'
+   */
+  get url() {
+    return this.currentUrl;
   }
   get connected() {
     return this.status === "connected";
@@ -375,7 +398,20 @@ var WebSocketPort = class {
     if (this.status === "connected") return Promise.resolve();
     return new Promise((resolve, reject) => {
       let settled = false;
-      const socket = new this.Socket(this.url);
+      let socket;
+      try {
+        socket = new this.Socket(this.url);
+      } catch (err) {
+        this.log("warn", `cannot open ${this.url}`, { url: this.url, error: err });
+        if (!this.everConnected && this.fallbackUrl !== void 0) {
+          resolve(this.fallBack());
+          return;
+        }
+        if (!this.everConnected) this.setStatus("disconnected");
+        reject(this.everConnected ? new ConnectionLost() : new NotRunning(this.url));
+        if (this.everConnected) this.scheduleReconnect();
+        return;
+      }
       this.socket = socket;
       this.setStatus("connecting");
       const openTimer = setTimeout(() => {
@@ -397,6 +433,10 @@ var WebSocketPort = class {
         this.failPending();
         if (!settled) {
           settled = true;
+          if (!this.everConnected && this.fallbackUrl !== void 0) {
+            resolve(this.fallBack());
+            return;
+          }
           this.setStatus("disconnected");
           if (!this.everConnected) {
             reject(new NotRunning(this.url));
@@ -411,6 +451,7 @@ var WebSocketPort = class {
         clearTimeout(openTimer);
         settled = true;
         this.everConnected = true;
+        this.fallbackUrl = void 0;
         this.reconnectDelay = this.reconnectMinMs;
         this.setStatus("connected");
         this.resubscribeAll();
@@ -521,6 +562,14 @@ var WebSocketPort = class {
       socket.send(encodeRequest(verb, path, { ...params, [this.idKey]: id }, data));
     });
   }
+  /** The first `wss://` attempt failed: try `ws://` once, still `connecting`. */
+  fallBack() {
+    const from = this.currentUrl;
+    this.currentUrl = this.fallbackUrl;
+    this.fallbackUrl = void 0;
+    this.log("info", `${from} did not open; trying ${this.currentUrl}`, { from, url: this.currentUrl });
+    return this.open();
+  }
   fireAndForget(verb, path, params) {
     const socket = this.socket;
     if (!socket || socket.readyState !== OPEN) return;
@@ -628,6 +677,14 @@ var WebSocketPort = class {
     }
   }
 };
+
+// src/wire/uid.ts
+function lunaUid(value) {
+  if (typeof value !== "string") return "";
+  const ok = /^[0-9a-f]{32}$/i.test(value) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  const plain = value.replaceAll("-", "").toLowerCase();
+  return ok && !/^0+$/.test(plain) ? plain : "";
+}
 
 // src/wire/mock-automation.ts
 function toDouble(v) {
@@ -855,6 +912,234 @@ function warpCommands(base, e, h) {
   };
 }
 
+// src/wire/mock-add-on-presets.ts
+var MAX_DATA_BYTES = 1024 * 1024;
+var MOCK_USER_PRESETS_ROOT = "/Users/mock/Documents/Universal Audio/Presets/Add Ons";
+var factoryRoot = (id) => `/Users/mock/Library/Application Support/Universal Audio/Add Ons/${id}/presets`;
+var userRoot = (id) => `${MOCK_USER_PRESETS_ROOT}/${id}`;
+var uidCounter = 0;
+function newUid() {
+  uidCounter++;
+  return `a0d0${uidCounter.toString(16).padStart(28, "0")}`;
+}
+function validAddOnPresetName(name) {
+  return typeof name === "string" && name.length > 0 && new TextEncoder().encode(name).length <= 128 && name !== "." && name !== ".." && !name.startsWith(".") && !/[. ]$/.test(name) && // eslint-disable-next-line no-control-regex
+  !/[\u0000-\u001f\u007f/\\:]/.test(name);
+}
+function validFolder(folder) {
+  return typeof folder === "string" && (folder === "" || folder.split("/").every(validAddOnPresetName));
+}
+function fail(code, message, path) {
+  return new UAError(`uasrv.${code}`, `post ${path}: uasrv.${code} (${message})`, { cmd: "post", path });
+}
+function uniqueName(store, folder, name, self) {
+  const taken = (candidate) => [...store.presets.values()].some((p) => !p.factory && p.folder === folder && p.uid !== self && p.name === candidate);
+  if (!taken(name)) return name;
+  for (let i = 1; ; i++) if (!taken(`${name} ${i}`)) return `${name} ${i}`;
+}
+var info = (p) => ({ uid: p.uid, name: p.name, folder: p.folder, factory: p.factory, version: p.version });
+var withData = (p) => ({ ...info(p), add_on_version: p.addOnVersion, data: p.data });
+function checkData(data, path) {
+  if (data === void 0) throw fail("missing_field", "data is required", path);
+  const text = JSON.stringify(data);
+  if (text === void 0 || new TextEncoder().encode(text).length > MAX_DATA_BYTES) throw fail("invalid_value", "Preset data is larger than 1 MB", path);
+}
+function publishAddOnPreset(engine, id, preset, replace = false) {
+  const root = preset.factory ? factoryRoot(id) : userRoot(id);
+  const dir = preset.folder ? `${root}/${preset.folder}` : root;
+  const path = `/presets/add_ons/${id}/presets/${preset.uid}`;
+  const properties = { type: "preset", uid: preset.uid, preset_name: preset.name, factory: preset.factory, version: preset.version, directory_path: dir, file_name: `${preset.name}.json`, preset_type: 7, favorite: false, description: "", image: "" };
+  if (replace) engine.removeNode(path);
+  if (!engine.has(path)) {
+    engine.addNode(path, { properties, readOnly: Object.keys(properties) });
+    engine.addNode(`${path}/tags`, { properties: { type: "tags" } });
+  } else {
+    for (const [key, value] of Object.entries(properties)) if (engine.value(path, key) !== value) engine.setValue(path, key, value);
+  }
+}
+function owned(store, uid, path, user) {
+  if (typeof uid !== "string" || uid === "") throw fail("missing_field", "uid is required", path);
+  const preset = store.presets.get(uid.replaceAll("-", "").toLowerCase());
+  if (!preset) throw fail("invalid_object", `No preset ${uid} for this Add On`, path);
+  if (user && preset.factory) throw fail("read_only", "Factory presets can't be changed", path);
+  return preset;
+}
+function addOnPresetCommands(id) {
+  const base = `/presets/add_ons/${id}`;
+  const store = (engine) => {
+    const s = engine.addOnPresetStores.get(id);
+    if (!s) throw fail("invalid_object", "No such Add On", base);
+    return s;
+  };
+  const remove = (engine, uid) => {
+    store(engine).presets.delete(uid);
+    engine.removeNode(`${base}/presets/${uid}`);
+  };
+  const body = (data) => typeof data === "object" && data !== null ? data : {};
+  return {
+    save: (data, engine) => {
+      const path = `${base}/save`;
+      const s = store(engine);
+      const b = body(data);
+      checkData(b.data, path);
+      const addOnVersion = typeof b.add_on_version === "string" ? b.add_on_version : "";
+      if (b.uid !== void 0) {
+        const preset2 = owned(s, b.uid, path, true);
+        preset2.data = b.data;
+        preset2.addOnVersion = addOnVersion;
+        preset2.version++;
+        publishAddOnPreset(engine, id, preset2);
+        return info(preset2);
+      }
+      if (!validAddOnPresetName(b.name)) throw fail("invalid_value", "Invalid preset name", path);
+      const folder = b.folder ?? "";
+      if (!validFolder(folder)) throw fail("invalid_value", "Invalid folder", path);
+      addFolders(s, folder);
+      const preset = { uid: newUid(), name: uniqueName(s, folder, b.name), folder, factory: false, version: 1, data: b.data, addOnVersion };
+      s.presets.set(preset.uid, preset);
+      publishAddOnPreset(engine, id, preset);
+      return info(preset);
+    },
+    load: (data, engine) => withData(owned(store(engine), body(data).uid, `${base}/load`, false)),
+    rename: (data, engine) => {
+      const path = `${base}/rename`;
+      const b = body(data);
+      const s = store(engine);
+      const preset = owned(s, b.uid, path, true);
+      if (!validAddOnPresetName(b.name)) throw fail("invalid_value", "Invalid preset name", path);
+      preset.name = uniqueName(s, preset.folder, b.name, preset.uid);
+      publishAddOnPreset(engine, id, preset, true);
+      return info(preset);
+    },
+    move: (data, engine) => {
+      const path = `${base}/move`;
+      const b = body(data);
+      const s = store(engine);
+      const preset = owned(s, b.uid, path, true);
+      if (b.folder === void 0) throw fail("missing_field", "folder is required", path);
+      if (!validFolder(b.folder)) throw fail("invalid_value", "Invalid folder", path);
+      addFolders(s, b.folder);
+      preset.folder = b.folder;
+      preset.name = uniqueName(s, preset.folder, preset.name, preset.uid);
+      publishAddOnPreset(engine, id, preset, true);
+      return info(preset);
+    },
+    delete: (data, engine) => {
+      const preset = owned(store(engine), body(data).uid, `${base}/delete`, true);
+      remove(engine, preset.uid);
+      return {};
+    },
+    new_folder: (data, engine) => {
+      const path = `${base}/new_folder`;
+      const b = body(data);
+      const s = store(engine);
+      if (!validAddOnPresetName(b.name)) throw fail("invalid_value", "Invalid folder name", path);
+      const parent = b.folder ?? "";
+      if (!validFolder(parent)) throw fail("invalid_value", "Invalid folder", path);
+      const folder = parent ? `${parent}/${b.name}` : b.name;
+      const presetThere = [...s.presets.values()].some((p) => !p.factory && p.folder === parent && p.name === b.name);
+      if (s.folders.has(folder) || presetThere) throw fail("invalid_value", "A folder or preset with that name already exists", path);
+      addFolders(s, folder);
+      return {};
+    },
+    rename_folder: (data, engine) => {
+      const path = `${base}/rename_folder`;
+      const b = body(data);
+      const s = store(engine);
+      if (!validAddOnPresetName(b.name)) throw fail("invalid_value", "Invalid folder name", path);
+      if (typeof b.folder !== "string" || b.folder === "" || !validFolder(b.folder)) throw fail("invalid_value", "Invalid folder", path);
+      if (!s.folders.has(b.folder)) throw fail("invalid_object", "No such folder", path);
+      const parent = b.folder.includes("/") ? b.folder.slice(0, b.folder.lastIndexOf("/")) : "";
+      const to = parent ? `${parent}/${b.name}` : b.name;
+      if (s.folders.has(to)) throw fail("invalid_value", "A folder or preset with that name already exists", path);
+      const from = b.folder;
+      const moved = (f) => f === from ? to : f.startsWith(`${from}/`) ? to + f.slice(from.length) : f;
+      s.folders = new Set([...s.folders].map(moved));
+      for (const preset of s.presets.values()) {
+        if (preset.factory) continue;
+        const folder = moved(preset.folder);
+        if (folder !== preset.folder) {
+          preset.folder = folder;
+          publishAddOnPreset(engine, id, preset, true);
+        }
+      }
+      return {};
+    },
+    delete_folder: (data, engine) => {
+      const path = `${base}/delete_folder`;
+      const b = body(data);
+      const s = store(engine);
+      if (typeof b.folder !== "string" || b.folder === "" || !validFolder(b.folder)) throw fail("invalid_value", "Invalid folder", path);
+      if (!s.folders.has(b.folder)) throw fail("invalid_object", "No such folder", path);
+      const gone = b.folder;
+      const inside = (f) => f === gone || f.startsWith(`${gone}/`);
+      s.folders = new Set([...s.folders].filter((f) => !inside(f)));
+      for (const preset of [...s.presets.values()]) if (!preset.factory && inside(preset.folder)) remove(engine, preset.uid);
+      return {};
+    },
+    import: (data, engine) => {
+      const path = `${base}/import`;
+      const b = body(data);
+      const s = store(engine);
+      if (!Array.isArray(b.presets)) throw fail("missing_field", "presets is required", path);
+      const folder = b.folder ?? "";
+      if (!validFolder(folder)) throw fail("invalid_value", "Invalid folder", path);
+      const incoming = b.presets.map((p) => body(p));
+      for (const p of incoming) {
+        if (p.data === void 0) throw fail("missing_field", "Each preset needs data", path);
+        if (!validAddOnPresetName(p.name)) throw fail("invalid_value", "Invalid preset name", path);
+        checkData(p.data, path);
+      }
+      addFolders(s, folder);
+      const added = incoming.map((p) => {
+        const preset = { uid: newUid(), name: uniqueName(s, folder, p.name), folder, factory: false, version: 1, data: p.data, addOnVersion: typeof p.add_on_version === "string" ? p.add_on_version : "" };
+        s.presets.set(preset.uid, preset);
+        publishAddOnPreset(engine, id, preset);
+        return info(preset);
+      });
+      return { presets: added };
+    },
+    export: (data, engine) => {
+      const path = `${base}/export`;
+      const s = store(engine);
+      const uids = body(data).uids;
+      if (Array.isArray(uids)) return { presets: uids.map((uid) => withData(owned(s, uid, path, false))) };
+      return { presets: [...s.presets.values()].map(withData) };
+    }
+  };
+}
+function addFolders(store, folder) {
+  if (!folder) return;
+  const parts = folder.split("/");
+  for (let i = 1; i <= parts.length; i++) store.folders.add(parts.slice(0, i).join("/"));
+}
+function publishAddOn(engine, id, hasFactory) {
+  const s = engine.addOnPresetStores.get(id);
+  const path = `/presets/add_ons/${id}`;
+  const properties = { type: "add_on", id, name: s.name, installed: s.installed, user_root: userRoot(id), factory_root: hasFactory ? factoryRoot(id) : "" };
+  if (!engine.has(path)) {
+    engine.addNode(path, { properties, readOnly: Object.keys(properties), commands: addOnPresetCommands(id) });
+    engine.addNode(`${path}/presets`, { properties: { type: "presets" } });
+    engine.addNode(`${path}/tags`, { properties: { type: "tags" } });
+  } else {
+    for (const [key, value] of Object.entries(properties)) if (engine.value(path, key) !== value) engine.setValue(path, key, value);
+  }
+}
+function factoryPresetUid(id, folder, name) {
+  let h1 = 2166136261;
+  let h2 = 16777619;
+  const text = `add_on_factory_preset:${id}/${folder ? `${folder}/` : ""}${name}.json`;
+  for (let i = 0; i < text.length; i++) {
+    h1 = Math.imul(h1 ^ text.charCodeAt(i), 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ text.charCodeAt(i), 1540483477) >>> 0;
+  }
+  return `f${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`.padEnd(32, "0");
+}
+function makeFactoryPreset(id, p) {
+  const folder = p.folder ?? "";
+  return { uid: p.uid ?? factoryPresetUid(id, folder, p.name), name: p.name, folder, factory: true, version: 1, data: p.data, addOnVersion: "" };
+}
+
 // src/wire/mock-parity.ts
 var ATTRIBUTE_BITS = { edit: 1, mix: 2, plugin: 4, send: 8, all: 15, mix_and_edit: 3, unknown: 0, "": 0 };
 var ATTRIBUTE_NAMES = ["edit", "mix", "plugin", "send"];
@@ -993,20 +1278,20 @@ function groupCommands(sessionUid) {
 function midiOutputCommand(sessionUid) {
   const base = `/sessions/${sessionUid}`;
   const path = `${base}/contexts/main/commands/set_midi_output_assignments`;
-  const fail = (code, why) => new UAError(code, `set_midi_output_assignments: ${why}`, { cmd: "post", path });
+  const fail2 = (code, why) => new UAError(code, `set_midi_output_assignments: ${why}`, { cmd: "post", path });
   return (data, engine) => {
     const body = typeof data === "object" && data !== null ? data : {};
-    if (body.track_uid === void 0 || body.devices === void 0 || body.tracks === void 0) throw fail("uasrv.invalid_type", "track_uid, devices and tracks are required");
-    if (!Array.isArray(body.devices) || !Array.isArray(body.tracks)) throw fail("uasrv.invalid_object", "devices and tracks must be arrays");
+    if (body.track_uid === void 0 || body.devices === void 0 || body.tracks === void 0) throw fail2("uasrv.invalid_type", "track_uid, devices and tracks are required");
+    if (!Array.isArray(body.devices) || !Array.isArray(body.tracks)) throw fail2("uasrv.invalid_object", "devices and tracks must be arrays");
     const read = (list) => list.filter((e) => typeof e === "object" && e !== null && !Array.isArray(e)).map((e) => {
-      if (!("channel" in e) || !("value" in e)) throw fail("uasrv.missing_field", "each entry needs value and channel");
+      if (!("channel" in e) || !("value" in e)) throw fail2("uasrv.missing_field", "each entry needs value and channel");
       return { value: String(e["value"]), channel: Math.trunc(Number(e["channel"])) };
     });
     const devices = read(body.devices);
     const tracks = read(body.tracks);
     const src = `${base}/tracks/${String(body.track_uid)}`;
-    if (!engine.has(src)) throw fail("device.database_error", "no such track");
-    for (const t of tracks) if (!engine.has(`${base}/tracks/${t.value}`) && !engine.has(`${base}/buses/${t.value}`)) throw fail("device.database_error", `no track or bus ${t.value}`);
+    if (!engine.has(src)) throw fail2("device.database_error", "no such track");
+    for (const t of tracks) if (!engine.has(`${base}/tracks/${t.value}`) && !engine.has(`${base}/buses/${t.value}`)) throw fail2("device.database_error", `no track or bus ${t.value}`);
     const folder = `${src}/midi_output_assignments`;
     if (!engine.has(folder)) engine.addNode(folder);
     for (const row2 of [...engine.children(folder)]) engine.removeNode(`${folder}/${row2}`);
@@ -1472,6 +1757,8 @@ function undoEntryName(controlPath) {
 }
 var MockEngine = class _MockEngine {
   nodes = /* @__PURE__ */ new Map();
+  /** Each plugin's meters, from {@link addPlugin}, put on a slot that loads it (fact 288). */
+  pluginMeters = /* @__PURE__ */ new Map();
   ports = /* @__PURE__ */ new Set();
   faults = /* @__PURE__ */ new Map();
   /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
@@ -1800,6 +2087,7 @@ var MockEngine = class _MockEngine {
     this.addNode("/presets/devices/track", { properties: { device_type_id: "track" }, commands: { load: (data, engine) => engine.loadTrackPreset(data) } });
     this.addNode("/presets/devices/track/presets", { properties: { type: "presets" } });
     this.addNode("/presets/devices/track/categories", { properties: { type: "categories" } });
+    this.addNode("/presets/add_ons", { properties: { type: "add_ons" } });
     this.addNode("/assistant", { properties: { enabled: false }, readOnly: ["enabled"] });
     this.addNode("/drivers", { properties: { connected: [{ id: "mock", name: "Mock Device", type: "built_in", num_inputs: 2, num_outputs: 2 }], unsupported: [], sample_rates: [44100, 48e3] } });
     this.addNode("/preferences", {
@@ -1911,11 +2199,11 @@ var MockEngine = class _MockEngine {
         // 'window' toggles (its instance goes when it closes); any other host shows it,
         // keeping the instance a page already has there.
         show_add_on: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `show_add_on: ${why}`, { cmd: "post", path: "/gui/show_add_on" });
+          const fail2 = (code, why) => new UAError(code, `show_add_on: ${why}`, { cmd: "post", path: "/gui/show_add_on" });
           const id = typeof data?.id === "string" ? data.id.toLowerCase() : void 0;
-          if (!id) throw fail("uasrv.missing_field", "id is required");
+          if (!id) throw fail2("uasrv.missing_field", "id is required");
           const addOn = `/gui/add_ons/${id}`;
-          if (!engine.has(addOn)) throw fail("uasrv.invalid_value", `no Add On ${id}`);
+          if (!engine.has(addOn)) throw fail2("uasrv.invalid_value", `no Add On ${id}`);
           setTimeout(() => {
             if (!engine.has(addOn)) return;
             const target = (engine.value(addOn, "targets") ?? ["window"])[0] ?? "window";
@@ -1928,33 +2216,33 @@ var MockEngine = class _MockEngine {
         // Fact 128: install_add_on's checks and codes as LUNA's. It records the request
         // instead of downloading and installing anything.
         install_add_on: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `install_add_on: ${why}`, { cmd: "post", path: "/gui/install_add_on" });
+          const fail2 = (code, why) => new UAError(code, `install_add_on: ${why}`, { cmd: "post", path: "/gui/install_add_on" });
           const body = typeof data === "object" && data !== null ? data : {};
           const hasId = typeof body.id === "string";
           const hasUrl = typeof body.url === "string";
-          if (hasId === hasUrl) throw hasId ? fail("uasrv.invalid_value", "give id or url, not both") : fail("uasrv.missing_field", "id or url is required");
+          if (hasId === hasUrl) throw hasId ? fail2("uasrv.invalid_value", "give id or url, not both") : fail2("uasrv.missing_field", "id or url is required");
           if (hasUrl) {
             const target = githubRepoUrl(body.url) ?? driveDownloadUrl(body.url) ?? iCloudShareUrl(body.url) ?? dropboxDownloadUrl(body.url);
-            if (!target) throw fail("uasrv.invalid_value", "url is not a GitHub repo, or a Google Drive, iCloud Drive or Dropbox share");
+            if (!target) throw fail2("uasrv.invalid_value", "url is not a GitHub repo, or a Google Drive, iCloud Drive or Dropbox share");
             engine.addOnInstalls.push({ url: target });
             return null;
           }
           const id = body.id.toLowerCase();
           const pkg = engine.showcase[id] !== void 0 ? id : Object.keys(engine.showcase).find((p) => engine.showcase[p]?.includes(id));
-          if (pkg === void 0) throw fail("uasrv.invalid_value", `no showcase package or Add On ${id}`);
-          if (engine.installingPackages.includes(pkg)) throw fail("uasrv.too_many_requests", `${pkg} is already installing`);
+          if (pkg === void 0) throw fail2("uasrv.invalid_value", `no showcase package or Add On ${id}`);
+          if (engine.installingPackages.includes(pkg)) throw fail2("uasrv.too_many_requests", `${pkg} is already installing`);
           engine.addOnInstalls.push({ id: pkg });
           return null;
         },
         // Fact 128: remove_add_on's checks and codes as LUNA's.
         remove_add_on: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `remove_add_on: ${why}`, { cmd: "post", path: "/gui/remove_add_on" });
+          const fail2 = (code, why) => new UAError(code, `remove_add_on: ${why}`, { cmd: "post", path: "/gui/remove_add_on" });
           const body = typeof data === "object" && data !== null ? data : {};
-          if (typeof body.id !== "string") throw fail("uasrv.missing_field", "id is required");
+          if (typeof body.id !== "string") throw fail2("uasrv.missing_field", "id is required");
           const id = body.id.toLowerCase();
           const pkg = engine.showcase[id] !== void 0 ? id : Object.keys(engine.showcase).find((p) => engine.showcase[p]?.includes(id));
-          if (pkg === void 0) throw fail("uasrv.invalid_value", `no showcase package or Add On ${id}`);
-          if (!engine.importedPackages.includes(pkg)) throw fail("uasrv.not_permitted", `${pkg} is the showcase's own`);
+          if (pkg === void 0) throw fail2("uasrv.invalid_value", `no showcase package or Add On ${id}`);
+          if (!engine.importedPackages.includes(pkg)) throw fail2("uasrv.not_permitted", `${pkg} is the showcase's own`);
           engine.importedPackages = engine.importedPackages.filter((p) => p !== pkg);
           delete engine.showcase[pkg];
           return null;
@@ -1962,12 +2250,12 @@ var MockEngine = class _MockEngine {
         // Fact 130: uninstall_add_on's checks and codes as LUNA's. LUNA's prompt is answered
         // with uninstallAnswer; on 'remove' the Add On leaves /gui/add_ons.
         uninstall_add_on: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `uninstall_add_on: ${why}`, { cmd: "post", path: "/gui/uninstall_add_on" });
+          const fail2 = (code, why) => new UAError(code, `uninstall_add_on: ${why}`, { cmd: "post", path: "/gui/uninstall_add_on" });
           const body = typeof data === "object" && data !== null ? data : {};
-          if (typeof body.id !== "string") throw fail("uasrv.missing_field", "id is required");
+          if (typeof body.id !== "string") throw fail2("uasrv.missing_field", "id is required");
           const id = body.id.toLowerCase();
-          if (!engine.has(`/gui/add_ons/${id}`)) throw fail("uasrv.invalid_value", `no Add On ${id}`);
-          if (engine.builtInAddOns.includes(id)) throw fail("uasrv.not_permitted", `${id} is built into LUNA`);
+          if (!engine.has(`/gui/add_ons/${id}`)) throw fail2("uasrv.invalid_value", `no Add On ${id}`);
+          if (engine.builtInAddOns.includes(id)) throw fail2("uasrv.not_permitted", `${id} is built into LUNA`);
           engine.addOnUninstalls.push(id);
           if (engine.uninstallAnswer === "remove") engine.removeNode(`/gui/add_ons/${id}`);
           return null;
@@ -2021,21 +2309,21 @@ var MockEngine = class _MockEngine {
         // Fact 133: recursive lists each folder followed by its contents, with relative_path,
         // and stops at listLimit entries with truncated.
         list_files: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `list_files: ${why}`, { cmd: "post", path: "/gui/list_files" });
+          const fail2 = (code, why) => new UAError(code, `list_files: ${why}`, { cmd: "post", path: "/gui/list_files" });
           const body = typeof data === "object" && data !== null ? data : {};
           const path = body.path;
-          if (path === void 0 || path === null) throw fail("uasrv.missing_field", "path is required");
-          if (typeof path !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(path)) throw fail("uasrv.invalid_value", "path must be absolute");
-          if (body.recursive !== void 0 && body.recursive !== null && typeof body.recursive !== "boolean") throw fail("uasrv.invalid_value", "recursive must be a bool");
+          if (path === void 0 || path === null) throw fail2("uasrv.missing_field", "path is required");
+          if (typeof path !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(path)) throw fail2("uasrv.invalid_value", "path must be absolute");
+          if (body.recursive !== void 0 && body.recursive !== null && typeof body.recursive !== "boolean") throw fail2("uasrv.invalid_value", "recursive must be a bool");
           const recursive = body.recursive === true;
           const dir = normalizeFolder(path);
           if (engine.blessedRootOf(dir) === void 0) {
-            throw fail("uasrv.not_permitted", "path is not in a folder the user granted");
+            throw fail2("uasrv.not_permitted", "path is not in a folder the user granted");
           }
           if (!engine.folders[dir]) {
             const cut = dir.lastIndexOf("/");
             const isFile = engine.folders[cut > 0 ? dir.slice(0, cut) : "/"]?.includes(dir.slice(cut + 1));
-            throw fail(isFile ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile ? "path is a file" : "no folder at path");
+            throw fail2(isFile ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile ? "path is a file" : "no folder at path");
           }
           const files = [];
           let truncated = false;
@@ -2062,15 +2350,15 @@ var MockEngine = class _MockEngine {
         // with blessAnswer; it answers before asking, so a page reads the outcome from
         // /gui/add_ons blessed_folders.
         add_blessed_folder: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `add_blessed_folder: ${why}`, { cmd: "post", path: "/gui/add_blessed_folder" });
+          const fail2 = (code, why) => new UAError(code, `add_blessed_folder: ${why}`, { cmd: "post", path: "/gui/add_blessed_folder" });
           const path = typeof data === "object" && data !== null ? data.path : void 0;
-          if (path === void 0 || path === null) throw fail("uasrv.missing_field", "path is required");
-          if (typeof path !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(path)) throw fail("uasrv.invalid_value", "path must be absolute");
+          if (path === void 0 || path === null) throw fail2("uasrv.missing_field", "path is required");
+          if (typeof path !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(path)) throw fail2("uasrv.invalid_value", "path must be absolute");
           const dir = normalizeFolder(path);
           if (!engine.folders[dir]) {
             const cut = dir.lastIndexOf("/");
             const isFile = engine.folders[cut > 0 ? dir.slice(0, cut) : "/"]?.includes(dir.slice(cut + 1));
-            throw fail(isFile ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile ? "path is a file" : "no folder at path");
+            throw fail2(isFile ? "uasrv.invalid_value" : "uasrv.filesystem_error", isFile ? "path is a file" : "no folder at path");
           }
           if (engine.blessedRootOf(dir) !== void 0) return null;
           engine.blessRequests.push(dir);
@@ -2079,36 +2367,36 @@ var MockEngine = class _MockEngine {
         },
         // Fact 133: remove_blessed_folder takes a listed folder out, without asking.
         remove_blessed_folder: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `remove_blessed_folder: ${why}`, { cmd: "post", path: "/gui/remove_blessed_folder" });
+          const fail2 = (code, why) => new UAError(code, `remove_blessed_folder: ${why}`, { cmd: "post", path: "/gui/remove_blessed_folder" });
           const path = typeof data === "object" && data !== null ? data.path : void 0;
-          if (path === void 0 || path === null) throw fail("uasrv.missing_field", "path is required");
-          if (typeof path !== "string") throw fail("uasrv.invalid_value", "path must be a string");
+          if (path === void 0 || path === null) throw fail2("uasrv.missing_field", "path is required");
+          if (typeof path !== "string") throw fail2("uasrv.invalid_value", "path must be a string");
           const dir = normalizeFolder(path);
-          if (!engine.grantedFolders.includes(dir)) throw fail("uasrv.invalid_value", "path is not a blessed folder");
+          if (!engine.grantedFolders.includes(dir)) throw fail2("uasrv.invalid_value", "path is not a blessed folder");
           engine.grantedFolders = engine.grantedFolders.filter((f) => f !== dir);
           return null;
         },
         // Fact 114: serve_media_file's checks, codes and URL as LUNA's (macOS form).
         serve_media_file: (data, engine) => {
-          const fail = (code, why) => new UAError(code, `serve_media_file: ${why}`, { cmd: "post", path: "/gui/serve_media_file" });
+          const fail2 = (code, why) => new UAError(code, `serve_media_file: ${why}`, { cmd: "post", path: "/gui/serve_media_file" });
           const body = typeof data === "object" && data !== null ? data : {};
-          if (body.add_on_id === void 0 || body.add_on_id === null || body.path === void 0 || body.path === null) throw fail("uasrv.missing_field", "add_on_id and path are required");
-          if (typeof body.add_on_id !== "string" || typeof body.path !== "string") throw fail("uasrv.invalid_type", "add_on_id and path must be strings");
+          if (body.add_on_id === void 0 || body.add_on_id === null || body.path === void 0 || body.path === null) throw fail2("uasrv.missing_field", "add_on_id and path are required");
+          if (typeof body.add_on_id !== "string" || typeof body.path !== "string") throw fail2("uasrv.invalid_type", "add_on_id and path must be strings");
           const path = body.path;
-          if (!/^(\/|[A-Za-z]:[\\/])/.test(path)) throw fail("uasrv.invalid_value", "path must be absolute");
+          if (!/^(\/|[A-Za-z]:[\\/])/.test(path)) throw fail2("uasrv.invalid_value", "path must be absolute");
           if (engine.isBlessedFile(path)) {
             const id2 = body.add_on_id.toLowerCase();
-            if (!engine.has(`/gui/add_ons/${id2}`)) throw fail("uasrv.not_installed", `no Add On ${id2}`);
+            if (!engine.has(`/gui/add_ons/${id2}`)) throw fail2("uasrv.not_installed", `no Add On ${id2}`);
             const linked = engine.mediaFiles[path];
             const target2 = typeof linked === "string" ? linked : normalizeFolder(path);
             engine.mediaServed.push({ addOnId: id2, path: target2 });
             return { url: `ua-content://${localContentHost(id2)}_t${engine.installToken(id2)}${encodeMediaPath(target2)}` };
           }
           const file = engine.mediaFiles[path];
-          if (file === void 0) throw fail("uasrv.filesystem_error", "no file at path");
-          if (file === null) throw fail("uasrv.invalid_value", "not an audio, video or MIDI file");
+          if (file === void 0) throw fail2("uasrv.filesystem_error", "no file at path");
+          if (file === null) throw fail2("uasrv.invalid_value", "not an audio, video or MIDI file");
           const id = body.add_on_id.toLowerCase();
-          if (!engine.has(`/gui/add_ons/${id}`)) throw fail("uasrv.not_installed", `no Add On ${id}`);
+          if (!engine.has(`/gui/add_ons/${id}`)) throw fail2("uasrv.not_installed", `no Add On ${id}`);
           const target = file === true ? path : file;
           engine.mediaServed.push({ addOnId: id, path: target });
           return { url: `ua-content://${localContentHost(id)}_t${engine.installToken(id)}${encodeMediaPath(target)}` };
@@ -2128,7 +2416,7 @@ var MockEngine = class _MockEngine {
     this.addNode("/gui/windows/main", { properties: { page: "timeline" } });
     this.addNode("/gui/transport", { properties: { arm_mode: false } });
     this.addNode("/gui/add_ons", { properties: { blessed_folders: [] }, readOnly: ["blessed_folders"] });
-    this.addNode("/gui/add_ons/com.example.demo", { properties: { id: "com.example.demo", name: "Demo", targets: ["window"], icon: "", floating: true, show_with_session: false, fixed_size: false, run_hidden: false, unload_on_close: true, manufacturer: "Example Co", description: "A demo Add On.", categories: ["Utility"], network: [], network_allowed: [], version: "1.0.0", installed_from: "folder", min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
+    this.addNode("/gui/add_ons/com.example.demo", { properties: { id: "com.example.demo", name: "Demo", targets: ["window"], icon: "", floating: true, show_with_session: false, fixed_size: false, keep_aspect_ratio: false, run_hidden: false, unload_on_close: true, manufacturer: "Example Co", description: "A demo Add On.", categories: ["Utility"], network: [], network_allowed: [], version: "1.0.0", installed_from: "folder", min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
     this.addNode("/gui/add_ons/com.example.demo/instances");
     this.addNode("/gui/file_chooser");
     this.addNode("/gui/plugin_windows", { properties: { open: [] }, readOnly: ["open"] });
@@ -2139,7 +2427,9 @@ var MockEngine = class _MockEngine {
    * `/gui/add_ons/<id>/instances/<add_on_inst>` with its `target` and size. The target is
    * `options.target`, one of the Add On's `targets` (the host the user swapped it to), or else
    * the first, its default. Width and height are writable for a `'window'` and clamped to the
-   * Add On's `min_*`/`max_*`. Returns the id.
+   * Add On's `min_*`/`max_*`. For an Add On whose `keep_aspect_ratio` is `true`, a write keeps
+   * the page at the ratio the instance opened at (`options.width`:`options.height`, standing
+   * in for the manifest's `width`:`height`), the dimension written deciding. Returns the id.
    *
    * @example
    * const inst = engine.openAddOnInstance('com.example.demo', { width: 400, height: 300 });
@@ -2154,6 +2444,9 @@ var MockEngine = class _MockEngine {
     if (!this.has(`${addOn}/instances`)) this.addNode(`${addOn}/instances`);
     const id = options.instanceId ?? `inst-${this.nextRow()}`;
     const target = options.target ?? targets[0] ?? "window";
+    if (options.width && options.height && options.width > 0 && options.height > 0) {
+      this.addOnInstanceRatios.set(`${addOn}/instances/${id}`, options.width / options.height);
+    }
     this.addNode(`${addOn}/instances/${id}`, {
       properties: { target, width: options.width ?? 0, height: options.height ?? 0 },
       readOnly: target === "window" && this.value(addOn, "fixed_size") !== true ? ["target"] : ["target", "width", "height"]
@@ -2162,8 +2455,12 @@ var MockEngine = class _MockEngine {
   }
   /** Close a page opened with {@link openAddOnInstance}. */
   closeAddOnInstance(addOnId, instanceId) {
-    this.removeNode(`/gui/add_ons/${addOnId.toLowerCase()}/instances/${instanceId}`);
+    const path = `/gui/add_ons/${addOnId.toLowerCase()}/instances/${instanceId}`;
+    this.addOnInstanceRatios.delete(path);
+    this.removeNode(path);
   }
+  /** The `width / height` each Add On instance opened at, for `keep_aspect_ratio` (SUB-522). */
+  addOnInstanceRatios = /* @__PURE__ */ new Map();
   resizeAddOnInstance(nodePath, name, data, path) {
     if (typeof data !== "number" || !Number.isFinite(data)) throw new UAError("uasrv.invalid_type", `set ${path}: uasrv.invalid_type`, { cmd: "set", path });
     if (data <= 0) throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
@@ -2172,12 +2469,35 @@ var MockEngine = class _MockEngine {
       const v = this.value(addOn, field);
       return typeof v === "number" && v > 0 ? v : void 0;
     };
-    let size = Math.trunc(data);
-    const max = limit(`max_${name}`);
-    const min = limit(`min_${name}`);
-    if (max !== void 0 && size > max) size = max;
-    if (min !== void 0 && size < min) size = min;
-    this.setValue(nodePath, name, size);
+    const clamp = (axis, v) => {
+      const max = limit(`max_${axis}`);
+      const min = limit(`min_${axis}`);
+      if (max !== void 0 && v > max) v = max;
+      if (min !== void 0 && v < min) v = min;
+      return v;
+    };
+    const size = clamp(name, Math.trunc(data));
+    const ratio = this.addOnInstanceRatios.get(nodePath);
+    if (this.value(addOn, "keep_aspect_ratio") !== true || this.value(addOn, "fixed_size") === true || ratio === void 0) {
+      this.setValue(nodePath, name, size);
+      return;
+    }
+    const other = name === "width" ? "height" : "width";
+    const toOther = (v) => Math.max(1, Math.round(name === "width" ? v / ratio : v * ratio));
+    const fromOther = (v) => Math.max(1, Math.round(name === "width" ? v * ratio : v / ratio));
+    const current = Number(this.value(nodePath, other));
+    if (current > 0 && (Math.abs(size - fromOther(current)) <= 1 || Math.abs(current - toOther(size)) <= 1)) {
+      this.setValue(nodePath, name, size);
+      return;
+    }
+    let lead = size;
+    let follow = toOther(lead);
+    if (clamp(other, follow) !== follow) {
+      follow = clamp(other, follow);
+      lead = fromOther(follow);
+    }
+    this.setValue(nodePath, name, clamp(name, lead));
+    this.setValue(nodePath, other, clamp(other, follow));
   }
   /** @internal The windows listed in `/gui/plugin_windows`. */
   pluginWindowsOpen() {
@@ -2186,15 +2506,15 @@ var MockEngine = class _MockEngine {
   }
   /** @internal Validate a show_plugin / hide_plugin payload as LUNA does (fact 126). */
   pluginWindowTarget(data, command) {
-    const fail = (code, why) => new UAError(code, `${command}: ${why}`, { cmd: "post", path: `/gui/${command}` });
+    const fail2 = (code, why) => new UAError(code, `${command}: ${why}`, { cmd: "post", path: `/gui/${command}` });
     const body = typeof data === "object" && data !== null ? data : {};
     const contextType = typeof body.context_type === "string" && /^(main|editor|alt_\d+|editor_\d+)$/.test(body.context_type) ? body.context_type : "main";
-    if (!this.has(`/gui/windows/${contextType}`)) throw fail("uasrv.invalid_object", `no ${contextType} window`);
-    if (typeof body.channel_uid !== "string") throw fail("uasrv.missing_field", "channel_uid is required");
-    if (typeof body.insert_type !== "string") throw fail("uasrv.missing_field", "insert_type is required");
-    if (!/^(effect_\d+|record_fx_\d+|midi_\d+|console|tape|bus_input|instrument|sidechain_filter)$/.test(body.insert_type)) throw fail("uasrv.invalid_value", `unknown insert_type ${body.insert_type}`);
+    if (!this.has(`/gui/windows/${contextType}`)) throw fail2("uasrv.invalid_object", `no ${contextType} window`);
+    if (typeof body.channel_uid !== "string") throw fail2("uasrv.missing_field", "channel_uid is required");
+    if (typeof body.insert_type !== "string") throw fail2("uasrv.missing_field", "insert_type is required");
+    if (!/^(effect_\d+|record_fx_\d+|midi_\d+|console|tape|bus_input|instrument|sidechain_filter)$/.test(body.insert_type)) throw fail2("uasrv.invalid_value", `unknown insert_type ${body.insert_type}`);
     const sessionUid = typeof body.session_uid === "string" ? body.session_uid : this.children("/sessions")[0];
-    if (sessionUid === void 0 || !this.has(`/sessions/${sessionUid}`)) throw fail("uasrv.invalid_value", "no such open session");
+    if (sessionUid === void 0 || !this.has(`/sessions/${sessionUid}`)) throw fail2("uasrv.invalid_value", "no such open session");
     const base = `/sessions/${sessionUid}`;
     const channel = this.has(`${base}/tracks/${body.channel_uid}`) ? `${base}/tracks/${body.channel_uid}` : `${base}/buses/${body.channel_uid}`;
     return { slot: `${channel}/effects/${body.insert_type}`, key: { session_uid: sessionUid, channel_uid: body.channel_uid, insert_type: body.insert_type } };
@@ -2214,6 +2534,8 @@ var MockEngine = class _MockEngine {
   mediaFiles = {};
   /** Every file `/gui/serve_media_file` served, in order, by lowercase Add On id. */
   mediaServed = [];
+  /** @internal Add On presets by id (facts 293-296), in mock-add-on-presets.ts. */
+  addOnPresetStores = /* @__PURE__ */ new Map();
   /**
    * Each installed Add On's install token, by lowercase id: 32 lowercase hex digits that LUNA
    * gives an install (fact 114) and that end its page host (`<id>_t<token>`). The mock makes
@@ -2392,10 +2714,19 @@ var MockEngine = class _MockEngine {
   /**
    * Add a plugin to the catalog. `effectType` is the manifest's (comma separated, `effect`
    * when absent); `formats` the `[input, output]` stem formats it runs in (any when absent);
-   * `version` its installed version (`1.0.0` when absent).
+   * `version` its installed version (`1.0.0` when absent). With `author` and no `manufacturer`,
+   * the manifest carries only `author`, as UA's own plugins do (fact 291). `meters` are listed
+   * under a slot's `meters` folder while the plugin is loaded there; drive them with
+   * `engine.setValue('<slot>/meters/<id>', 'level', [x])`.
+   *
+   * @example
+   * engine.addPlugin('com.example.tuner', { meters: [{ id: 'curnote', name: 'CurNote' }, { id: 'devcents' }] });
    */
   addPlugin(pluginId, options = {}) {
-    const manifest = { manufacturer: options.manufacturer ?? "Mock", name: options.name ?? pluginId, plugin_id: pluginId, categories: options.categories ?? [], short_names: [] };
+    this.pluginMeters.set(pluginId, options.meters ?? []);
+    const manifest = { name: options.name ?? pluginId, plugin_id: pluginId, categories: options.categories ?? [], short_names: [] };
+    if (options.manufacturer !== void 0 || options.author === void 0) manifest["manufacturer"] = options.manufacturer ?? "Mock";
+    if (options.author !== void 0) manifest["author"] = options.author;
     if (options.effectType !== void 0) manifest["effect_type"] = options.effectType;
     if (options.formats !== void 0) manifest["supported_stream_formats"] = { primary: options.formats };
     this.addNode(`/plugins/${pluginId}`, {
@@ -2418,7 +2749,7 @@ var MockEngine = class _MockEngine {
   /** `/plugins/query` (fact 127), with LUNA's slot rules. Categories pass through untranslated. */
   queryPlugins(data) {
     const body = data ?? {};
-    const fail = (msg, code = "uasrv.invalid_value") => new UAError(code, `query: ${msg}`, { cmd: "post", path: "/plugins/query" });
+    const fail2 = (msg, code = "uasrv.invalid_value") => new UAError(code, `query: ${msg}`, { cmd: "post", path: "/plugins/query" });
     const visible = ["effect", "instrument", "midi", "unison"];
     let slotType;
     let checksFormat = false;
@@ -2432,14 +2763,14 @@ var MockEngine = class _MockEngine {
       else if (slot === "console") slotType = "console_ext";
       else if (slot === "sidechain_filter") slotType = "";
       else if (["reserved_0", "bus_compressor", "ara_editor_renderer"].includes(slot)) slotType = "none";
-      else throw fail(`unknown insert_type ${slot}`);
+      else throw fail2(`unknown insert_type ${slot}`);
     }
     let channelFormat;
     if (body.channel_uid !== void 0) {
       const base = `/sessions/${body.session_uid ?? ""}`;
-      if (!body.session_uid || !this.has(base)) throw fail("unknown session", "error_code.session_missing");
+      if (!body.session_uid || !this.has(base)) throw fail2("unknown session", "error_code.session_missing");
       const channel = [`${base}/tracks/${body.channel_uid}`, `${base}/buses/${body.channel_uid}`].find((p) => this.has(p));
-      if (!channel) throw fail("unknown channel");
+      if (!channel) throw fail2("unknown channel");
       channelFormat = String(this.value(channel, "stem_format") ?? "");
     }
     const search = (body.search ?? "").toLowerCase();
@@ -2449,7 +2780,8 @@ var MockEngine = class _MockEngine {
       return {
         plugin_id: id,
         name: String(this.value(path, "name") ?? ""),
-        manufacturer: manifest.manufacturer ?? "",
+        manufacturer: manifest.manufacturer ?? manifest.author ?? "",
+        // fact 291
         categories: manifest.categories ?? [],
         favorite: this.value(path, "favorite") === true,
         installed: this.value(path, "installed") !== false,
@@ -2463,6 +2795,63 @@ var MockEngine = class _MockEngine {
     }).sort((a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0);
     const limited = body.limit && body.limit > 0 ? rows.slice(0, body.limit) : rows;
     return { plugins: limited.map(({ plugin_id, name, manufacturer, categories, favorite }) => ({ plugin_id, name, manufacturer, categories, favorite })) };
+  }
+  /**
+   * Make Add On `id`'s presets available at `/presets/add_ons/<id>` (fact 293), as LUNA does for
+   * an installed Add On whose manifest entry declares `"presets"`, with its read-only `factory`
+   * presets (the folder `"presets"` names). Called
+   * again for the same id, it replaces the factory presets and keeps the user presets, as an
+   * update of the Add On does. Returns the factory presets' uids.
+   *
+   * @example
+   * engine.addAddOnPresets('com.example.synth', { factory: [{ name: 'Init', data: { cutoff: 1 } }, { name: 'Pad', folder: 'Keys', data: { cutoff: 0.4 } }] });
+   */
+  addAddOnPresets(id, options = {}) {
+    let store = this.addOnPresetStores.get(id);
+    if (!store) {
+      store = { name: options.name ?? id, installed: options.installed ?? true, folders: /* @__PURE__ */ new Set(), presets: /* @__PURE__ */ new Map() };
+      this.addOnPresetStores.set(id, store);
+    } else {
+      if (options.name !== void 0) store.name = options.name;
+      store.installed = options.installed ?? true;
+    }
+    for (const preset of [...store.presets.values()]) {
+      if (!preset.factory) continue;
+      store.presets.delete(preset.uid);
+      this.removeNode(`/presets/add_ons/${id}/presets/${preset.uid}`);
+    }
+    publishAddOn(this, id, (options.factory ?? []).length > 0);
+    return (options.factory ?? []).map((p) => {
+      const preset = makeFactoryPreset(id, p);
+      store.presets.set(preset.uid, preset);
+      publishAddOnPreset(this, id, preset);
+      return preset.uid;
+    });
+  }
+  /**
+   * Uninstall Add On `id` as far as its presets go (fact 293): its factory presets go, its user
+   * presets stay, and with none left the id is no longer listed.
+   *
+   * @example
+   * engine.uninstallAddOnPresets('com.example.synth');
+   * await engine.settled(); // presets.installed.value is false, or presets.listed.value with no user presets
+   */
+  uninstallAddOnPresets(id) {
+    const store = this.addOnPresetStores.get(id);
+    if (!store) return;
+    for (const preset of [...store.presets.values()]) {
+      if (preset.factory) {
+        store.presets.delete(preset.uid);
+        this.removeNode(`/presets/add_ons/${id}/presets/${preset.uid}`);
+      }
+    }
+    store.installed = false;
+    if (store.presets.size === 0 && store.folders.size === 0) {
+      this.addOnPresetStores.delete(id);
+      this.removeNode(`/presets/add_ons/${id}`);
+    } else {
+      publishAddOn(this, id, false);
+    }
   }
   /**
    * Add a preset for a plugin to the library (fact 98), with any `tags` (fact 120). Returns
@@ -2629,11 +3018,16 @@ var MockEngine = class _MockEngine {
   slotState(path) {
     const props = {};
     for (const k of _MockEngine.SLOT_STATE) props[k] = this.value(path, k);
-    const controls = this.children(`${path}/controls`).map((c) => [c, this.properties(`${path}/controls/${c}`)]);
-    return { props, controls };
+    return { props, controls: this.childProperties(`${path}/controls`), meters: this.childProperties(`${path}/meters`) };
+  }
+  /** Each child of `folder`, by name, with a copy of its properties. */
+  childProperties(folder) {
+    return this.children(folder).map((c) => [c, this.properties(`${folder}/${c}`)]);
   }
   applySlotState(path, state) {
     for (const c of this.children(`${path}/controls`)) this.removeNode(`${path}/controls/${c}`);
+    this.clearPluginMeters(path);
+    for (const [id, props] of state.meters) this.addNode(`${path}/meters/${id}`, { properties: { ...props } });
     for (const [k, v] of Object.entries(state.props)) this.setValue(path, k, k === "external_sdk_instance_id" && v !== null && v !== void 0 ? this.nextRow() : v);
     for (const [name, props] of state.controls) {
       const control = `${path}/controls/${name}`;
@@ -2641,8 +3035,24 @@ var MockEngine = class _MockEngine {
       for (const [k, v] of Object.entries(props)) if (k !== "uid") this.nodes.get(control).properties.set(k, v);
     }
   }
+  /** @internal Replace a slot's meter nodes with the meters `pluginId` declared (fact 288). */
+  putPluginMeters(path, pluginId) {
+    this.clearPluginMeters(path);
+    for (const m of this.pluginMeters.get(pluginId) ?? []) {
+      const streams = m.numStreams ?? 1;
+      const zeros = Array.from({ length: streams }, () => 0);
+      this.addNode(`${path}/meters/${m.id}`, {
+        properties: { type: "meter", name: m.name ?? m.id, description: "", enabled: true, units: m.units ?? "", num_streams: streams, level: m.level ?? zeros, peak: zeros, clip: zeros }
+      });
+    }
+  }
+  /** @internal Remove a slot's meter nodes: the slot's plugin went (fact 289). */
+  clearPluginMeters(path) {
+    for (const m of this.children(`${path}/meters`)) this.removeNode(`${path}/meters/${m}`);
+  }
   clearSlot(path) {
     for (const c of this.children(`${path}/controls`)) this.removeNode(`${path}/controls/${c}`);
+    this.clearPluginMeters(path);
     const cleared = { plugin_id: null, plugin_name: null, plugin_power: true, preset_name: null, preset_uid: null, preset_uid_dirty: false, bypass_control: null, bypass_control_active_low: null, plugin_error: null, external_sdk_instance_id: null };
     for (const [k, v] of Object.entries(cleared)) this.setValue(path, k, v);
   }
@@ -2660,7 +3070,7 @@ var MockEngine = class _MockEngine {
     const trackOf = (pl) => this.value(`${base}/playlists/${pl}`, "track_uid");
     const current = (pl) => this.children(`${base}/tracks`).some((t) => this.value(`${base}/tracks/${t}`, "playlist_uid") === pl);
     const versionOf = (pl) => Number(this.value(`${base}/playlists/${pl}`, "version"));
-    const ofTrack = (t) => this.children(`${base}/playlists`).filter((p) => trackOf(p) === t).sort((a, b) => versionOf(a) - versionOf(b));
+    const ofTrack = (t) => this.playlistsOf(sessionUid, t).sort((a, b) => versionOf(a) - versionOf(b));
     const doomed = new Set(listed.filter((p) => this.has(`${base}/playlists/${p}`) && !current(p)));
     const tracks = /* @__PURE__ */ new Set();
     let deleteCurrent = body.delete_unused !== true;
@@ -2695,6 +3105,119 @@ var MockEngine = class _MockEngine {
     }
     if (doomed.size === 0) throw new UAError("uasrv.invalid_value", "delete_playlists: nothing to delete", { cmd: "post", path: `${base}/delete_playlists` });
     for (const p of doomed) this.removeNode(`${base}/playlists/${p}`);
+    for (const t of tracks) this.lastVersions.set(`${sessionUid}/${t}`, this.highestVersion(sessionUid, t));
+    return null;
+  }
+  /** @internal The uids of a track's playlists (its takes), in the order they were added. */
+  playlistsOf(sessionUid, trackUid) {
+    const base = `/sessions/${sessionUid}/playlists`;
+    return this.children(base).filter((p) => this.value(`${base}/${p}`, "track_uid") === trackUid);
+  }
+  /**
+   * Add an empty playlist version (a take) to a track, named `V<version>`, with the track's
+   * stem format unless `stemFormat` says otherwise, and answer its uid (`pl_<track>_<version>`,
+   * made unique). The track keeps the take it plays, and its next `new_playlists` take counts
+   * on from the highest version added. For setting up a session with takes without driving
+   * `new_playlists`, or a take whose stem format differs from its track's.
+   *
+   * @example
+   * engine.addSession('abc', { tracks: ['Vocal'] });
+   * const take = engine.addPlaylist('abc', 'Vocal', 2); // 'pl_Vocal_2'
+   */
+  addPlaylist(sessionUid, trackUid, version, options = {}) {
+    const id = this.makePlaylist(sessionUid, trackUid, version, options.stemFormat);
+    this.lastVersions.set(`${sessionUid}/${trackUid}`, Math.max(this.lastVersionOf(sessionUid, trackUid), version));
+    return id;
+  }
+  /** An empty take on a track, as {@link addPlaylist}, leaving the track's last version alone. */
+  makePlaylist(sessionUid, trackUid, version, stemFormat) {
+    const base = `/sessions/${sessionUid}`;
+    let id = `pl_${trackUid}_${version}`;
+    for (let n = 2; this.has(`${base}/playlists/${id}`); n++) id = `pl_${trackUid}_${version}_${n}`;
+    const stem = stemFormat ?? String(this.value(`${base}/tracks/${trackUid}`, "stem_format") ?? "mono");
+    this.addNode(`${base}/playlists/${id}`, { properties: { uid: id, name: `V${version}`, track_uid: trackUid, version, stem_format: stem, frozen: false, enable_compiled_clips: false } });
+    this.addNode(`${base}/playlists/${id}/clips`);
+    return id;
+  }
+  /**
+   * Each track's `last_version` (key `<session>/<track>`), which LUNA keeps in its database and
+   * does not publish (fact 290). A new track starts at 1; `new_playlists` sets it to the version
+   * it made; `delete_playlists` with a context counts it again from the track's takes left; the
+   * version form of `set_playlists` leaves it alone.
+   */
+  lastVersions = /* @__PURE__ */ new Map();
+  /** A track's `last_version`, else (a track no command made) its highest unfrozen take's. */
+  lastVersionOf(sessionUid, trackUid) {
+    return this.lastVersions.get(`${sessionUid}/${trackUid}`) ?? this.highestVersion(sessionUid, trackUid);
+  }
+  /** The highest version among a track's unfrozen takes, 0 with none (UpdateTrackLastPlaylistVersion). */
+  highestVersion(sessionUid, trackUid) {
+    const base = `/sessions/${sessionUid}/playlists`;
+    return Math.max(0, ...this.playlistsOf(sessionUid, trackUid).filter((p) => this.value(`${base}/${p}`, "frozen") !== true).map((p) => Number(this.value(`${base}/${p}`, "version")) || 0));
+  }
+  /**
+   * @internal The tracks `set_playlists` and `new_playlists` act on (fact 290): `track_uid` as a
+   * string or a list, each uid once (LUNA keeps them in a map), and frozen tracks dropped. A uid
+   * that names no track is dropped too, which is the mock's own: LUNA keeps it in the map, so
+   * `[known, unknown]` is two tracks there, and what it then does was not read through.
+   */
+  playlistTargets(sessionUid, trackUid) {
+    const asked = typeof trackUid === "string" ? [trackUid] : Array.isArray(trackUid) ? trackUid.filter((t) => typeof t === "string") : [];
+    const path = (t) => `/sessions/${sessionUid}/tracks/${t}`;
+    return [...new Set(asked)].filter((t) => this.has(path(t)) && this.value(path(t), "frozen") !== true);
+  }
+  /**
+   * @internal `set_playlists` (fact 290), as Edit_SetPlaylists without edit groups
+   * (`context_type` is ignored). `track_uid` is a string or a list, each uid counted once;
+   * frozen tracks are dropped, and (the mock's own) uids that name no track.
+   * With `playlist_uid` and one track left: a take another track plays, or one whose stem
+   * format differs, is refused with `uasrv.invalid_property`; another track's take it does
+   * not play is moved onto this track; a uid that is not a uuid is refused; a uuid of no take
+   * answers success and changes nothing on a mono track (LUNA takes an unknown take as mono)
+   * and is refused on any other. With `version`: each track plays that version, which is made
+   * (`V<version>`) when the track has none in its stem format (any format, on an instrument or
+   * multi-output track). Anything else is `uasrv.invalid_property`. Each
+   * call outside a transaction is one undo entry, also one that changes nothing.
+   */
+  setPlaylists(sessionUid, data) {
+    const base = `/sessions/${sessionUid}`;
+    const where = { cmd: "post", path: `${base}/set_playlists` };
+    const refuse = (why) => new UAError("uasrv.invalid_property", `set_playlists: ${why}`, where);
+    const body = data ?? {};
+    const trackPath = (t) => `${base}/tracks/${t}`;
+    const tracks = this.playlistTargets(sessionUid, body.track_uid);
+    const playing = (t) => this.value(trackPath(t), "playlist_uid");
+    const restore = [];
+    const write2 = (path, prop, value) => {
+      restore.push({ path, before: { [prop]: this.value(path, prop) }, after: { [prop]: value } });
+      this.setValue(path, prop, value);
+    };
+    let name;
+    const wanted = typeof body.playlist_uid === "string" ? body.playlist_uid : "";
+    const version = typeof body.version === "number" ? body.version : -1;
+    const pl = `${base}/playlists/${wanted}`;
+    const known = wanted !== "" && this.has(pl);
+    if ((known || lunaUid(wanted)) && tracks.length === 1) {
+      const track = tracks[0];
+      const owner = this.children(`${base}/tracks`).find((t) => playing(t) === wanted);
+      if (owner !== void 0 && owner !== track) throw refuse("another track plays that playlist");
+      const stem = known ? this.value(pl, "stem_format") : "mono";
+      if (stem !== this.value(trackPath(track), "stem_format")) throw refuse("the stem formats differ");
+      if (known) {
+        if (this.value(pl, "track_uid") !== track) write2(pl, "track_uid", track);
+        write2(trackPath(track), "playlist_uid", wanted);
+      }
+      name = "Set Playlist";
+    } else if (version >= 0 && tracks.length) {
+      for (const track of tracks) {
+        const stem = this.value(trackPath(track), "stem_format");
+        const midi = ["instrument", "multi_output"].includes(String(this.value(trackPath(track), "track_type")));
+        const take = this.playlistsOf(sessionUid, track).find((p) => this.value(`${base}/playlists/${p}`, "version") === version && (midi || this.value(`${base}/playlists/${p}`, "stem_format") === stem));
+        write2(trackPath(track), "playlist_uid", take ?? this.makePlaylist(sessionUid, track, version));
+      }
+      name = "Set Playlist By Version";
+    } else throw refuse("give playlist_uid with one track, or version");
+    if (this.transactionsOpen(sessionUid) === 0) this.recordUndo(sessionUid, { uid: `undo${++this.undoSerial}`, name, restore });
     return null;
   }
   /**
@@ -3015,22 +3538,22 @@ var MockEngine = class _MockEngine {
     const base = `/sessions/${sessionUid}`;
     const node = this.nodes.get(`${base}/contexts/main/commands`);
     if (!node) return;
-    const fail = (cmd, code, why) => new UAError(code, `${cmd}: ${why}`, { cmd: "post", path: `${base}/contexts/main/commands/${cmd}` });
+    const fail2 = (cmd, code, why) => new UAError(code, `${cmd}: ${why}`, { cmd: "post", path: `${base}/contexts/main/commands/${cmd}` });
     const target = (body, cmd) => {
       if (body.clip_uid !== void 0) {
         const clip = this.findClip(base, body.clip_uid);
-        if (!clip) throw fail(cmd, "device.no_selection", "no such clip");
+        if (!clip) throw fail2(cmd, "device.no_selection", "no such clip");
         const pl2 = clip.slice(0, clip.lastIndexOf("/clips/"));
         return { clips: [clip], track: String(this.value(pl2, "track_uid") ?? "") || void 0 };
       }
       const pls = this.value(`${base}/contexts/main`, "selection_playlists") ?? [];
-      if (cmd === "extract_chords" ? pls.length !== 1 : pls.length === 0) throw fail(cmd, "device.no_selection", "nothing (or more than one track) selected");
+      if (cmd === "extract_chords" ? pls.length !== 1 : pls.length === 0) throw fail2(cmd, "device.no_selection", "nothing (or more than one track) selected");
       const pl = `${base}/playlists/${pls[0]}`;
       return { clips: this.children(`${pl}/clips`).map((c) => `${pl}/clips/${c}`), track: String(this.value(pl, "track_uid") ?? "") || void 0 };
     };
     node.commands.set("extract_chords", (data) => {
       const body = data ?? {};
-      if (!body.session_uid) throw fail("extract_chords", "uasrv.missing_field", "session_uid is required");
+      if (!body.session_uid) throw fail2("extract_chords", "uasrv.missing_field", "session_uid is required");
       const { clips, track } = target(body, "extract_chords");
       this.startJob({
         sessionUid,
@@ -3058,7 +3581,7 @@ var MockEngine = class _MockEngine {
     });
     node.commands.set("extract_lyrics", (data) => {
       const body = data ?? {};
-      if (!body.session_uid) throw fail("extract_lyrics", "uasrv.missing_field", "session_uid is required");
+      if (!body.session_uid) throw fail2("extract_lyrics", "uasrv.missing_field", "session_uid is required");
       const { clips, track } = target(body, "extract_lyrics");
       const known = this.value("/lyric_transcription", "providers") ?? [];
       if (body.provider !== void 0 && !known.includes(body.provider)) this.jobPlans.unshift({ outcome: "failed", error: "job.provider_unavailable" });
@@ -3476,6 +3999,56 @@ var MockEngine = class _MockEngine {
     }
   }
   fadeCounter = 0;
+  /**
+   * @internal Give the clip at `to` (uid `toUid`) what the clip at `from` carries besides its
+   * properties: its fades (fact 135), its warp markers, and a MIDI clip's event table (fact 39).
+   * LUNA moves each marker by how far the clip moved (`moved`, in ticks), the wrong way, so it
+   * no longer sits where it did in the clip (fact 275). Crossfade halves need the clip on the
+   * other side and are not copied.
+   */
+  copyClipContents(from, to, toUid, moved = 0) {
+    for (const f of this.children(`${from}/fades`)) {
+      const props = this.properties(`${from}/fades/${f}`);
+      if (props["contributor_clip_uid"]) continue;
+      const uid = `fade${++this.fadeCounter}`;
+      this.addNode(`${to}/fades/${uid}`, { properties: { ...props, uid, clip_uid: toUid }, readOnly: ["uid", "clip_uid", "contributor_clip_uid"] });
+    }
+    for (const w of this.children(`${from}/warps`)) {
+      const props = this.properties(`${from}/warps/${w}`);
+      this.addNode(`${to}/warps/${this.nextRow()}`, { properties: { ...props, start: Number(props["start"]) - moved } });
+    }
+    if (Number(this.value(to, "clip_type")) === 2) {
+      const rows = this.has(`${from}/midi/table`) ? structuredClone(this.value(`${from}/midi/table`, "row_data")) : EMPTY_MIDI_TABLE();
+      this.addNode(`${to}/midi/table`, { properties: { row_data: rows } });
+    }
+  }
+  /**
+   * @internal Copy every clip of playlist `from` onto playlist `to` under new uids, with its
+   * fades, warp markers and MIDI, and the crossfades between them pointed at the copies, as
+   * `new_playlists` with `duplicate` does (Sesn_SessionDataBase::DuplicateTrackPlaylist, fact 290).
+   */
+  copyPlaylistClips(sessionUid, from, to) {
+    const base = `/sessions/${sessionUid}`;
+    const copies = /* @__PURE__ */ new Map();
+    for (const clip of this.children(`${base}/playlists/${from}/clips`)) {
+      const src = `${base}/playlists/${from}/clips/${clip}`;
+      const id = this.nextClipId(base, to);
+      const dst = `${base}/playlists/${to}/clips/${id}`;
+      this.addNode(dst, { properties: { ...this.properties(src), uid: id } });
+      this.copyClipContents(src, dst, id);
+      copies.set(clip, id);
+    }
+    for (const [clip, id] of copies) {
+      const src = `${base}/playlists/${from}/clips/${clip}`;
+      for (const f of this.children(`${src}/fades`)) {
+        const props = this.properties(`${src}/fades/${f}`);
+        const other = copies.get(String(props["contributor_clip_uid"] ?? ""));
+        if (!other) continue;
+        const uid = `fade${++this.fadeCounter}`;
+        this.addNode(`${base}/playlists/${to}/clips/${id}/fades/${uid}`, { properties: { ...props, uid, clip_uid: id, contributor_clip_uid: other }, readOnly: ["uid", "clip_uid", "contributor_clip_uid"] });
+      }
+    }
+  }
   /**
    * @internal A clip uid free in the whole session, as LUNA's are: `<prefix><n>` (`clip`,
    * `midi` or `take`), counting on from the clips on the playlist and skipping any uid any
@@ -4299,9 +4872,11 @@ var MockEngine = class _MockEngine {
           return { uid: id };
         }
         const count = Math.max(1, Number(body.count ?? 1));
+        const given = lunaUid(body.track_uid);
+        if (given && engine.has(`${base}/tracks/${given}`)) throw new UAError("device.database_error", "new_track: track_uid is in use", { cmd: "post", path: `${base}/new_track` });
         const made = [];
         for (let i = 0; i < count; i++) {
-          const id = `t${engine.children(`${base}/tracks`).length + 1}`;
+          const id = i === 0 && given ? given : `t${engine.children(`${base}/tracks`).length + 1}`;
           engine.addTrack(uid, id, { name: body.name ?? "Untitled", trackType: body.track_type ?? "audio", stemFormat: body.stem_format ?? "mono" });
           made.push({ uid: id });
         }
@@ -4315,7 +4890,11 @@ var MockEngine = class _MockEngine {
           if (engine.has(`${base}/buses/${id}`)) {
             engine.removeNode(`${base}/buses/${id}`);
             engine.danglingAssignments(uid, id);
-          } else engine.removeNode(`${base}/tracks/${id}`);
+          } else {
+            for (const pl of engine.playlistsOf(uid, id)) engine.removeNode(`${base}/playlists/${pl}`);
+            engine.lastVersions.delete(`${uid}/${id}`);
+            engine.removeNode(`${base}/tracks/${id}`);
+          }
         }
         engine.renumber(uid);
         return { deleted_channels: ids };
@@ -4456,24 +5035,9 @@ var MockEngine = class _MockEngine {
             ...body.alg_type !== void 0 ? { alg_type: body.alg_type } : {}
           }
         });
-        if (copyPath) {
-          const newPath = `${base}/playlists/${playlist}/clips/${id}`;
-          for (const f of engine.children(`${copyPath}/fades`)) {
-            const props = engine.properties(`${copyPath}/fades/${f}`);
-            if (props["contributor_clip_uid"]) continue;
-            const uid2 = `fade${++engine.fadeCounter}`;
-            engine.addNode(`${newPath}/fades/${uid2}`, { properties: { ...props, uid: uid2, clip_uid: id }, readOnly: ["uid", "clip_uid", "contributor_clip_uid"] });
-          }
-          const moved = start - Number(copied["start"] ?? 0);
-          for (const w of engine.children(`${copyPath}/warps`)) {
-            const props = engine.properties(`${copyPath}/warps/${w}`);
-            engine.addNode(`${newPath}/warps/${engine.nextRow()}`, { properties: { ...props, start: Number(props["start"]) - moved } });
-          }
-        }
-        if (clipType === 2) {
-          const rows = copyPath && engine.has(`${copyPath}/midi/table`) ? structuredClone(engine.value(`${copyPath}/midi/table`, "row_data")) : EMPTY_MIDI_TABLE();
-          engine.addNode(`${base}/playlists/${playlist}/clips/${id}/midi/table`, { properties: { row_data: rows } });
-        }
+        const newPath = `${base}/playlists/${playlist}/clips/${id}`;
+        if (copyPath) engine.copyClipContents(copyPath, newPath, id, start - Number(copied["start"] ?? 0));
+        else if (clipType === 2) engine.addNode(`${newPath}/midi/table`, { properties: { row_data: EMPTY_MIDI_TABLE() } });
         return { uid: id };
       },
       delete_clip: (data, engine) => {
@@ -4484,16 +5048,25 @@ var MockEngine = class _MockEngine {
       },
       bring_to_front: () => null,
       send_to_back: () => null,
+      // The new take has the track's stem format, or with `duplicate` a copy of the playing
+      // take, and becomes the active one; a repeated uid makes one take, and a frozen track
+      // none (fact 290). A uid that names no track makes none either (the mock's own).
       new_playlists: (data, engine) => {
         const body = data ?? {};
-        for (const t of body.track_uid ?? []) {
-          const n = engine.children(`${base}/playlists`).filter((p) => engine.value(`${base}/playlists/${p}`, "track_uid") === t).length + 1;
-          engine.addNode(`${base}/playlists/pl_${t}_${n}`, { properties: { uid: `pl_${t}_${n}`, name: `V${n}`, track_uid: t, version: n, stem_format: "mono", frozen: false, enable_compiled_clips: false } });
-          engine.addNode(`${base}/playlists/pl_${t}_${n}/clips`);
+        const tracks = engine.playlistTargets(uid, body.track_uid);
+        const version = Math.max(0, ...tracks.map((t) => engine.lastVersionOf(uid, t))) + 1;
+        for (const t of tracks) {
+          const playing = String(engine.value(`${base}/tracks/${t}`, "playlist_uid") ?? "");
+          const from = body.duplicate === true && engine.has(`${base}/playlists/${playing}`) ? playing : void 0;
+          const made = engine.makePlaylist(uid, t, version, from ? String(engine.value(`${base}/playlists/${from}`, "stem_format")) : void 0);
+          if (from) engine.copyPlaylistClips(uid, from, made);
+          engine.setValue(`${base}/tracks/${t}`, "playlist_uid", made);
+          engine.lastVersions.set(`${uid}/${t}`, version);
         }
         return null;
       },
-      set_playlists: () => null,
+      // Fact 290: as Edit_SetPlaylists, by playlist_uid or by version, without edit groups.
+      set_playlists: (data, engine) => engine.setPlaylists(uid, data),
       set_inserts: (data, engine) => {
         const body = data ?? {};
         const channel = engine.has(`${base}/tracks/${body.channel_uid}`) ? `${base}/tracks/${body.channel_uid}` : `${base}/buses/${body.channel_uid}`;
@@ -4524,6 +5097,24 @@ var MockEngine = class _MockEngine {
           const error = empty ? null : !known ? "mixer.missing_plug-in" : !fits ? "mixer.audio_unit_channel_format_mismatch" : null;
           const outcome = () => {
             engine.setValue(path, "plugin_error", error);
+            if (!empty && !error) {
+              engine.addControl(`${path}/controls/bypass`, "parameter", { discrete: true, value: 0, real: false, str: "in", automatable: true });
+              engine.addControl(`${path}/controls/input`, "parameter", { discrete: false, value: 0.5, real: 0, str: "0.0", automatable: true, normalized: 0.5 });
+              for (const c of ["bypass", "input"]) {
+                engine.setValue(`${path}/controls/${c}`, "initialized", null);
+                engine.setValue(`${path}/controls/${c}`, "normalized_value", null);
+              }
+              engine.afterReply(() => {
+                engine.setValue(`${path}/controls/bypass`, "normalized_value", 0);
+                engine.setValue(`${path}/controls/bypass`, "initialized", true);
+                engine.afterReply(() => {
+                  engine.setValue(`${path}/controls/input`, "normalized_value", 0.5);
+                  engine.setValue(`${path}/controls/input`, "initialized", true);
+                });
+              });
+            }
+            if (empty || error) engine.clearPluginMeters(path);
+            else engine.putPluginMeters(path, ins.plugin_id);
             engine.setValue(path, "external_sdk_instance_id", !empty && !error ? engine.nextRow() : null);
             if (empty || error) {
               engine.setValue(path, "bypass_control", null);
@@ -4534,8 +5125,6 @@ var MockEngine = class _MockEngine {
             } else {
               engine.setValue(path, "bypass_control", "bypass");
               engine.setValue(path, "bypass_control_active_low", false);
-              engine.addControl(`${path}/controls/bypass`, "parameter", { discrete: true, value: 0, real: false, str: "in", automatable: true });
-              engine.addControl(`${path}/controls/input`, "parameter", { discrete: false, value: 0.5, real: 0, str: "0.0", automatable: true, normalized: 0.5 });
             }
           };
           if (empty) outcome();
@@ -4763,9 +5352,9 @@ var MockEngine = class _MockEngine {
         if (!engine.findClip(base, clipUid)) throw new UAError("uasrv.invalid_object", "get_clip_info: no such clip", { cmd: "post", path: `${base}/get_clip_info` });
         const clipPath = engine.findClip(base, clipUid);
         const playlistUid = clipPath.split("/")[4] ?? "";
-        const info = { sample_rate: 48e3, playlist_uid: playlistUid, track_uid: String(engine.value(`${base}/playlists/${playlistUid}`, "track_uid") ?? "") };
-        if (!engine.batchOpen(uid)) info["compiled_clips"] = [];
-        return info;
+        const info2 = { sample_rate: 48e3, playlist_uid: playlistUid, track_uid: String(engine.value(`${base}/playlists/${playlistUid}`, "track_uid") ?? "") };
+        if (!engine.batchOpen(uid)) info2["compiled_clips"] = [];
+        return info2;
       },
       set_bar_one: () => null,
       set_marker: (data, engine) => {
@@ -5135,13 +5724,13 @@ var MockEngine = class _MockEngine {
     const moveToFolderCommand = (data, engine) => {
       const body = data ?? {};
       const folder = body.folder_uid || null;
-      const fail = (why) => new UAError("uasrv.invalid_value", `move_to_folder: ${why}`, { cmd: "post", path: `${base}/tracks/move_to_folder` });
+      const fail2 = (why) => new UAError("uasrv.invalid_value", `move_to_folder: ${why}`, { cmd: "post", path: `${base}/tracks/move_to_folder` });
       if (!Array.isArray(body.after_uids)) throw new UAError("uasrv.invalid_property", "move_to_folder: after_uids is required", { cmd: "post", path: `${base}/tracks/move_to_folder` });
-      if (folder && !engine.isFolder(uid, folder)) throw fail("folder_uid is not a folder");
-      if (body.before_uid && !engine.channelIds(uid).includes(body.before_uid)) throw fail("no such before_uid");
+      if (folder && !engine.isFolder(uid, folder)) throw fail2("folder_uid is not a folder");
+      if (body.before_uid && !engine.channelIds(uid).includes(body.before_uid)) throw fail2("no such before_uid");
       for (const id of body.after_uids) {
-        if (!engine.has(`${base}/tracks/${id}`) && !engine.has(`${base}/buses/${id}`)) throw fail("no such track or bus");
-        for (let f = folder; f; f = engine.folderOf(uid, f)) if (f === id) throw fail("a folder cannot contain itself");
+        if (!engine.has(`${base}/tracks/${id}`) && !engine.has(`${base}/buses/${id}`)) throw fail2("no such track or bus");
+        for (let f = folder; f; f = engine.folderOf(uid, f)) if (f === id) throw fail2("a folder cannot contain itself");
       }
       engine.moveToFolder(uid, body.after_uids, folder, body.before_uid || void 0);
       return null;
@@ -5248,7 +5837,8 @@ var MockEngine = class _MockEngine {
   addTrack(sessionUid, id, options = {}) {
     const base = `/sessions/${sessionUid}`;
     const order = this.channelIds(sessionUid).length + 1;
-    const playlist = `pl_${id}_1`;
+    const playlist = this.makePlaylist(sessionUid, id, 1, options.stemFormat ?? "mono");
+    this.lastVersions.set(`${sessionUid}/${id}`, 1);
     this.addChannel(
       `${base}/tracks/${id}`,
       {
@@ -5292,8 +5882,6 @@ var MockEngine = class _MockEngine {
       this.addControl(`${base}/tracks/${id}/controls/solo_safe`, "solo_safe", { discrete: true, value: on ? 1 : 0, real: on, str: on ? "true" : "false", automatable: false });
     }
     this.routeCues(sessionUid, `${base}/tracks/${id}`);
-    this.addNode(`${base}/playlists/${playlist}`, { properties: { uid: playlist, name: "V1", track_uid: id, version: 1, stem_format: options.stemFormat ?? "mono", frozen: false, enable_compiled_clips: false } });
-    this.addNode(`${base}/playlists/${playlist}/clips`);
     this.addNode(`${base}/tracks/${id}/midi_output_assignments`);
   }
   /** The `/gui` progress suppression handles held, uid (no dashes) to owner (fact 223). */
@@ -5435,8 +6023,8 @@ var MockEngine = class _MockEngine {
    * @example
    * engine.setActiveAudioEngine({ enabled: false, audio_engine_type: '', devices: [] });
    */
-  setActiveAudioEngine(info) {
-    this.setValue("/", "active_audio_engine", { outputs: [], ...info });
+  setActiveAudioEngine(info2) {
+    this.setValue("/", "active_audio_engine", { outputs: [], ...info2 });
   }
   /** Devices whose inputs support Auto Gain (`addDevice({ autoGain })`). */
   autoGainDevices = /* @__PURE__ */ new Set();
@@ -5919,6 +6507,7 @@ var MockEngine = class _MockEngine {
         readOnly: ["uid", "insert_type", "plugin_id", "plugin_name"]
       });
       this.addNode(`${path}/effects/${slot}/controls`);
+      this.addNode(`${path}/effects/${slot}/meters`);
       this.addNode(`${path}/effects/${slot}/commands`, { commands: { preset_browser_increment: () => null, preset_browser_decrement: () => null, preset_browser_toggle: () => null } });
     }
   }
@@ -6069,10 +6658,10 @@ var MockEngine = class _MockEngine {
    */
   overviewPage(path, params) {
     const holder = this.nodes.get(splitPath(path).node);
-    const info = holder?.properties.get("data");
-    if (!info) return void 0;
-    const total = info.count ?? 0;
-    const channels = info.channels ?? 1;
+    const info2 = holder?.properties.get("data");
+    if (!info2) return void 0;
+    const total = info2.count ?? 0;
+    const channels = info2.channels ?? 1;
     const index = Math.max(0, Number(params["index"] ?? 0));
     const want = Math.max(0, Number(params["count"] ?? 1024));
     const n = Math.max(0, Math.min(want, total - index));
@@ -6585,9 +7174,10 @@ function parseQuery(path) {
   return params;
 }
 function subscriptionWants(sub, eventPath) {
+  if (sub.refused) return false;
   if (!eventMatches(sub.path, eventPath)) return false;
   if (excludedBelow(sub.path, eventPath, sub.wireExcluded)) return false;
-  if (sub.recursive.size === 0 && excludedBelow(sub.path, eventPath, "meters")) {
+  if (sub.recursive.size === 0 && (excludedBelow(sub.path, eventPath, "meters") || sub.path.endsWith("/meters"))) {
     const rest = eventPath.slice(sub.path.length).split("/").filter((s) => s !== "");
     return rest.length <= 1;
   }
@@ -6620,6 +7210,7 @@ var MockPort = class {
     let sub = this.subscriptions.get(path);
     if (!sub) {
       sub = { path, handlers: /* @__PURE__ */ new Set(), excluded: /* @__PURE__ */ new Map(), wireExcluded: "", recursive: /* @__PURE__ */ new Set() };
+      if (/\/effects\/[^/]+\/meters\/[^/]+$/.test(path) && !this.engine.has(path)) sub.refused = true;
       this.subscriptions.set(path, sub);
     }
     const created = sub.handlers.size === 0;

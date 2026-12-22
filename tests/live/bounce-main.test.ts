@@ -54,7 +54,9 @@ describe.skipIf(!live)('live: main-bus renders', () => {
     const t = session.musical.timeline;
     const startTick = t.tickAt({ bar: 2 });
     const stopTick = t.tickAtSeconds(t.seconds(startTick) + 0.5);
-    const before = session.context.snapshot();
+    // LUNA keeps a cleared selection as the string "null" (fact 246): the same, nothing selected.
+    const selection = () => JSON.stringify(session.context.snapshot()).replaceAll('"null"', 'null');
+    const before = selection();
 
     const { render, file } = await session.bounceMain({ outputPath: out, range: { startTick, stopTick }, name: 'SDK live main' });
     expect(file).toBe(out);
@@ -74,7 +76,26 @@ describe.skipIf(!live)('live: main-bus renders', () => {
     expect(wav!.format === 3 || wav!.subFormat === 3).toBe(true); // IEEE float
     expect(wav!.channels).toBeGreaterThan(0);
     console.info('[live] bounceMain WAV', JSON.stringify(wav));
-    expect(JSON.stringify(session.context.snapshot())).toBe(JSON.stringify(before));
+    expect(selection()).toBe(before);
+  }, 90_000);
+
+  it('leaves nothing selected when nothing was', async () => {
+    const ctx = session.context;
+    const user = ctx.snapshot();
+    const other = await Luna.connect({ requestTimeoutMs: 15_000 });
+    try {
+      await ctx.selectionStart.set(null);
+      await ctx.selectionStop.set(null);
+      const startTick = session.musical.timeline.tickAt({ bar: 2 });
+      const { render } = await session.bounceMain({ outputPath: out, range: { startTick, stopTick: startTick + Luna.TICKS_PER_BEAT }, name: 'SDK live main' });
+      await render.done(60_000);
+      const seen = (await other.session()).context;
+      await seen.reload();
+      expect([seen.selectionStart.value, seen.selectionStop.value]).toEqual([null, null]);
+    } finally {
+      await ctx.restore(user);
+      await other.close();
+    }
   }, 90_000);
 
   it('refuses a range for LUNA\'s export, which would render the whole session', async () => {

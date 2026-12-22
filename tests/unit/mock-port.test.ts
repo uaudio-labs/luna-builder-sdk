@@ -3,6 +3,12 @@ import { ConnectionLost, UAError } from '../../src/wire/errors';
 import { MockEngine } from '../../src/wire/mock-port';
 import type { Event } from '../../src/wire/port';
 
+/** Load `pluginId` on track t1's effect_0 of session abc (`''` clears the slot), and let the engine finish. */
+async function setInsert(engine: MockEngine, port: ReturnType<MockEngine['port']>, pluginId: string): Promise<void> {
+  await port.post('/sessions/abc/set_inserts', { session_uid: 'abc', channel_uid: 't1', inserts: [{ insert_type: 'effect_0', plugin_id: pluginId }] });
+  await engine.settled();
+}
+
 describe('MockEngine / MockPort', () => {
   it('describes a node like the engine does, with and without flatvalue', async () => {
     const engine = new MockEngine();
@@ -184,5 +190,58 @@ describe('MockEngine / MockPort', () => {
     await port.close();
     expect(port.connected).toBe(false);
     await expect(port.get('/status')).rejects.toBeInstanceOf(ConnectionLost);
+  });
+
+  it("puts a plugin's meters under the slot on load and removes them on clear (facts 288-289)", async () => {
+    const engine = new MockEngine();
+    engine.addSession('abc', { tracks: ['t1'] });
+    engine.addPlugin('com.example.meters', { meters: [{ id: 'curnote', name: 'CurNote' }, { id: 'devcents', numStreams: 2, level: [-3, 1.5] }] });
+    const port = engine.port();
+    const slot = '/sessions/abc/tracks/t1/effects/effect_0';
+    expect(engine.children(`${slot}/meters`)).toEqual([]);
+    await setInsert(engine, port, 'com.example.meters');
+    expect(engine.children(`${slot}/meters`)).toEqual(['curnote', 'devcents']);
+    const note = (await port.get(`${slot}/meters/curnote?flatvalue=1`)) as { properties: Record<string, unknown> };
+    expect(note.properties).toMatchObject({ type: 'meter', name: 'CurNote', description: '', enabled: true, units: '', num_streams: 1, level: [0] });
+    const cents = (await port.get(`${slot}/meters/devcents?flatvalue=1`)) as { properties: Record<string, unknown> };
+    expect(cents.properties).toMatchObject({ name: 'devcents', num_streams: 2, level: [-3, 1.5] });
+    await setInsert(engine, port, '');
+    expect(engine.children(`${slot}/meters`)).toEqual([]);
+  });
+
+  it('never delivers to a subscription on a plugin meter that did not exist yet, as LUNA refuses it (fact 289)', async () => {
+    const engine = new MockEngine();
+    engine.addSession('abc', { tracks: ['t1'] });
+    engine.addPlugin('com.example.meters', { meters: [{ id: 'curnote' }] });
+    const port = engine.port();
+    const meter = '/sessions/abc/tracks/t1/effects/effect_0/meters/curnote';
+    const early: Event[] = [];
+    port.subscribe(meter, (e) => early.push(e));
+    await setInsert(engine, port, 'com.example.meters');
+    const late: Event[] = [];
+    const other = engine.port();
+    other.subscribe(meter, (e) => late.push(e));
+    engine.setValue(meter, 'level', [45]);
+    await engine.settled();
+    expect(early).toEqual([]);
+    expect(late.some((e) => e.path === `${meter}/level`)).toBe(true);
+  });
+
+  it('tells a plain subscription on a meters folder of meters added and removed, never of levels (fact 289)', async () => {
+    const engine = new MockEngine();
+    engine.addSession('abc', { tracks: ['t1'] });
+    engine.addPlugin('com.example.meters', { meters: [{ id: 'curnote' }] });
+    const port = engine.port();
+    const folder = '/sessions/abc/tracks/t1/effects/effect_0/meters';
+    const got: Event[] = [];
+    port.subscribe(folder, (e) => got.push(e));
+    await setInsert(engine, port, 'com.example.meters');
+    expect(got.some((e) => e.path === `${folder}/curnote` && e.operation === 'added')).toBe(true);
+    got.length = 0;
+    engine.setValue(`${folder}/curnote`, 'level', [45]);
+    await engine.settled();
+    expect(got).toEqual([]);
+    await setInsert(engine, port, '');
+    expect(got.some((e) => e.path === `${folder}/curnote` && e.operation === 'removed')).toBe(true);
   });
 });

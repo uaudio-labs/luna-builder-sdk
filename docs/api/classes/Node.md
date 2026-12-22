@@ -34,6 +34,8 @@
 - [`Plugin`](Plugin.md)
 - [`Presets`](Presets.md)
 - [`Assistant`](Assistant.md)
+- [`AddOnPresets`](AddOnPresets.md)
+- [`AddOnPreset`](AddOnPreset.md)
 - [`TempoEvent`](TempoEvent.md)
 - [`TimeSignature`](TimeSignature.md)
 - [`KeySignature`](KeySignature.md)

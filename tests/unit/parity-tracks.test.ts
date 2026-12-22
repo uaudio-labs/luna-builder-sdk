@@ -202,8 +202,7 @@ describe('Session.deletePlaylists / deleteUnusedPlaylists (fact 170)', () => {
     const { session, vocal, engine } = await connected();
     await session.newPlaylists(['Vocal']);
     await engine.settled();
-    engine.setValue('/sessions/abc/tracks/Vocal', 'playlist_uid', 'pl_Vocal_2');
-    await engine.settled();
+    expect(vocal.playlistUid.value).toBe('pl_Vocal_2'); // the new take plays (fact 290)
     await session.deletePlaylists(['pl_Vocal_2']);
     expect(session.playlists.byId('pl_Vocal_2')).toBeUndefined();
     expect(vocal.playlistUid.value).toBe('pl_Vocal_1');
@@ -214,6 +213,11 @@ describe('Session.deletePlaylists / deleteUnusedPlaylists (fact 170)', () => {
     const { session, vocal, engine } = await connected();
     await session.newPlaylists(['Vocal']);
     await session.newPlaylists(['Vocal']);
+    await engine.settled();
+    // Each new take becomes the active one (fact 290): play the first again, so the kept one
+    // is not simply the newest.
+    expect(vocal.playlistUid.value).toBe('pl_Vocal_3');
+    engine.setValue('/sessions/abc/tracks/Vocal', 'playlist_uid', 'pl_Vocal_1');
     await engine.settled();
     await session.deleteUnusedPlaylists([vocal]);
     expect(session.playlists.items.filter((p) => p.trackUid.value === 'Vocal').map((p) => p.id)).toEqual(['pl_Vocal_1']);

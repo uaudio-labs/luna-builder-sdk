@@ -6,10 +6,10 @@ folder, their identity, their page and how they open. `ua-builder new` writes on
 
 This page describes what LUNA does with the manifest. `ua-builder` is stricter: it refuses
 to install or pack a manifest that LUNA would partly drop or silently correct (a missing
-required field, an unknown `target`, a `targets` that is not a non-empty list of `"window"`, `"browser"`, `"editor"` and `"app"`, a `floating`, `show_with_session`, `fixed_size`, `run_hidden` or `unload_on_close` that is not a boolean, a
+required field, an unknown `target`, a `targets` that is not a non-empty list of `"window"`, `"browser"`, `"editor"`, `"app"` and `"remote"`, a `floating`, `show_with_session`, `fixed_size`, `keep_aspect_ratio`, `run_hidden` or `unload_on_close` that is not a boolean, a
 `min_width`, `min_height`, `max_width` or `max_height` that is not a whole number above 0 or a min above its max, a
 `manufacturer` that is not a string, a `description` that is not a string or array of strings, a
-`categories` name that is not on the list, an `html` file that does not exist), so you see the problem before LUNA does.
+`categories` name that is not on the list, an `html` file that does not exist, a `presets` folder LUNA would ignore or a preset file in it that LUNA cannot read), so you see the problem before LUNA does.
 It also warns about an Add On with no `categories` and suggests some from its name and description.
 
 ## Where it lives
@@ -91,11 +91,12 @@ An entry missing any of these is dropped. One that can open as a `"window"` (the
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `target` | string | `"window"` | Where the Add On opens. With `targets`, the default among them. See below. |
-| `targets` | string[] | none | Every host the user can move the Add On between: any of `"window"`, `"browser"` and `"editor"` (`["browser", "window"]`). `["app"]` makes an app Add On, `["page"]` a page Add On. See below. |
+| `targets` | string[] | none | Every host the user can move the Add On between: any of `"window"`, `"browser"` and `"editor"` (`["browser", "window"]`). `["app"]` makes an app Add On, `["page"]` a page Add On. `"remote"` beside them lets it open on a phone or tablet too (see "On another device"). See below. |
 | `width`, `height` | int | none | Initial window size in pixels (the size of the page, not counting the title bar); with `fixed_size`, the window's only size. **Required when it can open as a `"window"`** (its `target`, or one of its `targets`): one without them is dropped. Optional for `"browser"`, `"editor"`, `"app"` and `"page"`, which LUNA sizes itself and which ignore them; `ua-builder new` leaves them out. |
 | `floating` | boolean | `true` | `"window"` only: whether the window floats with LUNA's plugin windows or is an ordinary window. See below. |
 | `show_with_session` | boolean | `false` | `"window"` only: show the window, and enable its menu item, only while a session is open. See below. |
 | `fixed_size` | boolean | `false` | `"window"` only: the window always opens at `width` x `height` and the user cannot resize, maximize or zoom it, or make it full screen. See below. |
+| `keep_aspect_ratio` | boolean | `false` | `"window"` only: every resize keeps the page at the ratio of `width` to `height`. See below. |
 | `min_width`, `min_height`, `max_width`, `max_height` | int | none | `"window"` only: the smallest and largest page size, in pixels, the user can resize the window to, and that a size the page asks for is clamped to. See below. |
 | `run_hidden` | boolean | `false` | The page keeps running at full speed while it is hidden: timers are not slowed and the page is not suspended. For Add Ons that keep time, such as a sequencer. See below. |
 | `unload_on_close` | boolean | `true`, or `false` with `run_hidden` (`false` on LUNA 3.1.2 and earlier) | `"window"`, `"browser"` and `"editor"`: closing the Add On unloads its page, freeing its memory, and opening it again loads it fresh. `false` keeps a closed page loaded and running hidden. New Add Ons from `ua-builder new` declare `true`. See below. |
@@ -106,6 +107,7 @@ An entry missing any of these is dropped. One that can open as a `"window"` (the
 | `network` | string[] | none | The servers the page may reach, once the user allows them: `"api.example.com"`, `"*.example.com"` (subdomains only) or `"api.example.com:8443"`, over `https` and `wss`. **Without it the page reaches no server but LUNA on this computer.** See [Network](#network). LUNA drops an entry it cannot read and keeps the rest; `ua-builder` rejects it. In the `add_ons` shape it can also go at the top level, where it is the default for every entry without its own; an entry's own value (even `[]`) wins. |
 | `icon` | string | none | Image path, resolved like `html`: the Add On's icon for its listing. Works for `url` entries too. `ua-builder pack` makes one when there is none: a 512 x 512 PNG picturing what the Add On does, written as `icon.png` (`icon-<id>.png` in the `add_ons` shape) and added here. It warns about an icon that is not a square PNG of at least 256 px. See below. |
 | `screenshot` | string | none | Image path, resolved like `html`: a picture of the Add On for its listing. Every Add On should have one: `ua-builder pack` makes a missing one with `ua-builder probe --mock --screenshot` and, when there is no `screenshot`, writes it as `screenshot.png` (`screenshot-<id>.png` in the `add_ons` shape) and adds it here. Replace the file with your own picture any time, or delete it to make a fresh one. When it cannot make one (it needs Chrome, and the page to load on the mock engine) it warns and packs without. A path outside the Add On folder is refused. |
+| `presets` | boolean or string | none | Whether the Add On keeps presets (`luna.presets.addOn(id)`): LUNA lists only Add Ons that declare them. `true` for the user's own presets only, or a folder inside the Add On, relative to `manifest.json`, holding its factory presets: one `.json` file each, `{ "name": "Warm", "data": ... }`, in subfolders if you like, which LUNA lists read-only beside the user's own. Per Add On only, not at the top level of the `add_ons` shape. See [Presets](#presets). |
 | `local_content_offset` | string | none | `html` only. Relative path from the manifest folder to the folder your page loads resources from. See below. |
 
 `target` values:
@@ -198,6 +200,10 @@ On in the wrong menu rather than an error. `ua-builder` rejects it.
   nothing usable falls back to its single `target`. `ua-builder` rejects an unknown name in
   `targets`, and warns about a repeat, a `target` it does not list, other hosts beside an
   `"app"` or `"page"`, and an `"app"` or `"page"` in `targets` that `target` does not name.
+- `"remote"` is not a host. Listed with the others, it lets the user also open the Add On in
+  a browser on a phone, tablet or other computer on the same network; LUNA lists the Add On by
+  its other targets, as a `"window"` when there are none (which then needs `width` and
+  `height`). `"target": "remote"` is an error. See "On another device" below.
 - LUNA reports the list, default first, as the `targets` property under `/gui/add_ons/<id>`
   (`targets` on `luna.gui.addOns` items in the SDK). An Add On without `targets` reports its
   single `target` as a one-entry list. There is no single `target` property; the host a page
@@ -270,6 +276,29 @@ On in the wrong menu rather than an error. `ua-builder` rejects it.
   (`fixedSize` on `luna.gui.addOns` items in the SDK). A LUNA that predates `fixed_size`
   ignores it and the window is resizable.
 
+`keep_aspect_ratio`:
+
+- `true`: the page keeps the ratio of the manifest's `width` to `height` whenever the window
+  is resized. When the user drags a side edge the height follows, when they drag the top or
+  bottom edge the width follows, and when they drag a corner the side they moved more decides.
+  Use it for a page that scales a fixed layout, such as video, a picture or a drawn instrument.
+- The ratio is the page's: the window's title bar, and the strip above a page that the user can
+  move to another host, are not part of it.
+- A size the page asks for with `resize()` keeps it too: the width or height given sets the
+  other; given both, the width decides. A size LUNA saved before you declared it takes the
+  ratio the next time the window opens, its width deciding.
+- It works with `min_width`, `min_height`, `max_width` and `max_height`: a resize stops where
+  either side reaches a limit. If the limits allow no size at the ratio, LUNA keeps the limits
+  and lets the ratio go; `ua-builder` warns.
+- Full screen and maximize still fill the screen; lay the page out so it can show more than
+  its ratio there.
+- A value that is not a boolean is ignored, so the window resizes freely. `ua-builder` rejects it.
+- A `fixed_size` window ignores it (it cannot be resized). It has no effect on `"app"`,
+  `"page"`, `"browser"` or `"editor"` entries; `ua-builder` warns about both.
+- LUNA reports it as the `keep_aspect_ratio` property under `/gui/add_ons/<id>`, `true` only
+  when LUNA applies it (`keepAspectRatio` on `luna.gui.addOns` items in the SDK). A LUNA that
+  predates `keep_aspect_ratio` ignores it and the window resizes freely.
+
 `min_width`, `min_height`, `max_width`, `max_height`:
 
 - The page sizes, in pixels, the user's resize stops at. Declare only the ones you need; an
@@ -340,7 +369,7 @@ On in the wrong menu rather than an error. `ua-builder` rejects it.
 - LUNA does not check that the file exists or read it when the manifest loads; a bad path is
   not an error, and an empty string is the same as leaving it out.
 - LUNA reports the resolved absolute path as the `icon` property under `/gui/add_ons/<id>`
-  (next to `id`, `name`, `targets`, `floating`, `show_with_session`, `fixed_size`, `run_hidden`, `unload_on_close`, `manufacturer`, `description`, `categories`, `network` and `network_allowed`), or an empty string when there is none. It is not yet
+  (next to `id`, `name`, `targets`, `floating`, `show_with_session`, `fixed_size`, `keep_aspect_ratio`, `run_hidden`, `unload_on_close`, `manufacturer`, `description`, `categories`, `network` and `network_allowed`), or an empty string when there is none. It is not yet
   drawn in LUNA's menus.
 - Listings use a square PNG, 512 x 512 at best and at least 256 px, with square corners
   (listings round them).
@@ -482,12 +511,14 @@ nowhere else. `Luna.ADD_ON_CATEGORIES` holds this list in the SDK, and
   `Luna.connect()` reads it. If the manifest's `html` or `url` already has a query string,
   `port` joins it (`index.html?page=a&port=...`).
 - LUNA also appends `target=<host>`, the host it loaded the page in (`window`, `browser`,
-  `editor`, `app` or `page`); `Luna.addOnTarget()` reads it without connecting. Moving the Add On to
+  `editor`, `app` or `page`, or `remote` on another device); `Luna.addOnTarget()` reads it
+  without connecting. Moving the Add On to
   another host reloads the page, so it never goes stale.
 - LUNA also appends `add_on_inst=<id>`, which names this page among the Add On's open pages:
   `/gui/add_ons/<add on id>/instances/<add_on_inst>` reports its `target` and its `width` and
   `height` in points. `luna.gui.thisInstance()` finds it. A `"window"` page can resize its own
-  window with `resize(width, height)`, clamped to `min_*`/`max_*` and saved like a user resize;
+  window with `resize(width, height)`, clamped to `min_*`/`max_*`, kept at its ratio for
+  `keep_aspect_ratio`, and saved like a user resize;
   another target's size is LUNA's and the user's, and `resize()` is refused. A window's
   instance lasts as long as the window, and a `show_with_session` window keeps it in its
   session; any other page gets a new one each time LUNA shows the Add On.
@@ -576,6 +607,44 @@ list the server in `network` and the user must allow it:
 - The prompt tells the user the server could receive anything the Add On sees in LUNA. Ask
   only for what you use.
 
+## On another device
+
+An Add On that lists `"remote"` in `targets` can also run in a browser on a phone, tablet or
+other computer on the same network as LUNA, connected live to the same session:
+
+```json
+{ "id": "com.example.faders", "title": "Faders", "html": "index.html",
+  "targets": ["window", "remote"], "width": 480, "height": 320 }
+```
+
+Open on Device is not in released LUNA builds yet.
+
+- The user chooses **Add Ons > Open on Device...** (or the phone glyph on the Add On's row in
+  the ADD ONS browser) and scans the QR code LUNA shows, or opens its link. LUNA asks them to
+  type the 4-digit code the device shows into its **Pair Device** prompt. A paired device stays
+  paired until the user removes it in **Settings > Add Ons > DEVICES**, and can open any remote
+  Add On from then on.
+- LUNA serves the page's files read-only from the Add On's folder, the same files it shows in
+  its own window, and relays the page's engine connection. The page URL carries `host`,
+  `port` and `target=remote`; `Luna.connect()` reads them, so the same code connects on both.
+  Check `Luna.addOnTarget() === 'remote'` to lay the page out for touch.
+- Only Add Ons with local files (`html`) can be opened on a device, not a hosted `url`.
+- A paired device has the same engine access as the page inside LUNA: it can read and change
+  the session, and `luna.gui` commands act on LUNA on the computer.
+- These need LUNA's window and are refused at once with `Luna.Unsupported` on a device:
+  `luna.secrets` (its `storage` is `'none'`), `luna.gui.chooseFiles`, `chooseFolders`,
+  `chooseSavePath`, `addBlessedFolder` and `serveMediaFile`. There is no native bridge, so
+  `Luna.canDropPaths()` is false and file drops arrive as HTML `drop` events with `File`s.
+  `listFiles` still lists the blessed folders, and `importPath` works on paths on the
+  computer.
+- `luna.gui.openUrl` opens the link on the computer; on the device, use an ordinary link.
+- The page is served over plain HTTP, so browser features that need a secure context
+  (`crypto.subtle`, clipboard writes, the camera and microphone, service workers) are not
+  available on the device.
+- `network` applies as inside LUNA: only servers the user allowed, over `https` and `wss`.
+- Web storage on the device is the device browser's own, apart from the page's storage in
+  LUNA. Keep what both should see in `session.storage` or `luna.storage`.
+
 ## Keeping data across updates
 
 An update of an Add On starts with empty web storage (see "What an install keeps"), so
@@ -584,7 +653,8 @@ that outlives the install:
 
 | Where | Survives an update | Who can read it | Use it for |
 |---|---|---|---|
-| `luna.storage.context(name)` | Yes, and a removal (fact 267) | Any Add On, and LUNA | Presets, settings, mappings: small JSON values kept on this computer |
+| `luna.presets.addOn(id)` | Yes, and a removal | Any Add On, and LUNA | Presets the user saves, names and organises in folders, beside factory presets you ship (see "Presets") |
+| `luna.storage.context(name)` | Yes, and a removal (fact 267) | Any Add On, and LUNA | Settings, mappings: small JSON values kept on this computer |
 | `session.storage.context(name)` | Yes: it is in the session | Any Add On with the session open | Data that belongs with one session |
 | `localStorage`, IndexedDB | Do not count on it | On macOS, only this install of the Add On | Data other Add Ons must not read, and caches |
 | `luna.secrets` | No | Only this install of the Add On | API keys, tokens, passwords (see "Secrets") |
@@ -612,6 +682,70 @@ await store.remove('presets');
   asks for their data to go.
 - `luna.preferences.context(name)` is the older name for the same values and still works.
 
+## Presets
+
+An Add On with settings worth saving can keep them as presets: LUNA stores each one as a file,
+in folders the user can organise, beside read-only factory presets that ship with the Add On.
+LUNA never reads a preset's data: it is whatever JSON your page saves, up to 1 MB, and your
+page applies it. Presets need a LUNA with Add On presets; `examples/add-on-presets.html` is a
+whole page.
+
+Declare them in your manifest entry: LUNA lists only Add Ons whose entry has `"presets"`.
+Give `true` for the user's own presets only, or the folder of the factory presets you ship
+(below):
+
+```json
+{ "id": "com.example.synth", "name": "Synth", "html": "index.html", "presets": true, ... }
+```
+
+```js
+const presets = luna.presets.addOn('com.example.synth'); // your manifest id
+await presets.watch().ready;                             // presets.list follows every change
+
+const saved = await presets.save('Warm', { cutoff: 1800, wave: 'triangle' }, { folder: 'Pads', addOnVersion: '1.2.0' });
+const { data, addOnVersion } = await presets.loadPreset(saved.uid);
+await presets.update(saved.uid, { cutoff: 2000, wave: 'triangle' });
+
+for (const p of presets.list.items) console.log(p.folder.value, p.name.value, p.factory.value);
+```
+
+- **Factory presets** come from the folder your manifest entry names in `"presets"`, instead
+  of `true`. A folder LUNA can't use (not inside the Add On) leaves it with user presets only,
+  and `ua-builder` reports it. Each
+  `.json` file in it, subfolders included, is one preset: `{ "name": "Warm", "data": {...} }`
+  (without `name`, the file name is used). They are listed with `factory` true and cannot be
+  changed, moved or deleted. An update of the Add On replaces them; their uids stay the same
+  as long as the file keeps its name and folder.
+  ```json
+  { "id": "com.example.synth", "name": "Synth", "html": "index.html", "presets": "presets", ... }
+  ```
+  ```
+  presets/Init.json
+  presets/Bass/Sub.json
+  ```
+- **User presets** are files in `Documents/Universal Audio/Presets/Add Ons/<id>/`
+  (`presets.userRoot`), so they outlive an update and a removal of the Add On, and the user
+  can back them up. `save`, `update`, `rename`, `move` and `delete` change them;
+  `newFolder`, `renameFolder` and `deleteFolder` organise them. A folder is written `A/B`,
+  `''` is the top. Saving a name already in the folder gives `Warm 1`.
+- **Names** of presets and folders are 1-128 bytes, do not start with `.` nor end with `.` or
+  a space, and hold no `/ \ :` or control characters; the SDK refuses others with
+  `out_of_range` before asking LUNA.
+- **Versions.** Pass your Add On's version as `addOnVersion` when saving; `loadPreset` gives it
+  back, so a newer page can convert data an older one saved. Expect data with keys missing or
+  added.
+- **Sharing.** `export()` gives every preset with its data, ready for a file; `import(list,
+  { folder })` adds them as new user presets.
+- **Whose.** `id` is any manifest id LUNA lists (`presets.listed`): an installed Add On's
+  whose entry declares `"presets"` (`presets.installed`), or one with user presets on disk.
+  Use your own; without `"presets"` in your entry, `presets.listed` is false and every command
+  fails with `uasrv.invalid_object`. Other Add Ons can read and change them, as with
+  `luna.storage`.
+- Keep a preset's `uid`, not its object from `presets.list`: LUNA sends a rename or a move as
+  the preset going and coming back, so the list then holds a new object for it and the old one
+  is disposed (fact 296). The uid stays.
+- LUNA has no preset UI for Add Ons: the list, Save and the folders are your page's.
+
 ## Secrets
 
 Keep API keys, tokens and passwords in `luna.secrets`, never in `localStorage`, IndexedDB,
@@ -635,6 +769,9 @@ await luna.secrets.delete('openai.api_key'); // a "Disconnect" button
 - Elsewhere (a browser, `ua-builder serve`, a LUNA that predates secrets) values live in page
   memory and are gone on reload; the first `set` warns on the console. `luna.secrets.storage`
   is `'keychain'` or `'memory'`; tell the user when keys will not be remembered.
+- On another device (see "On another device"), `storage` is `'none'` and `get`, `set` and
+  `delete` reject with `Luna.Unsupported`. Leave out features that need a stored key there,
+  or offer them only inside LUNA.
 - Names are 1 to 128 characters from `A-Z a-z 0-9 . _ -`; namespace them by service, for
   example `openai.api_key`. A value is a string of at most 2560 UTF-8 bytes.
 - Errors carry a `code`: `invalid_name`, `too_large`, `store_error` (the OS store refused, for
@@ -680,12 +817,14 @@ the folder it was installed into in the Add Ons folder, not the `id` in its mani
    panel under the Timeline, which should lay out for a wide, short, user-resizable height.
    For a `"window"`, set `floating: false` if it should be an ordinary window rather than
    float with the plugin windows, `show_with_session: true` if it only makes sense with
-   a session open, and `fixed_size: true` if its page is laid out for one size only. Leave
-   `floating`, `show_with_session`, `fixed_size`, `width` and `height` out of browser,
+   a session open, `fixed_size: true` if its page is laid out for one size only, and
+   `keep_aspect_ratio: true` if it scales to any size of one shape. Leave
+   `floating`, `show_with_session`, `fixed_size`, `keep_aspect_ratio`, `width` and `height` out of browser,
    editor, app and page entries. If the page works in more than one of window, browser and editor,
    list them in `targets` (default first) and lay the page out for each.
 5. Fill `version`, `manufacturer`, `description`, `categories`, `sdk_version`, `min_luna_version`,
-   and `requires_plugins` if the Add On goes with a plugin.
+   `requires_plugins` if the Add On goes with a plugin, and `presets` if it keeps presets
+   (`true`, or its factory presets folder).
 6. Add `icon` with a relative path if the Add On ships one (a square PNG, 512 x 512);
    without one, `ua-builder pack` makes it.
 7. Add `package_name` if the folder name is not what the Add Ons folder should show.

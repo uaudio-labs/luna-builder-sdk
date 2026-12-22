@@ -27,7 +27,9 @@ never opened.
 
 Inside LUNA the URL has `?port=<n>`; `Luna.locationOptions()` shows it and `luna.engine`
 reports `luna | mock`. In a browser with no `?port=`, the SDK uses
-`localhost:4718`. From another machine, run `ua-builder serve --luna` and open the printed
+`localhost:4718`: `ws://`, or on an `https:` page `wss://` and then `ws://` if that fails
+(`Luna.connect({ log })` reports the fallback at `info`). Outside LUNA a browser does not trust LUNA's `wss://` certificate, and
+Safari refuses `ws://` from `https:`: serve the page over `http:` for a browser. From another machine, run `ua-builder serve --luna` and open the printed
 `?host=...&port=...` URL.
 
 ## 3. Props are `undefined`
@@ -86,6 +88,25 @@ Works in a browser, nothing inside LUNA? See docs/FILES.md, "Inside LUNA today".
 - `listFiles` rejects `uasrv.not_permitted`: the folder is not a blessed folder. Ask with
   `chooseFolders` or `addBlessedFolder` (or take a dropped folder); the user may have removed
   it in Settings > Add Ons > FOLDERS since the path was saved (facts 106, 133).
+
+## 8. Works in LUNA, not on another device
+
+For an Add On opened through LUNA's Add Ons > Open on Device... (docs/MANIFEST.md, "On
+another device"):
+
+- The device gets a pairing page or 403, not the Add On: it is not paired, or the user
+  removed it in Settings > Add Ons > DEVICES. Open on Device again and type the code the
+  device shows into LUNA's Pair Device prompt.
+- Open on Device is missing for the Add On: `manifest.json` has no `"remote"` in `targets`,
+  or the Add On is a hosted `url` (only local `html` pages can be opened on a device).
+- The link does not open: the device may not resolve the computer's `.local` name. Choose
+  Use IP Address in LUNA's Open on Device dialog. Both must be on the same network.
+- A call rejects `unsupported`: `luna.secrets`, the file, folder and save dialogs,
+  `addBlessedFolder` and `serveMediaFile` are refused there by design. Hide them when
+  `Luna.addOnTarget() === 'remote'`.
+- A browser API is missing (`crypto.subtle`, clipboard writes, camera, microphone): the page
+  is plain HTTP on the device, not a secure context.
+- A web API call fails: the server must be in `network` and allowed, as inside LUNA.
 
 ## SDK feedback
 

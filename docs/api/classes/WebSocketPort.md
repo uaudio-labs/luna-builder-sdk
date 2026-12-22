@@ -34,12 +34,6 @@ new WebSocketPort(options): WebSocketPort;
 
 `WebSocketPort`
 
-## Properties
-
-| Property | Modifier | Type |
-| ------ | ------ | ------ |
-| <a id="url"></a> `url` | `readonly` | `string` |
-
 ## Accessors
 
 ### connected
@@ -61,6 +55,29 @@ True between `connected` and the next `disconnected`/`closed`.
 #### Implementation of
 
 [`Port`](../interfaces/Port.md).[`connected`](../interfaces/Port.md#connected)
+
+***
+
+### url
+
+#### Get Signature
+
+```ts
+get url(): string;
+```
+
+The URL this port connects to: after a `wss://` → `ws://` fallback, the `ws://` one.
+
+##### Example
+
+```ts
+const port = new WebSocketPort({ secure: true });
+port.url; // 'wss://localhost:4718'
+```
+
+##### Returns
+
+`string`
 
 ## Methods
 

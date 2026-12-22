@@ -114,7 +114,7 @@ describe('ua-builder new', () => {
     expect(code).toBe(0);
     const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
     expect(m.target).toBe('page');
-    for (const k of ['floating', 'show_with_session', 'fixed_size', 'width', 'height']) expect(m).not.toHaveProperty(k);
+    for (const k of ['floating', 'show_with_session', 'fixed_size', 'keep_aspect_ratio', 'width', 'height']) expect(m).not.toHaveProperty(k);
     expect(() => readManifest(dir)).not.toThrow();
     expect(out).toContain('Add Ons > Apps');
     expect(out).toMatch(/A "page" always goes with the open session/);

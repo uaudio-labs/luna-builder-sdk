@@ -53,6 +53,8 @@ export class Store {
    */
   private readonly kids = new Map<string, Set<string>>();
   private readonly cellKeys = new Map<string, Set<string>>();
+  /** Listeners {@link onForget} registered, by the path they watch. */
+  private readonly forgetListeners = new Map<string, Set<() => void>>();
   private readonly statusUnsub: Unsubscribe;
   private wasDisconnected = false;
   private closed = false;
@@ -144,6 +146,16 @@ export class Store {
    */
   wasRead(nodePath: string): boolean {
     return this.read_.has(nodePath);
+  }
+
+  /**
+   * @internal An object that stays the same while the store keeps `nodePath`'s cells, and is
+   * gone once {@link forget} drops them (a `removed`). A node removed and added again before
+   * anyone looks has a new one, so a holder of the old cells can tell they are dead.
+   * `undefined` while no cell of the node exists.
+   */
+  nodeToken(nodePath: string): object | undefined {
+    return this.cellKeys.get(nodePath);
   }
 
   private async read(path: string, options?: GetOptions): Promise<unknown> {
@@ -259,13 +271,37 @@ export class Store {
   }
 
   /**
+   * @internal Call `listener` when {@link forget} drops `path`, on its own or with an ancestor,
+   * after the drop. An object holding the node's cells is stale from then on: LUNA can remove a
+   * node and add it again under the same name in one batch (a renamed Add On preset, fact 296),
+   * and the new node's values are in new cells.
+   *
+   * @example
+   * const off = store.onForget('/plugins/com.x.a', () => (stale = true));
+   */
+  onForget(path: string, listener: () => void): Unsubscribe {
+    let set = this.forgetListeners.get(path);
+    if (!set) this.forgetListeners.set(path, (set = new Set()));
+    set.add(listener);
+    return () => {
+      const now = this.forgetListeners.get(path);
+      if (!now) return;
+      now.delete(listener);
+      if (now.size === 0) this.forgetListeners.delete(path);
+    };
+  }
+
+  /**
    * Drop a subtree from the mirror (after a `removed`, or when a view is disposed). Costs the
    * size of the subtree, not of the mirror.
    */
   forget(nodePath: string): void {
+    const fire: (() => void)[] = [];
     const stack = [nodePath];
     while (stack.length > 0) {
       const path = stack.pop()!;
+      const listeners = this.forgetListeners.get(path);
+      if (listeners) fire.push(...listeners);
       const below = this.kids.get(path);
       if (below) stack.push(...below);
       this.kids.delete(path);
@@ -283,6 +319,7 @@ export class Store {
       this.read_.delete(path);
     }
     if (nodePath !== '/') this.kids.get(splitPath(nodePath).node)?.delete(nodePath);
+    for (const listener of fire) listener();
   }
 
   /** Record `path` and its ancestors in {@link kids}. */

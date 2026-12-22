@@ -5,6 +5,7 @@ An observable ordered collection with id lookup.
 ## Extended by
 
 - [`Controls`](Controls.md)
+- [`Meters`](Meters.md)
 - [`CompiledClips`](CompiledClips.md)
 - [`Markers`](Markers.md)
 - [`Lyrics`](Lyrics.md)

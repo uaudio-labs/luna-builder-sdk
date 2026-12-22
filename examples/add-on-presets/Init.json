@@ -1,0 +1,1 @@
+{ "name": "Init", "data": { "wave": "sawtooth", "cutoff": 8000, "resonance": 1, "attack": 0.01, "release": 0.3, "gain": 0.5 } }

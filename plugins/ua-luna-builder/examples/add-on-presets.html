@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LUNA · Add On Presets</title>
+<style>
+  :root { color-scheme: dark; font: 14px system-ui; background: #15191e; color: #e4eaf1; }
+  body { max-width: 1040px; margin: 24px auto; padding: 0 24px; }
+  h1 { font-size: 24px; margin: 0 0 6px; } h2 { margin: 0 0 8px; font-size: 15px; }
+  p { color: #acb9c8; line-height: 1.5; margin: 6px 0; }
+  code { color: #f0c674; }
+  button, input, select { font: inherit; padding: 6px 10px; margin: 3px 6px 3px 0; }
+  input, select { background: #0f1216; color: #e4eaf1; border: 1px solid #343d48; border-radius: 6px; }
+  .cols { display: grid; grid-template-columns: 320px 1fr; gap: 16px; margin-top: 14px; }
+  .panel { border: 1px solid #343d48; border-radius: 10px; padding: 12px 14px; }
+  #list { list-style: none; margin: 0; padding: 0; max-height: 460px; overflow: auto; }
+  #list .group { color: #8a97a6; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; margin: 10px 0 2px; }
+  #list .folder { color: #acb9c8; margin: 6px 0 2px; }
+  #list .preset { padding: 4px 8px; border-radius: 6px; cursor: pointer; }
+  #list .preset.nested { padding-left: 22px; }
+  #list .preset:hover { background: #222a33; }
+  #list .preset.current { background: #2c4766; }
+  #list .preset.factory::after { content: " · factory"; color: #8a97a6; font-size: 12px; }
+  .field { display: grid; grid-template-columns: 90px 1fr 70px; align-items: center; gap: 8px; margin: 4px 0; }
+  .field output { text-align: right; font-variant-numeric: tabular-nums; color: #acb9c8; }
+  #current.dirty::after { content: " (modified)"; color: #f0c674; }
+  #log { width: 100%; height: 130px; font: 12px ui-monospace, monospace; background: #0f1216; color: #e4eaf1; border: 1px solid #343d48; border-radius: 8px; padding: 8px; box-sizing: border-box; }
+</style>
+<h1>Add On Presets</h1>
+<p>An Add On's own presets, through <code>luna.presets.addOn(id)</code> (docs/MANIFEST.md,
+"Presets"). The settings below are this page's: LUNA stores them as JSON and never reads them.
+The manifest entry declares them with <code>"presets"</code>, naming the <code>add-on-presets</code>
+folder its factory presets come from (<code>true</code> would give user presets only); factory presets
+can't be changed; your own are files in
+<code>Documents/Universal Audio/Presets/Add Ons/&lt;id&gt;</code>, in folders if you like.</p>
+<p id="status" role="status">Connecting…</p>
+
+<div class="cols">
+  <section class="panel" aria-label="Presets">
+    <h2>Presets</h2>
+    <ul id="list"></ul>
+  </section>
+
+  <section class="panel" aria-label="Settings">
+    <h2>Settings: <span id="current">none loaded</span></h2>
+    <div class="field"><label for="wave">Wave</label>
+      <select id="wave"><option>sine</option><option>triangle</option><option>square</option><option>sawtooth</option></select><output></output></div>
+    <div class="field"><label for="cutoff">Cutoff</label><input id="cutoff" type="range" min="40" max="16000" step="1" value="8000"><output></output></div>
+    <div class="field"><label for="resonance">Resonance</label><input id="resonance" type="range" min="0.1" max="12" step="0.1" value="1"><output></output></div>
+    <div class="field"><label for="attack">Attack</label><input id="attack" type="range" min="0.001" max="2" step="0.001" value="0.01"><output></output></div>
+    <div class="field"><label for="release">Release</label><input id="release" type="range" min="0.01" max="4" step="0.01" value="0.3"><output></output></div>
+    <div class="field"><label for="gain">Gain</label><input id="gain" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></div>
+
+    <h2 style="margin-top:14px">Save</h2>
+    <div>
+      <input id="name" placeholder="Preset name" aria-label="Preset name" size="20">
+      <select id="folder" aria-label="Folder"></select>
+    </div>
+    <div>
+      <button id="save" disabled title="Write the settings into the loaded preset">Save</button>
+      <button id="save-as">Save As New</button>
+      <button id="rename" disabled>Rename</button>
+      <button id="move" disabled>Move to Folder</button>
+      <button id="delete" disabled>Delete</button>
+    </div>
+    <div>
+      <input id="folder-name" placeholder="New folder name" aria-label="New folder name" size="20">
+      <button id="new-folder">New Folder</button>
+      <button id="rename-folder" title="Rename the folder selected above">Rename Folder</button>
+      <button id="delete-folder" title="Delete the folder selected above, with its presets">Delete Folder</button>
+    </div>
+    <h2 style="margin-top:14px">Share</h2>
+    <div>
+      <button id="export">Export My Presets</button>
+      <label>Import <input id="import" type="file" accept=".json,application/json" aria-label="Import presets"></label>
+    </div>
+  </section>
+</div>
+
+<p><textarea id="log" readonly aria-label="Log"></textarea></p>
+
+<script src="../sdk/luna.global.js"></script>
+<script>
+// The manifest id these presets belong to. Inside LUNA it is this page's own Add On; in a
+// browser, `?id=` picks another one LUNA lists.
+const DEFAULT_ID = 'com.uaudio.builder.add-on-presets';
+const ADD_ON_VERSION = '0.1.0';
+const FIELDS = ['wave', 'cutoff', 'resonance', 'attack', 'release', 'gain'];
+
+const $ = (id) => document.getElementById(id);
+const log = (line) => { $('log').value += `${new Date().toLocaleTimeString()} ${line}\n`; $('log').scrollTop = 1e9; };
+let luna;
+let presets;
+let current = null;        // the loaded preset's info: { uid, name, folder, factory }
+let savedJson = '';        // its data as loaded or saved, to show "modified"
+const madeFolders = new Set(); // folders made here that hold no preset yet: the list only shows presets
+
+// ---- The settings: what a preset holds -----------------------------------------------------
+
+function readSettings() {
+  const out = {};
+  for (const key of FIELDS) out[key] = key === 'wave' ? $(key).value : Number($(key).value);
+  return out;
+}
+
+/** Apply a preset's data. Data from another version may lack a key or have extra ones. */
+function applySettings(data) {
+  if (data && typeof data === 'object') {
+    for (const key of FIELDS) if (data[key] !== undefined) $(key).value = String(data[key]);
+  }
+  showValues();
+}
+
+function showValues() {
+  for (const key of FIELDS) $(key).parentElement.querySelector('output').textContent = $(key).value;
+  $('current').classList.toggle('dirty', current !== null && JSON.stringify(readSettings()) !== savedJson);
+}
+for (const key of FIELDS) $(key).addEventListener('input', showValues);
+
+// ---- The list --------------------------------------------------------------------------
+
+function rows() {
+  return presets.list.items.map((p) => ({ uid: p.uid.value, name: p.name.value, folder: p.folder.value ?? '', factory: p.factory.value === true }));
+}
+
+function byFolderThenName(a, b) {
+  return a.folder.localeCompare(b.folder) || a.name.localeCompare(b.name);
+}
+
+function render() {
+  const all = rows();
+  const list = $('list');
+  list.replaceChildren();
+  for (const [title, group] of [['Factory', all.filter((p) => p.factory)], ['Mine', all.filter((p) => !p.factory)]]) {
+    const head = document.createElement('li');
+    head.className = 'group';
+    head.textContent = group.length ? title : `${title} (none)`;
+    list.append(head);
+    let folder = '';
+    for (const p of group.sort(byFolderThenName)) {
+      if (p.folder && p.folder !== folder) {
+        const f = document.createElement('li');
+        f.className = 'folder';
+        f.textContent = `▸ ${p.folder}`;
+        list.append(f);
+      }
+      folder = p.folder;
+      const li = document.createElement('li');
+      li.className = `preset${p.factory ? ' factory' : ''}${p.folder ? ' nested' : ''}${current?.uid === p.uid ? ' current' : ''}`;
+      li.dataset.uid = p.uid;
+      li.textContent = p.name;
+      li.onclick = () => run('load', () => load(p.uid));
+      list.append(li);
+    }
+  }
+  // Folders to save into: the user's own, from their presets and from New Folder.
+  const folders = new Set([...all.filter((p) => !p.factory && p.folder).map((p) => p.folder), ...madeFolders]);
+  const select = $('folder');
+  const chosen = select.value;
+  select.replaceChildren(new Option('(top level)', ''), ...[...folders].sort().map((f) => new Option(f, f)));
+  select.value = folders.has(chosen) ? chosen : '';
+  // A preset that was deleted or replaced elsewhere is no longer current.
+  if (current && !all.some((p) => p.uid === current.uid)) setCurrent(null);
+  else if (current) {
+    const now = all.find((p) => p.uid === current.uid);
+    if (now.name !== current.name || now.folder !== current.folder) setCurrent({ ...current, ...now });
+  }
+}
+
+function setCurrent(info) {
+  current = info;
+  $('current').textContent = info ? `${info.folder ? `${info.folder}/` : ''}${info.name}${info.factory ? ' (factory)' : ''}` : 'none loaded';
+  for (const id of ['save', 'rename', 'move', 'delete']) $(id).disabled = !info || info.factory;
+  if (info) $('name').value = info.name;
+  for (const li of document.querySelectorAll('#list .preset')) li.classList.toggle('current', li.dataset.uid === info?.uid);
+  showValues();
+}
+
+// ---- Actions ----------------------------------------------------------------------------
+
+async function run(what, fn) {
+  try {
+    const said = await fn();
+    log(`${what}: ${said ?? 'ok'}`);
+  } catch (e) {
+    log(`${what}: ${e.code ?? ''} ${e.message}`);
+  }
+}
+
+async function load(uid) {
+  const preset = await presets.loadPreset(uid);
+  applySettings(preset.data);
+  savedJson = JSON.stringify(readSettings());
+  setCurrent(preset);
+  return `${preset.name}${preset.addOnVersion ? `, saved by ${preset.addOnVersion}` : ''}`;
+}
+
+$('save').onclick = () => run('save', async () => {
+  const info = await presets.update(current.uid, readSettings(), { addOnVersion: ADD_ON_VERSION });
+  savedJson = JSON.stringify(readSettings());
+  setCurrent(info);
+  return `${info.name}, version ${info.version}`;
+});
+
+$('save-as').onclick = () => run('save as', async () => {
+  const info = await presets.save($('name').value.trim(), readSettings(), { folder: $('folder').value, addOnVersion: ADD_ON_VERSION });
+  savedJson = JSON.stringify(readSettings());
+  madeFolders.delete(info.folder);
+  setCurrent(info);
+  render();
+  return `${info.folder ? `${info.folder}/` : ''}${info.name}`; // LUNA numbers a name already in the folder: "Warm 1"
+});
+
+$('rename').onclick = () => run('rename', async () => {
+  const info = await presets.rename(current.uid, $('name').value.trim());
+  setCurrent(info);
+  return info.name;
+});
+
+$('move').onclick = () => run('move', async () => {
+  const info = await presets.move(current.uid, $('folder').value);
+  setCurrent(info);
+  render();
+  return info.folder || '(top level)';
+});
+
+$('delete').onclick = () => run('delete', async () => {
+  const name = current.name;
+  await presets.delete(current.uid);
+  setCurrent(null);
+  return name;
+});
+
+$('new-folder').onclick = () => run('new folder', async () => {
+  const parent = $('folder').value;
+  const name = $('folder-name').value.trim();
+  await presets.newFolder(name, parent || undefined);
+  const made = parent ? `${parent}/${name}` : name;
+  madeFolders.add(made);
+  render();
+  $('folder').value = made;
+  return made;
+});
+
+$('rename-folder').onclick = () => run('rename folder', async () => {
+  const folder = $('folder').value;
+  if (!folder) return 'choose a folder first';
+  const name = $('folder-name').value.trim();
+  await presets.renameFolder(folder, name);
+  if (madeFolders.delete(folder)) madeFolders.add(folder.includes('/') ? `${folder.slice(0, folder.lastIndexOf('/'))}/${name}` : name);
+  return `${folder} → ${name}`;
+});
+
+$('delete-folder').onclick = () => run('delete folder', async () => {
+  const folder = $('folder').value;
+  if (!folder) return 'choose a folder first';
+  await presets.deleteFolder(folder);
+  for (const f of [...madeFolders]) if (f === folder || f.startsWith(`${folder}/`)) madeFolders.delete(f);
+  render();
+  return folder;
+});
+
+// Export the user's presets as one file; import puts each one in the chosen folder with a new uid.
+$('export').onclick = () => run('export', async () => {
+  const mine = (await presets.export()).filter((p) => !p.factory);
+  const file = { add_on_id: presets.addOnId, presets: mine.map((p) => ({ name: p.name, folder: p.folder, data: p.data, add_on_version: p.addOnVersion })) };
+  const text = JSON.stringify(file, null, 2);
+  if (typeof URL.createObjectURL === 'function') {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    a.download = 'my-presets.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  return `${mine.length} preset(s), ${text.length} bytes`;
+});
+
+$('import').onchange = (event) => run('import', async () => {
+  const file = event.target.files?.[0];
+  if (!file) return 'no file';
+  const parsed = JSON.parse(await file.text());
+  const list = Array.isArray(parsed?.presets) ? parsed.presets : [];
+  const added = await presets.import(list.map((p) => ({ name: p.name, data: p.data, addOnVersion: p.add_on_version })), { folder: $('folder').value });
+  event.target.value = '';
+  render();
+  return `${added.length} preset(s): ${added.map((p) => p.name).join(', ')}`;
+});
+
+// ---- Start -------------------------------------------------------------------------------
+
+async function start() {
+  try {
+    luna = await Luna.connect();
+    Luna.bindShortcuts(luna); // LUNA's undo, redo, play and record keys
+    const me = await luna.gui.thisInstance().catch(() => undefined);
+    const id = me?.addOnId ?? new URLSearchParams(location.search).get('id') ?? DEFAULT_ID;
+    presets = luna.presets.addOn(id);
+    presets.list.onAnyChange(render);
+    await presets.watch().ready;
+    if (!presets.listed.value) {
+      // A LUNA without Add On presets has no /presets/add_ons at all: the read answers nothing.
+      const folder = await luna.raw.get('/presets/add_ons?children=1&flatvalue=1').catch(() => ({}));
+      $('status').textContent = Object.keys(folder ?? {}).length === 0
+        ? 'This LUNA has no Add On presets: it needs a newer LUNA.'
+        : `LUNA lists no presets for ${id}: its manifest entry needs "presets" (true, or its factory presets folder). Install the examples, or open with ?id=<the id of an installed Add On that declares presets>.`;
+      return;
+    }
+    render();
+    showValues();
+    const factory = rows().filter((p) => p.factory).length;
+    $('status').textContent = `Connected: SDK ${Luna.VERSION}. Presets for ${id}: ${factory} factory, ${rows().length - factory} of yours.`;
+  } catch (e) {
+    $('status').textContent = `${e.code ?? ''} ${e.message}`;
+  }
+}
+
+void start();
+</script>

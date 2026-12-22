@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>LUNA plugins</title>
+<!--
+  The plugin catalog as a table: manufacturer, name, categories and plugin id for every plugin
+  LUNA knows, with a search field that filters as you type. Each word must appear in one of the
+  four columns, so "ua comp" finds UA's compressors. Untick "Installed only" to see catalog
+  entries that are not installed.
+
+  `luna.plugins.watch()` reads the whole catalog and subscribes to it, and `onAnyChange` redraws
+  the table when a plugin is added or removed, or its name or installed state changes.
+  `plugin.manufacturer` is what LUNA's plugins browser shows (UA's own plugins name themselves in
+  the manifest's `author`); categories are the catalog's own words, which LUNA's browser renames
+  in places (`Dynamics` is `Compressors & Limiters` there).
+
+  `npx ua-builder serve` serves the package over HTTP, or open it from file:// in a real
+  browser.
+-->
+<script src="../dist/luna.global.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #17171a; color: #e8e8ec; font: 13px/1.35 -apple-system, system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #2a2a30; flex-wrap: wrap; }
+  header .title { font-weight: 600; }
+  input { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid #3a3a42; background: #26262c; color: inherit; }
+  #search { flex: 1; min-width: 200px; font-size: 15px; padding: 7px 12px; }
+  #count { opacity: .55; }
+  #status { margin-left: auto; opacity: .6; }
+  #status.error { color: #ff8080; opacity: 1; }
+  main { flex: 1; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th { position: sticky; top: 0; background: #1e1e22; text-align: left; font-weight: 600; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; opacity: .9; }
+  th, td { padding: 6px 14px; border-bottom: 1px solid #24242a; vertical-align: top; }
+  td.id { font-family: ui-monospace, Menlo, monospace; font-size: 12px; opacity: .75; user-select: all; }
+  td.categories { opacity: .8; }
+  tr.not-installed td { opacity: .45; }
+  #empty { padding: 20px 14px; opacity: .55; }
+</style>
+<header>
+  <span class="title">LUNA plugins</span>
+  <input id="search" type="search" placeholder="Search manufacturer, name, category or plugin id" autocomplete="off" autofocus>
+  <label><input type="checkbox" id="installed" checked> Installed only</label>
+  <span id="count"></span>
+  <span id="status">connecting…</span>
+</header>
+<main>
+  <table>
+    <thead><tr><th>Manufacturer</th><th>Name</th><th>Category</th><th>Plugin ID</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div id="empty" hidden></div>
+</main>
+<script>
+(async () => {
+  const status = document.getElementById('status');
+  const say = (text, err = false) => { status.textContent = text; status.classList.toggle('error', err); };
+  const searchEl = document.getElementById('search');
+  const installedEl = document.getElementById('installed');
+  const rowsEl = document.getElementById('rows');
+  const countEl = document.getElementById('count');
+  const emptyEl = document.getElementById('empty');
+
+  let luna;
+  try { luna = await Luna.connect(); } catch (e) { say(e.message, true); return; }
+  Luna.bindShortcuts(luna); // LUNA's undo, redo, play and record keys
+  luna.status.onChange(() => {
+    const connected = luna.status.value === 'connected';
+    say(connected ? '' : 'disconnected from LUNA', !connected);
+  });
+
+  say('loading the plugin catalog…');
+  await luna.plugins.watch().ready;
+  say('');
+
+  // One row per plugin, sorted by manufacturer then name, plugins naming no manufacturer last.
+  // `p.manufacturer` is the manifest's manufacturer, else its author, as LUNA's plugins browser
+  // shows it. Categories are the catalog's own words. `text` is what the search matches.
+  let rows = [];
+  function collect() {
+    // A plugin LUNA has just added has no properties until it is read: leave it out until then
+    // rather than show a bare id. onAnyChange runs again when its name arrives.
+    rows = luna.plugins.items.filter((p) => p.name.value !== undefined || p.pluginId.value !== undefined).map((p) => {
+      const row = {
+        manufacturer: p.manufacturer ?? '',
+        name: p.name.value ?? p.id,
+        categories: p.categories.join(', '),
+        pluginId: p.pluginId.value ?? p.id,
+        installed: p.installed.value !== false,
+      };
+      row.text = `${row.manufacturer}\n${row.name}\n${row.categories}\n${row.pluginId}`.toLowerCase();
+      return row;
+    });
+    rows.sort((a, b) => (!a.manufacturer - !b.manufacturer) || a.manufacturer.localeCompare(b.manufacturer) || a.name.localeCompare(b.name));
+    render();
+  }
+
+  function render() {
+    const words = searchEl.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = rows.filter((r) => (!installedEl.checked || r.installed) && words.every((w) => r.text.includes(w)));
+    rowsEl.replaceChildren(...shown.map((r) => {
+      const tr = document.createElement('tr');
+      tr.classList.toggle('not-installed', !r.installed);
+      for (const [cls, text] of [['manufacturer', r.manufacturer], ['name', r.name], ['categories', r.categories], ['id', r.pluginId]]) {
+        tr.append(Object.assign(document.createElement('td'), { className: cls, textContent: text }));
+      }
+      return tr;
+    }));
+    countEl.textContent = shown.length === rows.length ? `${rows.length} plugins` : `${shown.length} of ${rows.length}`;
+    emptyEl.hidden = shown.length > 0;
+    emptyEl.textContent = rows.length === 0 ? 'LUNA reports no plugins.' : 'No plugin matches.';
+  }
+
+  searchEl.addEventListener('input', render);
+  installedEl.addEventListener('change', render);
+  luna.plugins.onAnyChange(collect, { props: ['name', 'installed', 'manifest'] });
+  collect();
+})();
+</script>

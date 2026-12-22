@@ -106,6 +106,18 @@ describe('Luna.Session.exportMain', () => {
     await expect(session.exportMain({ range: { startTick: 0, stopTick: Luna.WHOLE_NOTE } })).rejects.toBeInstanceOf(Luna.Unsupported);
     expect(engine.requests.some((r) => r.path.endsWith('/export_session'))).toBe(false);
   });
+
+  it('refuses on the wasm engine, which has no export_session, before sending anything (fact 285)', async () => {
+    const engine = new Luna.MockEngine();
+    engine.addSession('abc', { tracks: ['Vocal'], name: 'Demo', packageUid: 'pkg_abc' });
+    await engine.settled();
+    const luna = await Luna.connect({ port_: engine.port(), engine: 'wasm' });
+    const session = await luna.session();
+    await session.ready();
+    await expect(session.exportMain()).rejects.toBeInstanceOf(Luna.Unsupported);
+    expect(engine.requests.some((r) => r.path.endsWith('/export_session'))).toBe(false);
+    luna.close();
+  });
 });
 
 describe('Luna.Session.bounceMain', () => {
@@ -121,6 +133,18 @@ describe('Luna.Session.bounceMain', () => {
     const selected = engine.requests.filter((r) => r.verb === 'set' && r.path.endsWith('/selection_start')).map((r) => r.data);
     expect(selected.slice(-2)).toEqual([Luna.WHOLE_NOTE, 5]); // the range, then the user's selection back
     expect(render.name.value).toBe('Intro');
+  });
+
+  it('leaves nothing selected when nothing was, instead of the rendered range', async () => {
+    const { session } = await connected();
+    await session.contexts.load();
+    const ctx = session.context;
+    expect([ctx.selectionStart.value, ctx.selectionStop.value]).toEqual([null, null]);
+    const range = { startTick: Luna.WHOLE_NOTE, stopTick: Luna.WHOLE_NOTE * 2 };
+    for (let i = 0; i < 2; i++) { // the second time, LUNA holds the cleared selection as "null" (fact 246)
+      await session.bounceMain({ outputPath: '/tmp/out/none.wav', range });
+      expect([ctx.selectionStart.value, ctx.selectionStop.value]).toEqual([null, null]);
+    }
   });
 
   it('refuses a relative path', async () => {

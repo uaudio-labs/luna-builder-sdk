@@ -111,6 +111,40 @@ The `/gui` progress suppression handles held, uid (no dashes) to owner (fact 223
 
 ## Methods
 
+### addAddOnPresets()
+
+```ts
+addAddOnPresets(id, options): string[];
+```
+
+Make Add On `id`'s presets available at `/presets/add_ons/<id>` (fact 293), as LUNA does for
+an installed Add On whose manifest entry declares `"presets"`, with its read-only `factory`
+presets (the folder `"presets"` names). Called
+again for the same id, it replaces the factory presets and keeps the user presets, as an
+update of the Add On does. Returns the factory presets' uids.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `id` | `string` |
+| `options` | \{ `factory?`: [`MockFactoryPreset`](../interfaces/MockFactoryPreset.md)[]; `installed?`: `boolean`; `name?`: `string`; \} |
+| `options.factory?` | [`MockFactoryPreset`](../interfaces/MockFactoryPreset.md)[] |
+| `options.installed?` | `boolean` |
+| `options.name?` | `string` |
+
+#### Returns
+
+`string`[]
+
+#### Example
+
+```ts
+engine.addAddOnPresets('com.example.synth', { factory: [{ name: 'Init', data: { cutoff: 1 } }, { name: 'Pad', folder: 'Keys', data: { cutoff: 0.4 } }] });
+```
+
+***
+
 ### addAnalysis()
 
 ```ts
@@ -496,6 +530,45 @@ row's `session_type` (`'default'`, `'standalone'`, ...), `directoryPath` its fol
 
 ***
 
+### addPlaylist()
+
+```ts
+addPlaylist(
+   sessionUid, 
+   trackUid, 
+   version, 
+   options): string;
+```
+
+Add an empty playlist version (a take) to a track, named `V<version>`, with the track's
+stem format unless `stemFormat` says otherwise, and answer its uid (`pl_<track>_<version>`,
+made unique). The track keeps the take it plays, and its next `new_playlists` take counts
+on from the highest version added. For setting up a session with takes without driving
+`new_playlists`, or a take whose stem format differs from its track's.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `sessionUid` | `string` |
+| `trackUid` | `string` |
+| `version` | `number` |
+| `options` | \{ `stemFormat?`: `string`; \} |
+| `options.stemFormat?` | `string` |
+
+#### Returns
+
+`string`
+
+#### Example
+
+```ts
+engine.addSession('abc', { tracks: ['Vocal'] });
+const take = engine.addPlaylist('abc', 'Vocal', 2); // 'pl_Vocal_2'
+```
+
+***
+
 ### addPlugin()
 
 ```ts
@@ -504,19 +577,24 @@ addPlugin(pluginId, options): void;
 
 Add a plugin to the catalog. `effectType` is the manifest's (comma separated, `effect`
 when absent); `formats` the `[input, output]` stem formats it runs in (any when absent);
-`version` its installed version (`1.0.0` when absent).
+`version` its installed version (`1.0.0` when absent). With `author` and no `manufacturer`,
+the manifest carries only `author`, as UA's own plugins do (fact 291). `meters` are listed
+under a slot's `meters` folder while the plugin is loaded there; drive them with
+`engine.setValue('<slot>/meters/<id>', 'level', [x])`.
 
 #### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
 | `pluginId` | `string` |
-| `options` | \{ `categories?`: `string`[]; `effectType?`: `string`; `favorite?`: `boolean`; `formats?`: \[`string`, `string`\][]; `manufacturer?`: `string`; `name?`: `string`; `sdkType?`: `string`; `version?`: `string`; \} |
+| `options` | \{ `author?`: `string`; `categories?`: `string`[]; `effectType?`: `string`; `favorite?`: `boolean`; `formats?`: \[`string`, `string`\][]; `manufacturer?`: `string`; `meters?`: [`MockPluginMeter`](../interfaces/MockPluginMeter.md)[]; `name?`: `string`; `sdkType?`: `string`; `version?`: `string`; \} |
+| `options.author?` | `string` |
 | `options.categories?` | `string`[] |
 | `options.effectType?` | `string` |
 | `options.favorite?` | `boolean` |
 | `options.formats?` | \[`string`, `string`\][] |
 | `options.manufacturer?` | `string` |
+| `options.meters?` | [`MockPluginMeter`](../interfaces/MockPluginMeter.md)[] |
 | `options.name?` | `string` |
 | `options.sdkType?` | `string` |
 | `options.version?` | `string` |
@@ -524,6 +602,12 @@ when absent); `formats` the `[input, output]` stem formats it runs in (any when 
 #### Returns
 
 `void`
+
+#### Example
+
+```ts
+engine.addPlugin('com.example.tuner', { meters: [{ id: 'curnote', name: 'CurNote' }, { id: 'devcents' }] });
+```
 
 ***
 
@@ -1190,7 +1274,9 @@ Open a page of an installed Add On, as LUNA does when it shows one (fact 143): a
 `/gui/add_ons/<id>/instances/<add_on_inst>` with its `target` and size. The target is
 `options.target`, one of the Add On's `targets` (the host the user swapped it to), or else
 the first, its default. Width and height are writable for a `'window'` and clamped to the
-Add On's `min_*`/`max_*`. Returns the id.
+Add On's `min_*`/`max_*`. For an Add On whose `keep_aspect_ratio` is `true`, a write keeps
+the page at the ratio the instance opened at (`options.width`:`options.height`, standing
+in for the manifest's `width`:`height`), the dimension written deciding. Returns the id.
 
 #### Parameters
 
@@ -1785,6 +1871,34 @@ The applied undo entries of a session, oldest first, as uids (not those left to 
 #### Returns
 
 `string`[]
+
+***
+
+### uninstallAddOnPresets()
+
+```ts
+uninstallAddOnPresets(id): void;
+```
+
+Uninstall Add On `id` as far as its presets go (fact 293): its factory presets go, its user
+presets stay, and with none left the id is no longer listed.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `id` | `string` |
+
+#### Returns
+
+`void`
+
+#### Example
+
+```ts
+engine.uninstallAddOnPresets('com.example.synth');
+await engine.settled(); // presets.installed.value is false, or presets.listed.value with no user presets
+```
 
 ***
 

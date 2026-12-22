@@ -12,6 +12,9 @@
  *   uses to reload what it mirrors.
  * - Heartbeat: reads `/status/timeout_ms` and pings `/ping` at half that interval when it is
  *   non-zero, so an idle page is not dropped by the engine (EVIDENCE fact 5).
+ * - Scheme: without `url` or `secure`, an `https:` page tries `wss://` first, since WebKit
+ *   (LUNA's web view) refuses `ws://` there, and falls back to `ws://` once if that first
+ *   attempt fails. Any other page uses `ws://` (fact 297). Reconnects reuse whichever opened.
  */
 import { appendParams, correlationId, decodeMessage, encodeRequest } from './codec';
 import { ConnectionLost, NotRunning, RequestTimeout, UAError } from './errors';
@@ -48,8 +51,13 @@ export interface SocketLike {
 export type SocketConstructor = new (url: string) => SocketLike;
 
 export interface WebSocketPortOptions {
-  /** Full URL. Overrides `host`/`port`. */
+  /** Full URL. Overrides `host`/`port`/`secure`. */
   url?: string;
+  /**
+   * `true` for `wss://`, `false` for `ws://`, either with no fallback. Default: `wss://` on an
+   * `https:` page, falling back to `ws://` once if the first attempt fails; `ws://` elsewhere.
+   */
+  secure?: boolean;
   /** Default `localhost`. */
   host?: string;
   /** Default 4718, LUNA's engine. */
@@ -95,13 +103,21 @@ interface Subscription {
 
 const OPEN = 1;
 
+/** True when this code runs in a page served over `https:`. */
+function pageIsSecure(): boolean {
+  const loc = (globalThis as { location?: { protocol?: unknown } }).location;
+  return loc?.protocol === 'https:';
+}
+
 function unref(timer: ReturnType<typeof setTimeout>): void {
   const t = timer as unknown as { unref?: () => void };
   if (typeof t.unref === 'function') t.unref();
 }
 
 export class WebSocketPort implements Port {
-  readonly url: string;
+  private currentUrl: string;
+  /** `ws://` to try once if the first `wss://` attempt fails (an inferred `secure` only). */
+  private fallbackUrl: string | undefined;
 
   private readonly Socket: SocketConstructor;
   private readonly requestTimeoutMs: number;
@@ -126,7 +142,14 @@ export class WebSocketPort implements Port {
   private heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: WebSocketPortOptions = {}) {
-    this.url = options.url ?? `ws://${options.host ?? 'localhost'}:${options.port ?? DEFAULT_LUNA_PORT}`;
+    if (options.url !== undefined) {
+      this.currentUrl = options.url;
+    } else {
+      const address = `${options.host ?? 'localhost'}:${options.port ?? DEFAULT_LUNA_PORT}`;
+      const secure = options.secure ?? pageIsSecure();
+      this.currentUrl = `${secure ? 'wss' : 'ws'}://${address}`;
+      if (secure && options.secure === undefined) this.fallbackUrl = `ws://${address}`;
+    }
     const Socket = options.WebSocket ?? (globalThis as { WebSocket?: SocketConstructor }).WebSocket;
     if (!Socket) throw new UAError('no_websocket', 'No WebSocket implementation available; pass one in options.WebSocket');
     this.Socket = Socket;
@@ -139,6 +162,17 @@ export class WebSocketPort implements Port {
     this.idKey = options.idKey ?? 'ua_id';
     this.onUnhandled = options.onUnhandled;
     this.log = options.log ?? consoleLog;
+  }
+
+  /**
+   * The URL this port connects to: after a `wss://` → `ws://` fallback, the `ws://` one.
+   *
+   * @example
+   * const port = new WebSocketPort({ secure: true });
+   * port.url; // 'wss://localhost:4718'
+   */
+  get url(): string {
+    return this.currentUrl;
   }
 
   get connected(): boolean {
@@ -155,7 +189,21 @@ export class WebSocketPort implements Port {
     if (this.status === 'connected') return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const socket = new this.Socket(this.url);
+      let socket: SocketLike;
+      try {
+        socket = new this.Socket(this.url);
+      } catch (err) {
+        // A browser may refuse the URL outright, e.g. WebKit and `ws://` from an `https:` page.
+        this.log('warn', `cannot open ${this.url}`, { url: this.url, error: err });
+        if (!this.everConnected && this.fallbackUrl !== undefined) {
+          resolve(this.fallBack());
+          return;
+        }
+        if (!this.everConnected) this.setStatus('disconnected');
+        reject(this.everConnected ? new ConnectionLost() : new NotRunning(this.url));
+        if (this.everConnected) this.scheduleReconnect();
+        return;
+      }
       this.socket = socket;
       this.setStatus('connecting');
       const openTimer = setTimeout(() => {
@@ -181,6 +229,10 @@ export class WebSocketPort implements Port {
         this.failPending();
         if (!settled) {
           settled = true;
+          if (!this.everConnected && this.fallbackUrl !== undefined) {
+            resolve(this.fallBack());
+            return;
+          }
           this.setStatus('disconnected');
           if (!this.everConnected) {
             reject(new NotRunning(this.url));
@@ -195,6 +247,7 @@ export class WebSocketPort implements Port {
         clearTimeout(openTimer);
         settled = true;
         this.everConnected = true;
+        this.fallbackUrl = undefined;
         this.reconnectDelay = this.reconnectMinMs;
         this.setStatus('connected');
         this.resubscribeAll();
@@ -315,6 +368,15 @@ export class WebSocketPort implements Port {
       this.pending.set(id, { verb, path, resolve, reject, timer });
       socket.send(encodeRequest(verb, path, { ...params, [this.idKey]: id }, data));
     });
+  }
+
+  /** The first `wss://` attempt failed: try `ws://` once, still `connecting`. */
+  private fallBack(): Promise<void> {
+    const from = this.currentUrl;
+    this.currentUrl = this.fallbackUrl as string;
+    this.fallbackUrl = undefined;
+    this.log('info', `${from} did not open; trying ${this.currentUrl}`, { from, url: this.currentUrl });
+    return this.open();
   }
 
   private fireAndForget(verb: Verb, path: string, params: Record<string, string>): void {

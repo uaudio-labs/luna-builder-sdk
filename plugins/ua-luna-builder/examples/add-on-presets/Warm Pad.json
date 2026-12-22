@@ -1,0 +1,1 @@
+{ "name": "Warm Pad", "data": { "wave": "triangle", "cutoff": 1800, "resonance": 2, "attack": 0.8, "release": 1.6, "gain": 0.45 } }

@@ -144,6 +144,78 @@ export function withEngineStore(html: string, store: string): string {
   return withMeta(html, 'luna-engine-store', engineStoreMeta(store));
 }
 
+/** The entry of {@link pagePlugins}' lists that stands for the engine's default set. */
+export const DEFAULT_PLUGINS = '@default';
+
+/** One `requires_plugins` requirement, with its `plugin_id` as a list of the non-empty ids. */
+export interface DeclaredPlugin {
+  requirement: ManifestPluginRequirement;
+  ids: string[];
+}
+
+/**
+ * The plug-ins Add On `a` declares: its own `requires_plugins`, else the manifest's top-level one
+ * (an entry's own `[]` declares none and replaces the top-level list). `undefined` when neither
+ * is a list, which is not the same as `[]`: {@link pagePlugins} gives an undeclared Add On the
+ * engine's default set, and a declared `[]` no plug-ins. Shared by {@link pluginCheck} and
+ * {@link pagePlugins}, so the check and the meta read a manifest the same way.
+ */
+export function declaredPlugins(manifest: Record<string, unknown>, a: ManifestEntry): DeclaredPlugin[] | undefined {
+  const list = Object.prototype.hasOwnProperty.call(a, 'requires_plugins') ? a.requires_plugins : manifest['requires_plugins'];
+  if (!Array.isArray(list)) return undefined;
+  return (list as ManifestPluginRequirement[]).map((requirement) => ({
+    requirement,
+    ids: (Array.isArray(requirement.plugin_id) ? requirement.plugin_id : [requirement.plugin_id]).filter((id): id is string => typeof id === 'string' && id !== ''),
+  }));
+}
+
+/**
+ * The plug-ins each manifest page has the engine load ({@link enginePluginsMeta}): every id in
+ * the `requires_plugins` of the Add Ons opening that page (an entry's own list, else the top-level
+ * one), optional ones included, sorted; when the engine lists its plug-ins (`engineIds`), only ids
+ * it has. A declared `[]` makes an empty list, so the engine loads none. A page whose Add Ons
+ * declare nothing is left out, so its engine loads its default set; when only some of them
+ * declare, the list starts with {@link DEFAULT_PLUGINS}, keeping the default set for the others.
+ * Paths are in the site.
+ */
+export function pagePlugins(manifest: Record<string, unknown>, addOns: ManifestEntry[], engineIds: string[] | undefined): Map<string, string[]> {
+  const pages = new Map<string, { ids: Set<string>; declared: boolean; undeclared: boolean }>();
+  for (const a of addOns) {
+    if (!a.html) continue;
+    const page = sitePath(a.html);
+    const seen = pages.get(page) ?? { ids: new Set<string>(), declared: false, undeclared: false };
+    pages.set(page, seen);
+    const declared = declaredPlugins(manifest, a);
+    if (!declared) {
+      seen.undeclared = true;
+      continue;
+    }
+    seen.declared = true;
+    for (const { ids } of declared) {
+      for (const id of ids) if (!engineIds || engineIds.includes(id)) seen.ids.add(id);
+    }
+  }
+  const out = new Map<string, string[]>();
+  for (const [page, { ids, declared, undeclared }] of pages) {
+    if (declared) out.set(page, [...(undeclared ? [DEFAULT_PLUGINS] : []), ...[...ids].sort()]);
+  }
+  return out;
+}
+
+/**
+ * The meta naming the plug-ins a page's engine loads ({@link pagePlugins}), read by
+ * `Luna.connect()` (src/client/detect.ts) and passed to the engine, which then loads exactly
+ * those; without it, the engine loads its default set (SUB-782).
+ */
+export function enginePluginsMeta(ids: string[]): string {
+  return `<meta name="luna-engine-plugins" content="${attr(ids.join(','))}">`;
+}
+
+/** `html` with {@link enginePluginsMeta} first in its `<head>`, unless it already names plug-ins. */
+export function withEnginePlugins(html: string, ids: string[]): string {
+  return withMeta(html, 'luna-engine-plugins', enginePluginsMeta(ids));
+}
+
 /** `html` with {@link DEVTOOLS_OFF_META} first in its `<head>`. */
 export function withDevToolsOff(html: string): string {
   return withMeta(html, 'luna-devtools', DEVTOOLS_OFF_META);
@@ -273,7 +345,7 @@ export async function ejectWasm(args: Args): Promise<number> {
     return 1;
   }
   const dir = resolve(args.positional[0] ?? process.cwd());
-  let { manifest, entries: addOns } = readManifest(dir);
+  const { manifest } = readManifest(dir);
   const out = resolve(flagString(args, 'out') ?? ejectFolderName(manifest['package_name'], dir));
   // Replacing the output deletes it first, so it must not be the Add On or hold it. Inside the
   // Add On is fine: a pack or an eject leaves an eject output out (see isEjectOutput).
@@ -288,7 +360,6 @@ export async function ejectWasm(args: Args): Promise<number> {
   const top = basename(out);
   const site = await prepareSite(dir, top, { command: 'eject', keepMaps: false });
   if (!site) return 1;
-  ({ manifest, addOns } = site);
 
   if (link) {
     let linked: LinkedEngine;
@@ -298,7 +369,7 @@ export async function ejectWasm(args: Args): Promise<number> {
       console.error(`Not ejected: ${errorMessage(err)}.`);
       return 1;
     }
-    if (reportPlugins(manifest, addOns, linked.paths, { command: 'eject', allowMissing }) === undefined) return 1;
+    if (reportPlugins(site, linked.paths, { command: 'eject', allowMissing }) === undefined) return 1;
     return writeEject(out, site, { linked });
   }
 
@@ -320,7 +391,7 @@ export async function ejectWasm(args: Args): Promise<number> {
     console.error(`Not ejected: ${errorMessage(err)}.`);
     return 1;
   }
-  if (reportPlugins(manifest, addOns, paths, { command: 'eject', allowMissing }) === undefined) return 1;
+  if (reportPlugins(site, paths, { command: 'eject', allowMissing }) === undefined) return 1;
   return writeEject(out, site, { carried: resolved, devtools: args.flags['devtools'] === true });
 }
 
@@ -456,7 +527,7 @@ export async function packWeb(args: Args, dir: string, top: string, out: string)
     console.error(`Not packed: ${errorMessage(err)}.`);
     return 1;
   }
-  const plugins = reportPlugins(site.manifest, site.addOns, linked.paths, { command: 'pack', allowMissing: false });
+  const plugins = reportPlugins(site, linked.paths, { command: 'pack', allowMissing: false });
   if (plugins === undefined) return 1;
   const files = siteFiles(site, { linked });
   rmSync(out, { recursive: true, force: true });
@@ -569,10 +640,7 @@ export function pluginCheck(manifest: Record<string, unknown>, addOns: ManifestE
   const unmet = new Map<string, { ids: string[]; optional: boolean; by: string[] }>();
   let declared = false;
   for (const a of addOns) {
-    const list = Object.prototype.hasOwnProperty.call(a, 'requires_plugins') ? a.requires_plugins : manifest['requires_plugins'];
-    if (!Array.isArray(list)) continue;
-    for (const r of list as ManifestPluginRequirement[]) {
-      const ids = (Array.isArray(r.plugin_id) ? r.plugin_id : [r.plugin_id]).filter((id): id is string => typeof id === 'string' && id !== '');
+    for (const { requirement: r, ids } of declaredPlugins(manifest, a) ?? []) {
       if (!ids.length) continue;
       declared = true;
       if (!engineIds || ids.some((id) => engineIds.includes(id))) continue;
@@ -588,17 +656,60 @@ export function pluginCheck(manifest: Record<string, unknown>, addOns: ManifestE
   return { missing: lines(false), optional: lines(true), unchecked: declared && !engineIds, declared };
 }
 
+/** What each page's engine loads on the web ({@link pagePluginLines}). */
+export interface PagePluginReport {
+  /** One line per page: `index.html loads uaudio_luna_channel`. */
+  lines: string[];
+  /** One per page whose Add Ons declare plug-ins but none the engine has, so it loads none. */
+  warnings: string[];
+}
+
 /**
- * Prints what {@link pluginCheck} found for the engine whose files are `paths`, and returns a
- * one-line summary of it, or `undefined` when the command must stop: a required plug-in is
- * missing and `allowMissing` (`eject-wasm --allow-missing-plugins`) is not set.
+ * What each of the site's pages has the wasm engine load ({@link pagePlugins}), in words: the
+ * engine's default set, a list, or no plug-ins. A declared list replaces the default set, so a
+ * page whose Add Ons declare only plug-ins the engine lacks (a third-party one, say) loads none
+ * at all; that gets a warning, since it is rarely meant. A declared `[]` is taken as meant.
  */
-function reportPlugins(manifest: Record<string, unknown>, addOns: ManifestEntry[], paths: string[], { command, allowMissing }: { command: SiteCommand; allowMissing: boolean }): string | undefined {
+export function pagePluginLines(site: Pick<Site, 'manifest' | 'addOns' | 'pages'>, engineIds: string[] | undefined): PagePluginReport {
+  const loads = pagePlugins(site.manifest, site.addOns, engineIds);
+  const asked = pagePlugins(site.manifest, site.addOns, undefined);
+  const lines: string[] = [];
+  const warnings: string[] = [];
+  for (const page of site.pages) {
+    const ids = loads.get(page);
+    const named = (ids ?? []).filter((id) => id !== DEFAULT_PLUGINS);
+    let what: string;
+    if (!ids) what = 'the engine\'s default set (its Add Ons declare no "requires_plugins")';
+    else if (!ids.length) what = 'no plug-ins';
+    else if (ids.includes(DEFAULT_PLUGINS)) what = `the engine's default set${named.length ? ` and ${named.join(', ')}` : ''}`;
+    else what = `only ${named.join(', ')}`;
+    lines.push(`On the web, ${page} loads ${what}`);
+    const wanted = asked.get(page) ?? [];
+    if (ids && !ids.length && wanted.length) {
+      warnings.push(`on the web, ${page} loads no plug-ins: the wasm engine has none of the ones its Add Ons declare (${wanted.join(', ')}), and a declared "requires_plugins" replaces the engine's default set. Add the plug-ins the page inserts, LUNA Channel (uaudio_luna_channel) among them if it uses the console.`);
+    }
+  }
+  return { lines, warnings };
+}
+
+/**
+ * Prints what {@link pluginCheck} found for the engine whose files are `paths`, and what each page
+ * loads on the web ({@link pagePluginLines}), and returns a one-line summary of the check, or
+ * `undefined` when the command must stop: a required plug-in is missing and `allowMissing`
+ * (`eject-wasm --allow-missing-plugins`) is not set.
+ */
+function reportPlugins(site: Site, paths: string[], { command, allowMissing }: { command: SiteCommand; allowMissing: boolean }): string | undefined {
+  const { manifest, addOns } = site;
   const engineIds = enginePluginIds(paths);
   const { missing, optional, unchecked, declared } = pluginCheck(manifest, addOns, engineIds);
   if (unchecked) console.warn('warning: the wasm engine lists no plug-ins, so the Add On\'s "requires_plugins" was not checked against it.');
   for (const line of optional) console.warn(`warning: the wasm engine does not have ${line}; on the web it runs without it.`);
   const optionalNote = optional.length ? `; it lacks ${optional.length} optional one(s)` : '';
+  if (!missing.length || allowMissing) {
+    const { lines, warnings } = pagePluginLines(site, engineIds);
+    for (const line of warnings) console.warn(`warning: ${line}`);
+    for (const line of lines) console.log(line);
+  }
   if (!missing.length) {
     if (!declared) return 'none required';
     if (unchecked) return 'not checked: the wasm engine lists no plug-ins';
@@ -636,7 +747,7 @@ export function sdkBundles(dir: string, pages: string[]): { files: Set<string>; 
 
 /**
  * The site's files as zip entries under `<top>/`: the Add On's entries with each page given its
- * metas (its site's store, {@link engineStoreMeta}, among them), its web session meta ({@link pageWebSessions}) and its icon link ({@link pageIcons}),
+ * metas (its site's store, {@link engineStoreMeta}, and its plug-ins, {@link enginePluginsMeta}, among them), its web session meta ({@link pageWebSessions}) and its icon link ({@link pageIcons}),
  * each vendored SDK bundle ({@link sdkBundles}) replaced by this SDK's and the manifest pinned
  * ({@link pinnedManifest}), then, for a carried engine, the engine and the dev tools if asked.
  * Changes `site.entries` in place.
@@ -656,6 +767,7 @@ export function siteFiles(site: Site, how: EjectEngine): ZipEntry[] {
 
   const sdkBundle = bundlePath();
   const store = siteStore(site.manifest, site.addOns);
+  const plugins = pagePlugins(site.manifest, site.addOns, enginePluginIds(linked ? linked.paths : engineFiles(carried.dir).map((f) => f.path)));
   for (const e of site.entries) {
     const rel = e.name.slice(top.length + 1);
     if (site.pages.includes(rel) && e.data) {
@@ -663,7 +775,10 @@ export function siteFiles(site: Site, how: EjectEngine): ZipEntry[] {
       const icon = site.icons.get(rel);
       const page = icon ? withIconLink(e.data.toString('utf8'), rel, icon) : e.data.toString('utf8');
       const session = site.sessions.get(rel);
-      const html = withEngineUrl(withEngineMeta(withEngineStore(session ? withWebSession(page, session) : page, store)), rel, linked?.path);
+      const ids = plugins.get(rel);
+      const withSession = session ? withWebSession(page, session) : page;
+      const withPlugins = ids ? withEnginePlugins(withSession, ids) : withSession;
+      const html = withEngineUrl(withEngineMeta(withEngineStore(withPlugins, store)), rel, linked?.path);
       e.data = Buffer.from(toolsPath ? html : withDevToolsOff(html), 'utf8');
     }
     // A vendored SDK the pages load is replaced by this one, which has the wasm engine support.

@@ -187,7 +187,7 @@ export abstract class Channel extends Node {
 
   /**
    * Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
-   * once the plugin has loaded (see {@link Effect.setPlugin} for `wait`, `timeoutMs` and the
+   * once the plugin has loaded and its parameters are published (see {@link Effect.setPlugin} for `wait`, `timeoutMs` and the
    * preset options). `undefined` when there is no empty slot or no slot of that name.
    *
    * Inside a batch {@link Session.transaction} it resolves on LUNA's reply without waiting,

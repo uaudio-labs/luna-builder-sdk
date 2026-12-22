@@ -40,7 +40,8 @@ export type { ZipSessionOptions, SessionZip, WasmDownload } from './engine/sessi
 export { EngineOutput, devToolsRequested, DEVTOOLS_FILE } from './client/devtools';
 /** @hidden */
 export type { EngineOutputLine, DevToolsHost } from './client/devtools';
-export type { MockNodeSpec, CommandHandler, MockMidiRow, MockMidiSent, MockEngineOptions, MockJobPlan } from './wire/mock-port';
+export type { MockNodeSpec, MockPluginMeter, CommandHandler, MockMidiRow, MockMidiSent, MockEngineOptions, MockJobPlan } from './wire/mock-port';
+export type { MockFactoryPreset } from './wire/mock-add-on-presets';
 export { expandMulti } from './wire/multi';
 export { encodeRequest, decodeMessage, encodePayload, float, FloatLiteral } from './wire/codec';
 

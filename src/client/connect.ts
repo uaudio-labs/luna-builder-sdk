@@ -7,7 +7,8 @@
  *    else by a page-defined `globalThis.LunaMockSetup`, else with {@link MockEngine.demo}.
  * 3. `url` / `host` / `port` — explicit WebSocket target.
  * 4. `?host=` / `?port=` on the page URL — set by LUNA when it opens an Add On.
- * 5. `ws://localhost:4718` — LUNA's engine on this machine.
+ * 5. `ws://localhost:4718` — LUNA's engine on this machine. On an `https:` page, `wss://` first,
+ *    then `ws://` if that does not open (see `secure`).
  *
  * @example
  * const luna = await Luna.connect();                    // inside LUNA, or LUNA on localhost
@@ -31,6 +32,14 @@ export interface ConnectOptions {
   url?: string;
   host?: string;
   port?: number;
+  /**
+   * `true` for `wss://`, `false` for `ws://`, either with no fallback. Default: on an `https:`
+   * page `wss://`, then `ws://` once if that does not open; elsewhere `ws://`. Ignored with `url`.
+   *
+   * @example
+   * const luna = await Luna.connect({ secure: true }); // wss://localhost:4718 only
+   */
+  secure?: boolean;
   /** Per-request timeout. Default 10 000 ms. */
   requestTimeoutMs?: number;
   /** Injected WebSocket implementation (tests, Node). */
@@ -113,6 +122,7 @@ async function open(options: ConnectOptions): Promise<Client> {
     if (options.engineUrl !== undefined) boot.engineUrl = options.engineUrl;
     else if (fromLocation.engineUrl !== undefined) boot.engineUrl = fromLocation.engineUrl;
     if (boot.store === undefined && fromLocation.engineStore !== undefined) boot.store = fromLocation.engineStore;
+    if (boot.plugins === undefined && fromLocation.enginePlugins !== undefined) boot.plugins = fromLocation.enginePlugins;
     const engine = await bootWasmEngine(boot);
     const port = new WasmPort(engine, options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {});
     if (tools && options.devToolsButton !== false) addDevToolsButton(engine);
@@ -124,6 +134,7 @@ async function open(options: ConnectOptions): Promise<Client> {
   const wsOptions: ConstructorParameters<typeof WebSocketPort>[0] = { port };
   if (options.url !== undefined) wsOptions.url = options.url;
   if (host !== undefined) wsOptions.host = host;
+  if (options.secure !== undefined) wsOptions.secure = options.secure;
   if (options.requestTimeoutMs !== undefined) wsOptions.requestTimeoutMs = options.requestTimeoutMs;
   if (options.WebSocket !== undefined) wsOptions.WebSocket = options.WebSocket;
   if (options.log !== undefined) wsOptions.log = options.log;

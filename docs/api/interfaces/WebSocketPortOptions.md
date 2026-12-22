@@ -14,5 +14,6 @@
 | <a id="reconnectmaxms"></a> `reconnectMaxMs?` | `number` | - |
 | <a id="reconnectminms"></a> `reconnectMinMs?` | `number` | Backoff bounds. Defaults 250 ms and 10 000 ms. |
 | <a id="requesttimeoutms"></a> `requestTimeoutMs?` | `number` | Per-request timeout. Default 10 000 ms. |
-| <a id="url"></a> `url?` | `string` | Full URL. Overrides `host`/`port`. |
+| <a id="secure"></a> `secure?` | `boolean` | `true` for `wss://`, `false` for `ws://`, either with no fallback. Default: `wss://` on an `https:` page, falling back to `ws://` once if the first attempt fails; `ws://` elsewhere. |
+| <a id="url"></a> `url?` | `string` | Full URL. Overrides `host`/`port`/`secure`. |
 | <a id="websocket"></a> `WebSocket?` | [`SocketConstructor`](../type-aliases/SocketConstructor.md) | Injected WebSocket implementation (tests). Default `globalThis.WebSocket`. |

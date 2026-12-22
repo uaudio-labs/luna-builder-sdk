@@ -185,6 +185,16 @@
             "height": 820
         },
         {
+            "id": "com.uaudio.builder.plugins",
+            "title": "Plugins (Builder)",
+            "categories": ["Utility"],
+            "version": "0.1.0",
+            "html": "plugins.html",
+            "local_content_offset": "..",
+            "width": 1000,
+            "height": 760
+        },
+        {
             "id": "com.uaudio.builder.presets",
             "title": "Presets (Builder)",
             "categories": ["Mixing & Mastering"],
@@ -193,6 +203,17 @@
             "local_content_offset": "..",
             "width": 1000,
             "height": 760
+        },
+        {
+            "id": "com.uaudio.builder.add-on-presets",
+            "title": "Add On Presets (Builder)",
+            "categories": ["Utility"],
+            "version": "0.1.0",
+            "html": "add-on-presets.html",
+            "local_content_offset": "..",
+            "presets": "add-on-presets",
+            "width": 1040,
+            "height": 820
         },
         {
             "id": "com.uaudio.builder.ruler",

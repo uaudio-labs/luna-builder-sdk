@@ -7,10 +7,14 @@
  * `ua-builder serve`, a LUNA too old to have the store) they live in page memory and are gone
  * on reload; {@link Secrets.storage} says which, and the first write warns on the console.
  */
-import { RequestTimeout, UAError } from '../wire/errors';
+import { RequestTimeout, UAError, Unsupported } from '../wire/errors';
+import { isRemoteDevice } from './detect';
 
-/** Where {@link Secrets} keeps values: the OS credential store, or page memory. */
-export type SecretStorage = 'keychain' | 'memory';
+/**
+ * Where {@link Secrets} keeps values: the OS credential store, page memory, or nowhere
+ * (`'none'`, on a page LUNA opened on another device, where every call rejects).
+ */
+export type SecretStorage = 'keychain' | 'memory' | 'none';
 
 /** Longest secret name, in characters. */
 export const MAX_SECRET_NAME_LENGTH = 128;
@@ -68,12 +72,14 @@ let warned = false;
 export class Secrets {
   /**
    * `'keychain'` inside a LUNA that stores secrets; `'memory'` elsewhere, where values last
-   * only until the page reloads. Tell the user when it is `'memory'`.
+   * only until the page reloads. Tell the user when it is `'memory'`. `'none'` on a page
+   * LUNA opened on another device, where get, set and delete reject with `Luna.Unsupported`.
    *
    * @example
    * if (luna.secrets.storage === 'memory') banner.textContent = 'Keys are kept until you close this page.';
    */
   get storage(): SecretStorage {
+    if (isRemoteDevice()) return 'none';
     return bridge() ? 'keychain' : 'memory';
   }
 
@@ -85,6 +91,7 @@ export class Secrets {
    */
   get(name: string): Promise<string | null> {
     checkName(name);
+    if (isRemoteDevice()) return Promise.reject(onDevice('get'));
     if (!bridge()) return Promise.resolve(memory.get(name) ?? null);
     return request({ op: 'get', name });
   }
@@ -97,6 +104,7 @@ export class Secrets {
    */
   async set(name: string, value: string): Promise<void> {
     checkName(name);
+    if (isRemoteDevice()) throw onDevice('set');
     if (typeof value !== 'string') throw new UAError('invalid_request', 'luna.secrets.set(): value must be a string');
     if (new TextEncoder().encode(value).length > MAX_SECRET_BYTES) {
       throw new UAError('too_large', `luna.secrets.set(): value is over ${MAX_SECRET_BYTES} bytes`);
@@ -117,6 +125,7 @@ export class Secrets {
    */
   async delete(name: string): Promise<void> {
     checkName(name);
+    if (isRemoteDevice()) throw onDevice('delete');
     if (!bridge()) {
       memory.delete(name);
       return;
@@ -128,6 +137,14 @@ export class Secrets {
 function bridge(): ((request: SecretsRequest) => void) | undefined {
   const send = (globalThis as BridgeGlobals).lunaAPI?.secretsRequest;
   return typeof send === 'function' ? send : undefined;
+}
+
+/**
+ * A page on another device has no credential store, and page memory would let an Add On
+ * believe a secret was kept: refuse instead.
+ */
+function onDevice(op: string): Unsupported {
+  return new Unsupported(`luna.secrets.${op}: secrets are kept only inside LUNA, not on another device`);
 }
 
 function checkName(name: string): void {

@@ -134,6 +134,31 @@ about its plug-ins, and the eject warns that it did not check. An Add On that de
 `requires_plugins` is not checked, and its code is not scanned for plug-in ids: authors are
 asked to declare them (docs/MANIFEST.md), which also has LUNA name a missing one.
 
+**Which plug-ins the engine loads** (SUB-782). Every plug-in the engine loads costs memory in
+each of its threads, so a page chooses them. Told nothing, the engine loads its default set, which
+leaves out some of the plug-ins it carries (the UAD Explore FREE set); told a list, it loads exactly
+that list. `eject-wasm` gives each page `<meta name="luna-engine-plugins" content="a,b">` from the
+`requires_plugins` of the Add Ons opening it, optional ones included, kept to the ones the engine
+has (`pagePlugins()`). An Add On that declares nothing gets no meta, so the default set; a
+declared `[]` gets an empty meta, so no plug-ins at all. On a page shared by Add Ons of both kinds
+the list starts with `@default`, which the engine reads as its default set. `Luna.connect()` reads
+the meta (`?engine_plugins=a,b` wins, for a page served without it, such as `serve`'s engine
+mount) and the loader passes it to the engine as `UAPlugins` (the `plugins` boot option). A
+plug-in not loaded is missing for the page's lifetime, as if the engine lacked it. With none
+loaded, deviced still creates sessions and tracks: it adds no plug-in by itself unless the scan
+found it. How the engine does it: `docs/wasm/plugin-builds.md`, "Loaded on request", in hbsystem.
+`pluginCheck()` and `pagePlugins()` read a manifest the same way, through `declaredPlugins()`.
+The eject and `pack --web` print what each page loads (`pagePluginLines()`), and warn when a
+declared list leaves a page with none: an Add On declaring only plug-ins the engine lacks (a
+third-party one) ejects `content=""`.
+
+`docs/MANIFEST.md` ("Required plugins") does not say any of this yet, because it ships and wasm
+does not. When wasm ships, add this there: *On the web, `requires_plugins` is also the exact list
+of plug-ins the page's engine loads, optional ones included, and it replaces the engine's default
+set. List every plug-in the page inserts, LUNA Channel (`uaudio_luna_channel`) among them if the
+page uses the console: an Add On that declares only PolyMAX gets PolyMAX and nothing else.
+`"requires_plugins": []` loads no plug-ins. An Add On that leaves it out gets the default set.*
+
 **A session on the web** (SUB-762, a prototype for the team to discuss). The wasm engine boots
 with no session (fact 36), so an Add On that needs one waits on the web for a session nobody can
 open. An Add On opts in with `"web_session"` (an entry's own, else the top-level one):
@@ -463,7 +488,7 @@ pac target. Commit with the rest of `sdk-luna` after `npm run check` passes.
 
 `dist/` and `plugins/` are git-ignored; `npm ci` regenerates them through the `prepare`
 script. Two tree targets consume this folder: `sdk/luna/builder/installer` (`npm ci` +
-`npm pack` of it, zipped with setup scripts) and `add-ons/studiolo`
+`npm pack` of it, zipped with setup scripts) and `add-ons/luna/studiolo`
 (npm-installs it, so run `npm ci` here first after a pull).
 
 ## Source layout

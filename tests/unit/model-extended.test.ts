@@ -89,6 +89,21 @@ describe('Luna.Effect.setPlugin outcomes (fact 265)', () => {
 });
 
 describe('Luna.Effect and Luna.Plugins', () => {
+  it("names the maker from the manifest's author when it has no manufacturer, as LUNA does (fact 291)", async () => {
+    const { engine, luna } = await connected();
+    engine.addPlugin('uaudio_paradise_guitar_studio', { name: 'Paradise Guitar Studio', author: 'Universal Audio' });
+    engine.addPlugin('example_gain', { name: 'Example Gain', author: '' });
+    await engine.settled();
+    await luna.plugins.load();
+    const paradise = luna.plugins.byId('uaudio_paradise_guitar_studio')!;
+    expect(paradise.manufacturer).toBe('Universal Audio');
+    expect(paradise.manifest.value?.manufacturer).toBeUndefined();
+    expect(luna.plugins.find('universal').map((p) => p.id)).toContain('uaudio_paradise_guitar_studio');
+    expect((await luna.plugins.query({ search: 'paradise' }))[0]?.manufacturer).toBe('Universal Audio');
+    expect(luna.plugins.byId('example_gain')!.manufacturer).toBe('');
+    expect(luna.plugins.byId('com.uaudio.uadx.1176')!.manufacturer).toBe('Universal Audio'); // manufacturer wins
+  });
+
   it('lists slots, loads and clears a plugin through set_inserts', async () => {
     const { engine, luna, session } = await connected();
     const track = session.tracks.byId('Vocal')!;
@@ -963,6 +978,7 @@ describe('Luna.Markers, Luna.Context, Luna.Automation, MIDI, Luna.Gui, Luna.Jobs
     expect(luna.gui.addOns.items[0]!.floating.value).toBe(true);
     expect(luna.gui.addOns.items[0]!.showWithSession.value).toBe(false);
     expect(luna.gui.addOns.items[0]!.fixedSize.value).toBe(false);
+    expect(luna.gui.addOns.items[0]!.keepAspectRatio.value).toBe(false);
     expect(luna.gui.addOns.items[0]!.runHidden.value).toBe(false);
     expect(luna.gui.addOns.items[0]!.unloadOnClose.value).toBe(true); // LUNA's default without run_hidden
     expect(luna.gui.addOns.items[0]!.manufacturer.value).toBe('Example Co');
@@ -1112,6 +1128,36 @@ describe('Luna.Markers, Luna.Context, Luna.Automation, MIDI, Luna.Gui, Luna.Jobs
     await engine.settled();
     await luna.settled();
     expect(me.height.value).toBe(480);
+  });
+
+  it('keeps a keep_aspect_ratio window at its ratio, the size given deciding and the width given both (SUB-522)', async () => {
+    const { engine, luna } = await connected();
+    const addOnPath = '/gui/add_ons/com.example.demo';
+    engine.setValue(addOnPath, 'keep_aspect_ratio', true);
+    engine.setValue(addOnPath, 'max_width', 800);
+    const inst = engine.openAddOnInstance('com.example.demo', { instanceId: 'inst-r', width: 400, height: 300 });
+    await engine.settled();
+    await luna.gui.addOns.load();
+    expect(luna.gui.addOns.byId('com.example.demo')!.keepAspectRatio.value).toBe(true);
+
+    const me = (await luna.gui.thisInstance(inst))!;
+    await me.resize(600);
+    expect([me.width.value, me.height.value]).toEqual([600, 450]);
+    await me.resize(undefined, 240);
+    expect([me.width.value, me.height.value]).toEqual([320, 240]);
+    await me.resize(700, 100);       // both: the width decides
+    expect([me.width.value, me.height.value]).toEqual([700, 525]);
+    await me.resize(1000);           // max_width, the height following
+    expect([me.width.value, me.height.value]).toEqual([800, 600]);
+    await me.resize(undefined, 900); // its width would pass max_width: the height follows it back
+    expect([me.width.value, me.height.value]).toEqual([800, 600]);
+    await me.resize(400);
+    expect([me.width.value, me.height.value]).toEqual([400, 300]);
+
+    // Without it, each dimension is its own again.
+    engine.setValue(addOnPath, 'keep_aspect_ratio', false);
+    await me.resize(500);
+    expect([me.width.value, me.height.value]).toEqual([500, 300]);
   });
 
   it('refuses to resize an Add On page that is not a window (fact 143)', async () => {

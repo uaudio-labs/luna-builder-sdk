@@ -20,6 +20,14 @@ import { forgetOnFailure } from './once';
 
 export class Collection<T extends Node> implements List<T> {
   private members = new Map<string, T>();
+  /**
+   * Members whose node the store has dropped since they were made (a remove and an add of the
+   * same name in one batch: fact 296), to be made again on the new cells. And the forget
+   * watch of each member.
+   */
+  private readonly stale = new Set<string>();
+  private readonly forgetWatches = new Map<string, Unsubscribe>();
+  private selfForgetUnsub: Unsubscribe | undefined;
   /** Members handed out by {@link member} before the engine listed them, by name. */
   private early = new Map<string, T>();
   private ordered: readonly T[] = [];
@@ -34,6 +42,13 @@ export class Collection<T extends Node> implements List<T> {
   private disposed = false;
   /** The members listeners were last told about. */
   private announced: readonly T[] = [];
+  /** Each member's node token from the store when it was made, to spot one whose cells were dropped. */
+  private readonly tokens = new WeakMap<T, object>();
+  /**
+   * A member `items` listed has gone. Listeners hear of it even when they were never told of
+   * that member (one still held for its first read): a reader of `items` may have shown it.
+   */
+  private removedSinceAnnounce = false;
 
   /** @internal */
   constructor(
@@ -45,8 +60,23 @@ export class Collection<T extends Node> implements List<T> {
   ) {
     this.sync();
     this.announced = this.ordered;
-    // Follow the child list from the start, not only while someone listens, so a member the
-    // engine removed is disposed when it goes rather than on the next read.
+    this.followNames();
+    // When the store drops this folder (LUNA removed a node above it), its child list is a new
+    // cell from then on: follow that one, and let the members go.
+    this.selfForgetUnsub = this.client.store.onForget(this.path, () => {
+      if (this.disposed) return;
+      this.followNames();
+      this.sync();
+      this.announce();
+    });
+  }
+
+  /**
+   * Follow the child list from the start, not only while someone listens, so a member the
+   * engine removed is disposed when it goes rather than on the next read.
+   */
+  private followNames(): void {
+    this.namesUnsub?.();
     this.namesUnsub = this.client.store.children(this.path).onChange(() => {
       this.sync();
       // An add still being fetched is announced when it lands, not now while it is empty.
@@ -79,9 +109,25 @@ export class Collection<T extends Node> implements List<T> {
     this.ensureSynced();
     const existing = this.members.get(id) ?? this.early.get(id);
     if (existing) return existing;
-    const made = this.create(`${this.path}/${id}`, id);
+    const made = this.make(id);
     this.early.set(id, made);
     return made;
+  }
+
+  /**
+   * @internal Dispose and drop a handle {@link member} gave out for `id` that the engine has
+   * not listed, such as a track made in a batch transaction that was aborted, which LUNA will
+   * never list. A listed member is left alone.
+   */
+  discard(id: string): void {
+    this.ensureSynced();
+    const handle = this.early.get(id);
+    if (!handle) return;
+    this.early.delete(id);
+    this.forgetWatches.get(id)?.();
+    this.forgetWatches.delete(id);
+    handle.dispose();
+    this.stale.delete(id);
   }
 
   /**
@@ -223,6 +269,11 @@ export class Collection<T extends Node> implements List<T> {
     this.pending.clear();
     this.namesUnsub?.();
     this.namesUnsub = undefined;
+    this.selfForgetUnsub?.();
+    this.selfForgetUnsub = undefined;
+    for (const off of this.forgetWatches.values()) off();
+    this.forgetWatches.clear();
+    this.stale.clear();
     this.listeners.clear();
     for (const m of this.members.values()) m.dispose();
     for (const m of this.early.values()) m.dispose();
@@ -242,16 +293,41 @@ export class Collection<T extends Node> implements List<T> {
     this.syncedVersion = cell.version;
     const names = cell.value ?? [];
     const next = new Map<string, T>();
+    const replaced = new Set<T>();
     for (const name of names) {
-      const existing = this.members.get(name) ?? this.early.get(name);
+      let existing = this.members.get(name) ?? this.early.get(name);
       this.early.delete(name);
-      next.set(name, existing ?? this.create(`${this.path}/${name}`, name));
-    }
-    for (const [name, member] of this.members) {
-      if (!next.has(name)) {
-        member.dispose();
+      // Removed and added again since it was made (a rename that LUNA sends as a remove and an
+      // add of the same name, fact 296, or a plugin's meter of the same id after a swap, fact
+      // 289): its cells were dropped, so make a fresh instance on the new ones. Dispose the old
+      // one first, and only then forget that it was stale: a release that forgets its own path
+      // (a Session's) marks it again. Then it is read again.
+      if (existing && (this.stale.has(name) || (this.renewsMembers && this.isStale(existing)))) {
+        replaced.add(existing);
+        this.removedSinceAnnounce = true;
+        existing.dispose();
+        this.stale.delete(name);
         this.fetched.delete(`${this.path}/${name}`);
         this.pending.delete(name);
+        existing = undefined;
+      }
+      next.set(name, existing ?? this.make(name));
+    }
+    for (const [name, member] of this.members) {
+      if (replaced.has(member)) continue;
+      if (!next.has(name)) {
+        this.removedSinceAnnounce = true;
+        this.forgetWatches.get(name)?.();
+        this.forgetWatches.delete(name);
+        this.stale.delete(name);
+        member.dispose();
+        const path = `${this.path}/${name}`;
+        this.fetched.delete(path);
+        this.pending.delete(name);
+        // A read that no longer lists a node (a removal this page was not subscribed to) leaves
+        // its cells in the store; a node added later at the same path must be read again, not
+        // shown with the old values.
+        if (this.renewsMembers) this.client.store.forget(path);
       }
     }
     // A child announced by an `added` push carries no properties on native LUNA (fact 7),
@@ -261,9 +337,9 @@ export class Collection<T extends Node> implements List<T> {
     // or the wasm engine's add, fact 13) is not read again: a second read of every member of a
     // big folder is wasted, and one slow member held `settled()` (fact 244).
     if (this.loading) {
-      for (const [name] of next) {
+      for (const [name, member] of next) {
         const path = `${this.path}/${name}`;
-        if (this.members.has(name) || this.fetched.has(path)) continue;
+        if (this.members.get(name) === member || this.fetched.has(path)) continue;
         this.fetched.add(path);
         // Read by the folder read already: nothing to fetch, and nothing to hold.
         if (this.client.store.wasRead(path)) continue;
@@ -283,6 +359,36 @@ export class Collection<T extends Node> implements List<T> {
     this.ordered = names.map((n) => next.get(n)!);
   }
 
+  /**
+   * @internal Whether the members follow their nodes' identity in the store: a member whose node
+   * the engine removed and added again within one flush is made again, and one that drops off the
+   * list has what the store held for it forgotten. Off here; {@link Meters} turns it on, as a
+   * plugin's meter ids come back after a swap (fact 289).
+   */
+  protected get renewsMembers(): boolean {
+    return false;
+  }
+
+  /**
+   * Make the member for `name`: watch for the store dropping its node (see {@link stale}), and
+   * note its node's store token (see {@link isStale}).
+   */
+  private make(name: string): T {
+    const path = `${this.path}/${name}`;
+    this.forgetWatches.get(name)?.();
+    this.forgetWatches.set(name, this.client.store.onForget(path, () => this.stale.add(name)));
+    const made = this.create(path, name);
+    const token = this.renewsMembers ? this.client.store.nodeToken(made.path) : undefined;
+    if (token) this.tokens.set(made, token);
+    return made;
+  }
+
+  /** True once the store dropped the cells `member` was made with. */
+  private isStale(member: T): boolean {
+    const token = this.tokens.get(member);
+    return token !== undefined && this.client.store.nodeToken(member.path) !== token;
+  }
+
   /** A held member's first read landed (or failed): tell listeners. */
   private arrived(name: string, read: Promise<void>): void {
     if (this.disposed || this.pending.get(name) !== read) return;
@@ -293,7 +399,9 @@ export class Collection<T extends Node> implements List<T> {
   /** Notify if the members a listener can see differ from those it was last told about. */
   private announce(): void {
     const now = this.pending.size ? this.ordered.filter((m) => !this.pending.has(nameOf(m))) : this.ordered;
-    if (sameMembers(this.announced, now)) return;
+    const removed = this.removedSinceAnnounce;
+    this.removedSinceAnnounce = false;
+    if (!removed && sameMembers(this.announced, now)) return;
     this.announced = now;
     for (const l of [...this.listeners]) l();
   }

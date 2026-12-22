@@ -161,7 +161,7 @@ through the scaffold and the `test-add-on` / `verify-add-on` skills.
 |---|---|---|
 | SDK source (source of truth) | `packages/sdk/luna/builder/sdk` (repo `sdk-luna`; moved from GitHub `uaudio-labs/luna-builder-sdk` 2026-10-09) | Edited by hand. No pac target since 2026-09-28 |
 | Installer | `packages/sdk/luna/builder/installer` (repo `sdk-luna`, pac target) | `npm ci` + `npm pack` of `../sdk`, zipped with setup scripts |
-| Example Add On: StudioLo | `packages/add-ons/studiolo` (pac target `add-ons/studiolo`, `add-ons` repo) | npm-installs the SDK from `../../../sdk/luna/builder/sdk`; vitest, then `ua-builder pack` |
+| Example Add On: StudioLo | `packages/add-ons/luna/studiolo` (pac target `add-ons/luna/studiolo`, `add-ons` repo) | npm-installs the SDK from `../../../../sdk/luna/builder/sdk`; vitest, then `ua-builder pack` |
 | Legacy LUNA SDK | `packages/sdk/luna/LUNA SDK` (`UANet` global) | Ideas only (reconnect, manifest spec); not a dependency |
 | LUNA GUI client lib | `packages/hbgui/next_gen/shared/uanet-clients` | Source of the ported domain objects; kept, no forced migration |
 | Native engine | `deviced` in `hbsystem`, inside LUNA.app | The thing `WebSocketPort` talks to |

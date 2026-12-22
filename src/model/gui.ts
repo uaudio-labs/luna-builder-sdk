@@ -6,6 +6,11 @@
  * {@link Gui.available} rather than inferring it from `Luna.isEmbeddedInLuna()`; without it
  * every command rejects with `Luna.Unsupported`.
  *
+ * On a page LUNA opened on another device (`Luna.addOnTarget()` is `'remote'`), the file,
+ * folder and save dialogs, {@link Gui.addBlessedFolder} and {@link Gui.serveMediaFile} reject
+ * with `Luna.Unsupported` without asking LUNA: they would open on the computer, or give a URL
+ * that loads only inside LUNA. {@link Gui.listFiles} still lists the blessed folders.
+ *
  * @example
  * if (await luna.gui.available()) await luna.gui.setPage('mixer');
  * await luna.gui.setPage('mixer');
@@ -20,6 +25,7 @@ import type { PluginRequirement } from './plugins';
 import { derived, type Prop, type WritableProp } from '../store/prop';
 import { RequestTimeout, UAError, Unsupported } from '../wire/errors';
 import { serveWasmMediaFile } from '../engine/media-file';
+import { isRemoteDevice } from '../client/detect';
 import { Collection } from './collection';
 import { Node } from './node';
 import { settle } from './settle';
@@ -87,6 +93,13 @@ export class AddOn extends Node {
    * `undefined` on a LUNA older than the property.
    */
   readonly fixedSize: Prop<boolean>;
+  /**
+   * The manifest's `keep_aspect_ratio` as LUNA applies it (fact 292): `true` when every resize of the
+   * window keeps the page at the manifest's `width`:`height`, `false` otherwise (and for a
+   * `fixed_size` window, which cannot be resized). Meaningful for `'window'` only. `undefined`
+   * on a LUNA older than the property, which ignores the field and resizes freely.
+   */
+  readonly keepAspectRatio: Prop<boolean>;
   /**
    * The manifest's `run_hidden`: `false` unless it says `true`. With `true` LUNA keeps the page
    * running at full speed while it is hidden. `undefined` on a LUNA older than the property.
@@ -198,6 +211,7 @@ export class AddOn extends Node {
     this.floating = this.prop<boolean>('floating');
     this.showWithSession = this.prop<boolean>('show_with_session');
     this.fixedSize = this.prop<boolean>('fixed_size');
+    this.keepAspectRatio = this.prop<boolean>('keep_aspect_ratio');
     this.runHidden = this.prop<boolean>('run_hidden');
     this.unloadOnClose = this.prop<boolean>('unload_on_close');
     this.manufacturer = this.prop<string>('manufacturer');
@@ -338,7 +352,9 @@ export class AddOnInstance extends Node {
 
   /**
    * Ask LUNA to resize a `'window'` instance's window to this page size, in points. A size left
-   * out keeps the current one. LUNA clamps it to the manifest's `min_*`/`max_*`, leaves full
+   * out keeps the current one, except for a `keep_aspect_ratio` window ({@link AddOn.keepAspectRatio}),
+   * where LUNA sets the other from the one given to keep the ratio; given both, the width
+   * decides. LUNA clamps it to the manifest's `min_*`/`max_*`, leaves full
    * screen first, keeps the window's top-left corner, and saves it as it would a user resize
    * (with the session, for a `show_with_session` window). Resolves once the size LUNA applied is
    * in {@link width} and {@link height}. Rejects with `uasrv.read_only` for another
@@ -349,8 +365,10 @@ export class AddOnInstance extends Node {
    * await me.resize(undefined, 600); // height only
    */
   async resize(width?: number, height?: number): Promise<void> {
-    if (width !== undefined) await this.wire.set(`${this.path}/width`, Math.round(width));
+    // Height first: LUNA takes one dimension per write, and for a keep_aspect_ratio window the
+    // last one written sets the other, so writing the width last makes it decide.
     if (height !== undefined) await this.wire.set(`${this.path}/height`, Math.round(height));
+    if (width !== undefined) await this.wire.set(`${this.path}/width`, Math.round(width));
     // LUNA clamps, and a write is not echoed to its writer (fact 6): read back what it applied.
     await this.reload({ flatvalue: true, commands: false, children: false });
   }
@@ -771,6 +789,7 @@ export class Gui extends Node {
     if (options.filters !== undefined) payload['filters'] = options.filters;
     if (options.allowMultiple !== undefined) payload['allow_multiple'] = options.allowMultiple;
     if (options.defaultPath !== undefined) payload['default_path'] = options.defaultPath;
+    if (isRemoteDevice()) return Promise.reject(onDevice('chooseFiles'));
     return this.dialog('show_open_dialog', payload, 'release_file_chooser', options.timeoutMs);
   }
 
@@ -794,6 +813,7 @@ export class Gui extends Node {
     if (options.title !== undefined) payload['title'] = options.title;
     if (options.allowMultiple !== undefined) payload['allow_multiple'] = options.allowMultiple;
     if (options.defaultPath !== undefined) payload['default_path'] = options.defaultPath;
+    if (isRemoteDevice()) return Promise.reject(onDevice('chooseFolders'));
     return this.dialog('show_folder_dialog', payload, 'release_file_chooser', options.timeoutMs).catch(olderLuna('chooseFolders', 'show_folder_dialog'));
   }
 
@@ -876,6 +896,7 @@ export class Gui extends Node {
    * luna.gui.blessedFolders.onChange(() => console.log(luna.gui.blessedFolders.value));
    */
   async addBlessedFolder(path: string): Promise<void> {
+    if (isRemoteDevice()) throw onDevice('addBlessedFolder');
     await this.post('add_blessed_folder', { path }).catch(olderLuna('addBlessedFolder', 'add_blessed_folder'));
   }
 
@@ -930,6 +951,8 @@ export class Gui extends Node {
     // engine and answers with a blob: URL (fact 266).
     const wasm = this.client.wasm;
     if (wasm) return serveWasmMediaFile(wasm.module.FS, addOnId, path);
+    // Its URL loads only inside LUNA's webview.
+    if (isRemoteDevice()) throw onDevice('serveMediaFile');
     const reply = await this.post<{ url?: string } | null>('serve_media_file', { add_on_id: addOnId, path }).catch(olderLuna('serveMediaFile', 'serve_media_file'));
     if (typeof reply?.url !== 'string') throw new UAError('uasrv.default_error', 'serve_media_file: LUNA replied no url', { cmd: 'post', path: '/gui/serve_media_file' });
     return reply.url;
@@ -944,6 +967,7 @@ export class Gui extends Node {
    * const path = await luna.gui.chooseSavePath({ extensions: ['wav'] });
    */
   async chooseSavePath(options: { defaultPath?: string; extensions?: string[]; timeoutMs?: number } = {}): Promise<string | undefined> {
+    if (isRemoteDevice()) throw onDevice('chooseSavePath');
     const payload: Record<string, unknown> = {};
     if (options.defaultPath !== undefined) payload['default_path'] = options.defaultPath;
     if (options.extensions !== undefined) payload['extensions'] = options.extensions;
@@ -1025,6 +1049,14 @@ export class Gui extends Node {
  * A LUNA that predates a `/gui` command answers it `uasrv.invalid_object` (fact 106); say
  * so instead of passing on an error that reads like a bad path.
  */
+/**
+ * On a page LUNA opened on another device, a dialog or prompt would open on the computer,
+ * out of the user's sight, and a served file's URL loads only inside LUNA: refuse at once.
+ */
+function onDevice(method: string): Unsupported {
+  return new Unsupported(`luna.gui.${method}: not available on another device; it works only inside LUNA on the computer`);
+}
+
 function olderLuna(method: string, command: string): (err: unknown) => never {
   return (err) => {
     if (err instanceof UAError && err.code === 'uasrv.invalid_object') {

@@ -24,7 +24,9 @@
  */
 import { ConnectionLost, UAError } from './errors';
 import { appendParams, FloatLiteral } from './codec';
+import { lunaUid } from './uid';
 import { addClipChildren, controlValuesCommand, warpCommands, type MockHelpers } from './mock-automation';
+import { makeFactoryPreset, publishAddOn, publishAddOnPreset, type MockAddOnPresetStore, type MockFactoryPreset } from './mock-add-on-presets';
 import { groupCommands, midiOutputCommand, progressSuppressionCommands, progressSuppressions, resetWebClient } from './mock-parity';
 // The one model import: taper.ts is LUNA's taper tables and imports nothing itself.
 import { Taper } from '../model/taper';
@@ -62,6 +64,20 @@ const CLIP_GAIN_MAX_DB = 48;
 const clampClipGain = (dB: number) => Math.min(CLIP_GAIN_MAX_DB, Math.max(CLIP_GAIN_MIN_DB, dB));
 
 export type CommandHandler = (data: unknown, engine: MockEngine, nodePath: string) => unknown;
+
+/**
+ * One meter of a mock plugin, for {@link MockEngine.addPlugin}. LUNA lists it at
+ * `<slot>/meters/<id>` while the plugin is loaded there (fact 288). `level` defaults to zeros,
+ * one per stream.
+ */
+export interface MockPluginMeter {
+  id: string;
+  /** Display name; defaults to the id. */
+  name?: string;
+  units?: string;
+  numStreams?: number;
+  level?: number[];
+}
 
 export interface MockNodeSpec {
   properties?: Record<string, unknown>;
@@ -395,7 +411,11 @@ export interface MockEngineOptions {
   chordStructure?: boolean;
 }
 
-/** One undo entry in the mock: the control values a touch changed (fact 251), listed in `undo_queues` (fact 281). */
+/**
+ * One undo entry in the mock, listed in `undo_queues` (fact 281): the values an edit changed, such
+ * as the control values a touch changed (fact 251) or a `set_playlists` switch (fact 290). An entry
+ * added by name alone restores nothing.
+ */
 interface MockUndoEntry {
   uid: string;
   name: string;
@@ -422,8 +442,17 @@ function undoEntryName(controlPath: string): string {
   return `${label} Change`;
 }
 
+/** What a slot move or copy carries: the slot's plugin props, and its controls and meters with their properties. */
+interface SlotState {
+  props: Record<string, unknown>;
+  controls: [string, Record<string, unknown>][];
+  meters: [string, Record<string, unknown>][];
+}
+
 export class MockEngine {
   private readonly nodes = new Map<string, MockNode>();
+  /** Each plugin's meters, from {@link addPlugin}, put on a slot that loads it (fact 288). */
+  private readonly pluginMeters = new Map<string, MockPluginMeter[]>();
   private readonly ports = new Set<MockPort>();
   private readonly faults = new Map<string, Fault>();
   /** Every session uid ever added: LUNA never hands out one again, even after its session closes. */
@@ -783,6 +812,8 @@ export class MockEngine {
     this.addNode('/presets/devices/track', { properties: { device_type_id: 'track' }, commands: { load: (data, engine) => engine.loadTrackPreset(data) } });
     this.addNode('/presets/devices/track/presets', { properties: { type: 'presets' } });
     this.addNode('/presets/devices/track/categories', { properties: { type: 'categories' } });
+    // Add On presets (facts 293-296), seeded with `addAddOnPresets`; mock-add-on-presets.ts.
+    this.addNode('/presets/add_ons', { properties: { type: 'add_ons' } });
     // UA Assistant's connection to LUNA; `setAssistantEnabled` drives it (fact 121).
     this.addNode('/assistant', { properties: { enabled: false }, readOnly: ['enabled'] });
     this.addNode('/drivers', { properties: { connected: [{ id: 'mock', name: 'Mock Device', type: 'built_in', num_inputs: 2, num_outputs: 2 }], unsupported: [], sample_rates: [44100, 48000] } });
@@ -1127,7 +1158,7 @@ export class MockEngine {
     this.addNode('/gui/windows/main', { properties: { page: 'timeline' } });
     this.addNode('/gui/transport', { properties: { arm_mode: false } });
     this.addNode('/gui/add_ons', { properties: { blessed_folders: [] }, readOnly: ['blessed_folders'] });
-    this.addNode('/gui/add_ons/com.example.demo', { properties: { id: 'com.example.demo', name: 'Demo', targets: ['window'], icon: '', floating: true, show_with_session: false, fixed_size: false, run_hidden: false, unload_on_close: true, manufacturer: 'Example Co', description: 'A demo Add On.', categories: ['Utility'], network: [], network_allowed: [], version: '1.0.0', installed_from: 'folder', min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
+    this.addNode('/gui/add_ons/com.example.demo', { properties: { id: 'com.example.demo', name: 'Demo', targets: ['window'], icon: '', floating: true, show_with_session: false, fixed_size: false, keep_aspect_ratio: false, run_hidden: false, unload_on_close: true, manufacturer: 'Example Co', description: 'A demo Add On.', categories: ['Utility'], network: [], network_allowed: [], version: '1.0.0', installed_from: 'folder', min_width: null, min_height: null, max_width: null, max_height: null, requires_plugins: [] } });
     this.addNode('/gui/add_ons/com.example.demo/instances');
     this.addNode('/gui/file_chooser');
     this.addNode('/gui/plugin_windows', { properties: { open: [] }, readOnly: ['open'] });
@@ -1139,7 +1170,9 @@ export class MockEngine {
    * `/gui/add_ons/<id>/instances/<add_on_inst>` with its `target` and size. The target is
    * `options.target`, one of the Add On's `targets` (the host the user swapped it to), or else
    * the first, its default. Width and height are writable for a `'window'` and clamped to the
-   * Add On's `min_*`/`max_*`. Returns the id.
+   * Add On's `min_*`/`max_*`. For an Add On whose `keep_aspect_ratio` is `true`, a write keeps
+   * the page at the ratio the instance opened at (`options.width`:`options.height`, standing
+   * in for the manifest's `width`:`height`), the dimension written deciding. Returns the id.
    *
    * @example
    * const inst = engine.openAddOnInstance('com.example.demo', { width: 400, height: 300 });
@@ -1154,6 +1187,9 @@ export class MockEngine {
     if (!this.has(`${addOn}/instances`)) this.addNode(`${addOn}/instances`);
     const id = options.instanceId ?? `inst-${this.nextRow()}`;
     const target = options.target ?? targets[0] ?? 'window';
+    if (options.width && options.height && options.width > 0 && options.height > 0) {
+      this.addOnInstanceRatios.set(`${addOn}/instances/${id}`, options.width / options.height);
+    }
     this.addNode(`${addOn}/instances/${id}`, {
       properties: { target, width: options.width ?? 0, height: options.height ?? 0 },
       readOnly: target === 'window' && this.value(addOn, 'fixed_size') !== true ? ['target'] : ['target', 'width', 'height'],
@@ -1163,8 +1199,13 @@ export class MockEngine {
 
   /** Close a page opened with {@link openAddOnInstance}. */
   closeAddOnInstance(addOnId: string, instanceId: string): void {
-    this.removeNode(`/gui/add_ons/${addOnId.toLowerCase()}/instances/${instanceId}`);
+    const path = `/gui/add_ons/${addOnId.toLowerCase()}/instances/${instanceId}`;
+    this.addOnInstanceRatios.delete(path);
+    this.removeNode(path);
   }
+
+  /** The `width / height` each Add On instance opened at, for `keep_aspect_ratio` (SUB-522). */
+  private readonly addOnInstanceRatios = new Map<string, number>();
 
   private resizeAddOnInstance(nodePath: string, name: 'width' | 'height', data: unknown, path: string): void {
     if (typeof data !== 'number' || !Number.isFinite(data)) throw new UAError('uasrv.invalid_type', `set ${path}: uasrv.invalid_type`, { cmd: 'set', path });
@@ -1174,12 +1215,39 @@ export class MockEngine {
       const v = this.value(addOn, field);
       return typeof v === 'number' && v > 0 ? v : undefined;
     };
-    let size = Math.trunc(data);
-    const max = limit(`max_${name}`);
-    const min = limit(`min_${name}`);
-    if (max !== undefined && size > max) size = max;
-    if (min !== undefined && size < min) size = min;
-    this.setValue(nodePath, name, size);
+    const clamp = (axis: 'width' | 'height', v: number): number => {
+      const max = limit(`max_${axis}`);
+      const min = limit(`min_${axis}`);
+      if (max !== undefined && v > max) v = max;
+      if (min !== undefined && v < min) v = min;
+      return v;
+    };
+    const size = clamp(name, Math.trunc(data));
+    const ratio = this.addOnInstanceRatios.get(nodePath);
+    if (this.value(addOn, 'keep_aspect_ratio') !== true || this.value(addOn, 'fixed_size') === true || ratio === undefined) {
+      this.setValue(nodePath, name, size);
+      return;
+    }
+    // As LUNA's Rack_AddOn::FitSize(): the written dimension sets the other at the ratio; when
+    // that one leaves its limits it is clamped and sets the written one back; limits that
+    // allow no size of the ratio win.
+    const other = name === 'width' ? 'height' : 'width';
+    const toOther = (v: number) => Math.max(1, Math.round(name === 'width' ? v / ratio : v * ratio));
+    const fromOther = (v: number) => Math.max(1, Math.round(name === 'width' ? v * ratio : v / ratio));
+    // Within a pixel of the ratio already (rounding): left as it is, as LUNA does.
+    const current = Number(this.value(nodePath, other));
+    if (current > 0 && (Math.abs(size - fromOther(current)) <= 1 || Math.abs(current - toOther(size)) <= 1)) {
+      this.setValue(nodePath, name, size);
+      return;
+    }
+    let lead = size;
+    let follow = toOther(lead);
+    if (clamp(other, follow) !== follow) {
+      follow = clamp(other, follow);
+      lead = fromOther(follow);
+    }
+    this.setValue(nodePath, name, clamp(name, lead));
+    this.setValue(nodePath, other, clamp(other, follow));
   }
 
   /** @internal The windows listed in `/gui/plugin_windows`. */
@@ -1223,6 +1291,8 @@ export class MockEngine {
 
   /** Every file `/gui/serve_media_file` served, in order, by lowercase Add On id. */
   mediaServed: { addOnId: string; path: string }[] = [];
+  /** @internal Add On presets by id (facts 293-296), in mock-add-on-presets.ts. */
+  addOnPresetStores = new Map<string, MockAddOnPresetStore>();
 
   /**
    * Each installed Add On's install token, by lowercase id: 32 lowercase hex digits that LUNA
@@ -1426,10 +1496,19 @@ export class MockEngine {
   /**
    * Add a plugin to the catalog. `effectType` is the manifest's (comma separated, `effect`
    * when absent); `formats` the `[input, output]` stem formats it runs in (any when absent);
-   * `version` its installed version (`1.0.0` when absent).
+   * `version` its installed version (`1.0.0` when absent). With `author` and no `manufacturer`,
+   * the manifest carries only `author`, as UA's own plugins do (fact 291). `meters` are listed
+   * under a slot's `meters` folder while the plugin is loaded there; drive them with
+   * `engine.setValue('<slot>/meters/<id>', 'level', [x])`.
+   *
+   * @example
+   * engine.addPlugin('com.example.tuner', { meters: [{ id: 'curnote', name: 'CurNote' }, { id: 'devcents' }] });
    */
-  addPlugin(pluginId: string, options: { name?: string; manufacturer?: string; categories?: string[]; effectType?: string; formats?: [string, string][]; favorite?: boolean; version?: string; sdkType?: string } = {}): void {
-    const manifest: Record<string, unknown> = { manufacturer: options.manufacturer ?? 'Mock', name: options.name ?? pluginId, plugin_id: pluginId, categories: options.categories ?? [], short_names: [] };
+  addPlugin(pluginId: string, options: { name?: string; manufacturer?: string; author?: string; categories?: string[]; effectType?: string; formats?: [string, string][]; favorite?: boolean; version?: string; sdkType?: string; meters?: MockPluginMeter[] } = {}): void {
+    this.pluginMeters.set(pluginId, options.meters ?? []);
+    const manifest: Record<string, unknown> = { name: options.name ?? pluginId, plugin_id: pluginId, categories: options.categories ?? [], short_names: [] };
+    if (options.manufacturer !== undefined || options.author === undefined) manifest['manufacturer'] = options.manufacturer ?? 'Mock';
+    if (options.author !== undefined) manifest['author'] = options.author;
     if (options.effectType !== undefined) manifest['effect_type'] = options.effectType;
     if (options.formats !== undefined) manifest['supported_stream_formats'] = { primary: options.formats };
     this.addNode(`/plugins/${pluginId}`, {
@@ -1481,11 +1560,11 @@ export class MockEngine {
     const rows = this.children('/plugins')
       .map((id) => {
         const path = `/plugins/${id}`;
-        const manifest = (this.value(path, 'manifest') ?? {}) as { manufacturer?: string; categories?: string[]; effect_type?: string; supported_stream_formats?: { primary?: [string, string][] } };
+        const manifest = (this.value(path, 'manifest') ?? {}) as { manufacturer?: string; author?: string; categories?: string[]; effect_type?: string; supported_stream_formats?: { primary?: [string, string][] } };
         return {
           plugin_id: id,
           name: String(this.value(path, 'name') ?? ''),
-          manufacturer: manifest.manufacturer ?? '',
+          manufacturer: manifest.manufacturer ?? manifest.author ?? '', // fact 291
           categories: manifest.categories ?? [],
           favorite: this.value(path, 'favorite') === true,
           installed: this.value(path, 'installed') !== false,
@@ -1505,6 +1584,65 @@ export class MockEngine {
       .sort((a, b) => (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0));
     const limited = body.limit && body.limit > 0 ? rows.slice(0, body.limit) : rows;
     return { plugins: limited.map(({ plugin_id, name, manufacturer, categories, favorite }) => ({ plugin_id, name, manufacturer, categories, favorite })) };
+  }
+
+  /**
+   * Make Add On `id`'s presets available at `/presets/add_ons/<id>` (fact 293), as LUNA does for
+   * an installed Add On whose manifest entry declares `"presets"`, with its read-only `factory`
+   * presets (the folder `"presets"` names). Called
+   * again for the same id, it replaces the factory presets and keeps the user presets, as an
+   * update of the Add On does. Returns the factory presets' uids.
+   *
+   * @example
+   * engine.addAddOnPresets('com.example.synth', { factory: [{ name: 'Init', data: { cutoff: 1 } }, { name: 'Pad', folder: 'Keys', data: { cutoff: 0.4 } }] });
+   */
+  addAddOnPresets(id: string, options: { name?: string; installed?: boolean; factory?: MockFactoryPreset[] } = {}): string[] {
+    let store = this.addOnPresetStores.get(id);
+    if (!store) {
+      store = { name: options.name ?? id, installed: options.installed ?? true, folders: new Set(), presets: new Map() };
+      this.addOnPresetStores.set(id, store);
+    } else {
+      if (options.name !== undefined) store.name = options.name;
+      store.installed = options.installed ?? true;
+    }
+    for (const preset of [...store.presets.values()]) {
+      if (!preset.factory) continue;
+      store.presets.delete(preset.uid);
+      this.removeNode(`/presets/add_ons/${id}/presets/${preset.uid}`);
+    }
+    publishAddOn(this, id, (options.factory ?? []).length > 0);
+    return (options.factory ?? []).map((p) => {
+      const preset = makeFactoryPreset(id, p);
+      store!.presets.set(preset.uid, preset);
+      publishAddOnPreset(this, id, preset);
+      return preset.uid;
+    });
+  }
+
+  /**
+   * Uninstall Add On `id` as far as its presets go (fact 293): its factory presets go, its user
+   * presets stay, and with none left the id is no longer listed.
+   *
+   * @example
+   * engine.uninstallAddOnPresets('com.example.synth');
+   * await engine.settled(); // presets.installed.value is false, or presets.listed.value with no user presets
+   */
+  uninstallAddOnPresets(id: string): void {
+    const store = this.addOnPresetStores.get(id);
+    if (!store) return;
+    for (const preset of [...store.presets.values()]) {
+      if (preset.factory) {
+        store.presets.delete(preset.uid);
+        this.removeNode(`/presets/add_ons/${id}/presets/${preset.uid}`);
+      }
+    }
+    store.installed = false;
+    if (store.presets.size === 0 && store.folders.size === 0) {
+      this.addOnPresetStores.delete(id);
+      this.removeNode(`/presets/add_ons/${id}`);
+    } else {
+      publishAddOn(this, id, false);
+    }
   }
 
   /**
@@ -1688,15 +1826,22 @@ export class MockEngine {
 
   private static readonly SLOT_STATE = ['plugin_id', 'plugin_name', 'plugin_power', 'enabled', 'preset_name', 'preset_uid', 'preset_uid_dirty', 'bypass_control', 'bypass_control_active_low', 'plugin_error', 'external_sdk_instance_id'];
 
-  private slotState(path: string): { props: Record<string, unknown>; controls: [string, Record<string, unknown>][] } {
+  private slotState(path: string): SlotState {
     const props: Record<string, unknown> = {};
     for (const k of MockEngine.SLOT_STATE) props[k] = this.value(path, k);
-    const controls = this.children(`${path}/controls`).map((c) => [c, this.properties(`${path}/controls/${c}`)] as [string, Record<string, unknown>]);
-    return { props, controls };
+    return { props, controls: this.childProperties(`${path}/controls`), meters: this.childProperties(`${path}/meters`) };
   }
 
-  private applySlotState(path: string, state: { props: Record<string, unknown>; controls: [string, Record<string, unknown>][] }): void {
+  /** Each child of `folder`, by name, with a copy of its properties. */
+  private childProperties(folder: string): [string, Record<string, unknown>][] {
+    return this.children(folder).map((c) => [c, this.properties(`${folder}/${c}`)]);
+  }
+
+  private applySlotState(path: string, state: SlotState): void {
     for (const c of this.children(`${path}/controls`)) this.removeNode(`${path}/controls/${c}`);
+    // A moved or copied plugin brings its meters (a mock guess, fact 289).
+    this.clearPluginMeters(path);
+    for (const [id, props] of state.meters) this.addNode(`${path}/meters/${id}`, { properties: { ...props } });
     for (const [k, v] of Object.entries(state.props)) this.setValue(path, k, k === 'external_sdk_instance_id' && v !== null && v !== undefined ? this.nextRow() : v);
     for (const [name, props] of state.controls) {
       const control = `${path}/controls/${name}`;
@@ -1705,8 +1850,26 @@ export class MockEngine {
     }
   }
 
+  /** @internal Replace a slot's meter nodes with the meters `pluginId` declared (fact 288). */
+  putPluginMeters(path: string, pluginId: string): void {
+    this.clearPluginMeters(path);
+    for (const m of this.pluginMeters.get(pluginId) ?? []) {
+      const streams = m.numStreams ?? 1;
+      const zeros = Array.from({ length: streams }, () => 0);
+      this.addNode(`${path}/meters/${m.id}`, {
+        properties: { type: 'meter', name: m.name ?? m.id, description: '', enabled: true, units: m.units ?? '', num_streams: streams, level: m.level ?? zeros, peak: zeros, clip: zeros },
+      });
+    }
+  }
+
+  /** @internal Remove a slot's meter nodes: the slot's plugin went (fact 289). */
+  clearPluginMeters(path: string): void {
+    for (const m of this.children(`${path}/meters`)) this.removeNode(`${path}/meters/${m}`);
+  }
+
   private clearSlot(path: string): void {
     for (const c of this.children(`${path}/controls`)) this.removeNode(`${path}/controls/${c}`);
+    this.clearPluginMeters(path);
     const cleared: Record<string, unknown> = { plugin_id: null, plugin_name: null, plugin_power: true, preset_name: null, preset_uid: null, preset_uid_dirty: false, bypass_control: null, bypass_control_active_low: null, plugin_error: null, external_sdk_instance_id: null };
     for (const [k, v] of Object.entries(cleared)) this.setValue(path, k, v);
   }
@@ -1725,7 +1888,7 @@ export class MockEngine {
     const trackOf = (pl: string) => this.value(`${base}/playlists/${pl}`, 'track_uid') as string | undefined;
     const current = (pl: string) => this.children(`${base}/tracks`).some((t) => this.value(`${base}/tracks/${t}`, 'playlist_uid') === pl);
     const versionOf = (pl: string) => Number(this.value(`${base}/playlists/${pl}`, 'version'));
-    const ofTrack = (t: string) => this.children(`${base}/playlists`).filter((p) => trackOf(p) === t).sort((a, b) => versionOf(a) - versionOf(b));
+    const ofTrack = (t: string) => this.playlistsOf(sessionUid, t).sort((a, b) => versionOf(a) - versionOf(b));
     const doomed = new Set(listed.filter((p) => this.has(`${base}/playlists/${p}`) && !current(p)));
     const tracks = new Set<string>();
     let deleteCurrent = body.delete_unused !== true;
@@ -1760,6 +1923,130 @@ export class MockEngine {
     }
     if (doomed.size === 0) throw new UAError('uasrv.invalid_value', 'delete_playlists: nothing to delete', { cmd: 'post', path: `${base}/delete_playlists` });
     for (const p of doomed) this.removeNode(`${base}/playlists/${p}`);
+    // LUNA counts last_version again only for the tracks a context brought in (fact 290).
+    for (const t of tracks) this.lastVersions.set(`${sessionUid}/${t}`, this.highestVersion(sessionUid, t));
+    return null;
+  }
+
+  /** @internal The uids of a track's playlists (its takes), in the order they were added. */
+  playlistsOf(sessionUid: string, trackUid: string): string[] {
+    const base = `/sessions/${sessionUid}/playlists`;
+    return this.children(base).filter((p) => this.value(`${base}/${p}`, 'track_uid') === trackUid);
+  }
+
+  /**
+   * Add an empty playlist version (a take) to a track, named `V<version>`, with the track's
+   * stem format unless `stemFormat` says otherwise, and answer its uid (`pl_<track>_<version>`,
+   * made unique). The track keeps the take it plays, and its next `new_playlists` take counts
+   * on from the highest version added. For setting up a session with takes without driving
+   * `new_playlists`, or a take whose stem format differs from its track's.
+   *
+   * @example
+   * engine.addSession('abc', { tracks: ['Vocal'] });
+   * const take = engine.addPlaylist('abc', 'Vocal', 2); // 'pl_Vocal_2'
+   */
+  addPlaylist(sessionUid: string, trackUid: string, version: number, options: { stemFormat?: string } = {}): string {
+    const id = this.makePlaylist(sessionUid, trackUid, version, options.stemFormat);
+    this.lastVersions.set(`${sessionUid}/${trackUid}`, Math.max(this.lastVersionOf(sessionUid, trackUid), version));
+    return id;
+  }
+
+  /** An empty take on a track, as {@link addPlaylist}, leaving the track's last version alone. */
+  private makePlaylist(sessionUid: string, trackUid: string, version: number, stemFormat?: string): string {
+    const base = `/sessions/${sessionUid}`;
+    let id = `pl_${trackUid}_${version}`;
+    for (let n = 2; this.has(`${base}/playlists/${id}`); n++) id = `pl_${trackUid}_${version}_${n}`;
+    const stem = stemFormat ?? String(this.value(`${base}/tracks/${trackUid}`, 'stem_format') ?? 'mono');
+    this.addNode(`${base}/playlists/${id}`, { properties: { uid: id, name: `V${version}`, track_uid: trackUid, version, stem_format: stem, frozen: false, enable_compiled_clips: false } });
+    this.addNode(`${base}/playlists/${id}/clips`);
+    return id;
+  }
+
+  /**
+   * Each track's `last_version` (key `<session>/<track>`), which LUNA keeps in its database and
+   * does not publish (fact 290). A new track starts at 1; `new_playlists` sets it to the version
+   * it made; `delete_playlists` with a context counts it again from the track's takes left; the
+   * version form of `set_playlists` leaves it alone.
+   */
+  private readonly lastVersions = new Map<string, number>();
+
+  /** A track's `last_version`, else (a track no command made) its highest unfrozen take's. */
+  private lastVersionOf(sessionUid: string, trackUid: string): number {
+    return this.lastVersions.get(`${sessionUid}/${trackUid}`) ?? this.highestVersion(sessionUid, trackUid);
+  }
+
+  /** The highest version among a track's unfrozen takes, 0 with none (UpdateTrackLastPlaylistVersion). */
+  private highestVersion(sessionUid: string, trackUid: string): number {
+    const base = `/sessions/${sessionUid}/playlists`;
+    return Math.max(0, ...this.playlistsOf(sessionUid, trackUid).filter((p) => this.value(`${base}/${p}`, 'frozen') !== true).map((p) => Number(this.value(`${base}/${p}`, 'version')) || 0));
+  }
+
+  /**
+   * @internal The tracks `set_playlists` and `new_playlists` act on (fact 290): `track_uid` as a
+   * string or a list, each uid once (LUNA keeps them in a map), and frozen tracks dropped. A uid
+   * that names no track is dropped too, which is the mock's own: LUNA keeps it in the map, so
+   * `[known, unknown]` is two tracks there, and what it then does was not read through.
+   */
+  private playlistTargets(sessionUid: string, trackUid: unknown): string[] {
+    const asked = typeof trackUid === 'string' ? [trackUid] : Array.isArray(trackUid) ? trackUid.filter((t): t is string => typeof t === 'string') : [];
+    const path = (t: string) => `/sessions/${sessionUid}/tracks/${t}`;
+    return [...new Set(asked)].filter((t) => this.has(path(t)) && this.value(path(t), 'frozen') !== true);
+  }
+
+  /**
+   * @internal `set_playlists` (fact 290), as Edit_SetPlaylists without edit groups
+   * (`context_type` is ignored). `track_uid` is a string or a list, each uid counted once;
+   * frozen tracks are dropped, and (the mock's own) uids that name no track.
+   * With `playlist_uid` and one track left: a take another track plays, or one whose stem
+   * format differs, is refused with `uasrv.invalid_property`; another track's take it does
+   * not play is moved onto this track; a uid that is not a uuid is refused; a uuid of no take
+   * answers success and changes nothing on a mono track (LUNA takes an unknown take as mono)
+   * and is refused on any other. With `version`: each track plays that version, which is made
+   * (`V<version>`) when the track has none in its stem format (any format, on an instrument or
+   * multi-output track). Anything else is `uasrv.invalid_property`. Each
+   * call outside a transaction is one undo entry, also one that changes nothing.
+   */
+  setPlaylists(sessionUid: string, data: unknown): null {
+    const base = `/sessions/${sessionUid}`;
+    const where = { cmd: 'post', path: `${base}/set_playlists` };
+    const refuse = (why: string) => new UAError('uasrv.invalid_property', `set_playlists: ${why}`, where);
+    const body = (data ?? {}) as { track_uid?: unknown; playlist_uid?: unknown; version?: unknown };
+    const trackPath = (t: string) => `${base}/tracks/${t}`;
+    const tracks = this.playlistTargets(sessionUid, body.track_uid);
+    const playing = (t: string) => this.value(trackPath(t), 'playlist_uid') as string;
+    const restore: MockUndoEntry['restore'] = [];
+    const write = (path: string, prop: string, value: unknown) => {
+      restore.push({ path, before: { [prop]: this.value(path, prop) }, after: { [prop]: value } });
+      this.setValue(path, prop, value);
+    };
+    let name: string;
+    const wanted = typeof body.playlist_uid === 'string' ? body.playlist_uid : '';
+    const version = typeof body.version === 'number' ? body.version : -1;
+    const pl = `${base}/playlists/${wanted}`;
+    const known = wanted !== '' && this.has(pl);
+    if ((known || lunaUid(wanted)) && tracks.length === 1) {
+      const track = tracks[0]!;
+      const owner = this.children(`${base}/tracks`).find((t) => playing(t) === wanted);
+      if (owner !== undefined && owner !== track) throw refuse('another track plays that playlist');
+      const stem = known ? this.value(pl, 'stem_format') : 'mono';
+      if (stem !== this.value(trackPath(track), 'stem_format')) throw refuse('the stem formats differ');
+      if (known) {
+        if (this.value(pl, 'track_uid') !== track) write(pl, 'track_uid', track);
+        write(trackPath(track), 'playlist_uid', wanted);
+      }
+      name = 'Set Playlist';
+    } else if (version >= 0 && tracks.length) {
+      for (const track of tracks) {
+        // A take of another stem format is passed over, except on a track that takes MIDI
+        // (UA::TrackSupportsMIDI: instrument and multi-output), and one is made instead.
+        const stem = this.value(trackPath(track), 'stem_format');
+        const midi = ['instrument', 'multi_output'].includes(String(this.value(trackPath(track), 'track_type')));
+        const take = this.playlistsOf(sessionUid, track).find((p) => this.value(`${base}/playlists/${p}`, 'version') === version && (midi || this.value(`${base}/playlists/${p}`, 'stem_format') === stem));
+        write(trackPath(track), 'playlist_uid', take ?? this.makePlaylist(sessionUid, track, version));
+      }
+      name = 'Set Playlist By Version';
+    } else throw refuse('give playlist_uid with one track, or version');
+    if (this.transactionsOpen(sessionUid) === 0) this.recordUndo(sessionUid, { uid: `undo${++this.undoSerial}`, name, restore });
     return null;
   }
 
@@ -2610,6 +2897,59 @@ export class MockEngine {
   }
 
   private fadeCounter = 0;
+
+  /**
+   * @internal Give the clip at `to` (uid `toUid`) what the clip at `from` carries besides its
+   * properties: its fades (fact 135), its warp markers, and a MIDI clip's event table (fact 39).
+   * LUNA moves each marker by how far the clip moved (`moved`, in ticks), the wrong way, so it
+   * no longer sits where it did in the clip (fact 275). Crossfade halves need the clip on the
+   * other side and are not copied.
+   */
+  private copyClipContents(from: string, to: string, toUid: string, moved = 0): void {
+    for (const f of this.children(`${from}/fades`)) {
+      const props = this.properties(`${from}/fades/${f}`);
+      if (props['contributor_clip_uid']) continue;
+      const uid = `fade${++this.fadeCounter}`;
+      this.addNode(`${to}/fades/${uid}`, { properties: { ...props, uid, clip_uid: toUid }, readOnly: ['uid', 'clip_uid', 'contributor_clip_uid'] });
+    }
+    for (const w of this.children(`${from}/warps`)) {
+      const props = this.properties(`${from}/warps/${w}`);
+      this.addNode(`${to}/warps/${this.nextRow()}`, { properties: { ...props, start: Number(props['start']) - moved } });
+    }
+    if (Number(this.value(to, 'clip_type')) === 2) {
+      const rows = this.has(`${from}/midi/table`) ? structuredClone(this.value(`${from}/midi/table`, 'row_data')) : EMPTY_MIDI_TABLE();
+      this.addNode(`${to}/midi/table`, { properties: { row_data: rows } });
+    }
+  }
+
+  /**
+   * @internal Copy every clip of playlist `from` onto playlist `to` under new uids, with its
+   * fades, warp markers and MIDI, and the crossfades between them pointed at the copies, as
+   * `new_playlists` with `duplicate` does (Sesn_SessionDataBase::DuplicateTrackPlaylist, fact 290).
+   */
+  private copyPlaylistClips(sessionUid: string, from: string, to: string): void {
+    const base = `/sessions/${sessionUid}`;
+    const copies = new Map<string, string>();
+    for (const clip of this.children(`${base}/playlists/${from}/clips`)) {
+      const src = `${base}/playlists/${from}/clips/${clip}`;
+      const id = this.nextClipId(base, to);
+      const dst = `${base}/playlists/${to}/clips/${id}`;
+      this.addNode(dst, { properties: { ...this.properties(src), uid: id } });
+      this.copyClipContents(src, dst, id);
+      copies.set(clip, id);
+    }
+    // A crossfade half names the clip on its other side: point it at that clip's copy.
+    for (const [clip, id] of copies) {
+      const src = `${base}/playlists/${from}/clips/${clip}`;
+      for (const f of this.children(`${src}/fades`)) {
+        const props = this.properties(`${src}/fades/${f}`);
+        const other = copies.get(String(props['contributor_clip_uid'] ?? ''));
+        if (!other) continue;
+        const uid = `fade${++this.fadeCounter}`;
+        this.addNode(`${base}/playlists/${to}/clips/${id}/fades/${uid}`, { properties: { ...props, uid, clip_uid: id, contributor_clip_uid: other }, readOnly: ['uid', 'clip_uid', 'contributor_clip_uid'] });
+      }
+    }
+  }
 
   /**
    * @internal A clip uid free in the whole session, as LUNA's are: `<prefix><n>` (`clip`,
@@ -3486,9 +3826,14 @@ export class MockEngine {
         }
         // One track answers `{ uid }`, several (`count`) an array of them (fact 135).
         const count = Math.max(1, Number((body as { count?: number }).count ?? 1));
+        // `track_uid` names the first track only. A uuid in any case, dashed or not, is kept
+        // lowercase without dashes; anything else (and the nil uuid) gets a generated uid. A uid
+        // of a listed track is refused and makes nothing; a bus's uid is taken anyway (fact 283).
+        const given = lunaUid((body as { track_uid?: unknown }).track_uid);
+        if (given && engine.has(`${base}/tracks/${given}`)) throw new UAError('device.database_error', 'new_track: track_uid is in use', { cmd: 'post', path: `${base}/new_track` });
         const made: { uid: string }[] = [];
         for (let i = 0; i < count; i++) {
-          const id = `t${engine.children(`${base}/tracks`).length + 1}`;
+          const id = i === 0 && given ? given : `t${engine.children(`${base}/tracks`).length + 1}`;
           engine.addTrack(uid, id, { name: body.name ?? 'Untitled', trackType: body.track_type ?? 'audio', stemFormat: body.stem_format ?? 'mono' });
           made.push({ uid: id });
         }
@@ -3502,7 +3847,12 @@ export class MockEngine {
           if (engine.has(`${base}/buses/${id}`)) {
             engine.removeNode(`${base}/buses/${id}`);
             engine.danglingAssignments(uid, id);
-          } else engine.removeNode(`${base}/tracks/${id}`);
+          } else {
+            // A track's playlists go with it, so a track made again under its uid gets new ones (fact 284).
+            for (const pl of engine.playlistsOf(uid, id)) engine.removeNode(`${base}/playlists/${pl}`);
+            engine.lastVersions.delete(`${uid}/${id}`);
+            engine.removeNode(`${base}/tracks/${id}`);
+          }
         }
         engine.renumber(uid); // gapless again (fact 137)
         return { deleted_channels: ids };
@@ -3641,28 +3991,11 @@ export class MockEngine {
             ...(body.alg_type !== undefined ? { alg_type: body.alg_type } : {}),
           },
         });
-        // A copy takes the original's fades and warp markers (fact 135). LUNA moves each marker
-        // by how far the clip moved, the wrong way, so it no longer sits where it did in the
-        // clip (fact 275). Crossfade halves need the clip on the other side and are not copied.
-        if (copyPath) {
-          const newPath = `${base}/playlists/${playlist}/clips/${id}`;
-          for (const f of engine.children(`${copyPath}/fades`)) {
-            const props = engine.properties(`${copyPath}/fades/${f}`);
-            if (props['contributor_clip_uid']) continue;
-            const uid = `fade${++engine.fadeCounter}`;
-            engine.addNode(`${newPath}/fades/${uid}`, { properties: { ...props, uid, clip_uid: id }, readOnly: ['uid', 'clip_uid', 'contributor_clip_uid'] });
-          }
-          const moved = start - Number(copied['start'] ?? 0);
-          for (const w of engine.children(`${copyPath}/warps`)) {
-            const props = engine.properties(`${copyPath}/warps/${w}`);
-            engine.addNode(`${newPath}/warps/${engine.nextRow()}`, { properties: { ...props, start: Number(props['start']) - moved } });
-          }
-        }
-        // A MIDI clip carries its events in a table child (fact 39); a copy takes the original's.
-        if (clipType === 2) {
-          const rows = copyPath && engine.has(`${copyPath}/midi/table`) ? structuredClone(engine.value(`${copyPath}/midi/table`, 'row_data')) : EMPTY_MIDI_TABLE();
-          engine.addNode(`${base}/playlists/${playlist}/clips/${id}/midi/table`, { properties: { row_data: rows } });
-        }
+        const newPath = `${base}/playlists/${playlist}/clips/${id}`;
+        // A copy takes the original's fades, warp markers and MIDI (facts 135, 275, 39).
+        if (copyPath) engine.copyClipContents(copyPath, newPath, id, start - Number(copied['start'] ?? 0));
+        // A MIDI clip carries its events in a table child (fact 39).
+        else if (clipType === 2) engine.addNode(`${newPath}/midi/table`, { properties: { row_data: EMPTY_MIDI_TABLE() } });
         return { uid: id };
       },
       delete_clip: (data, engine) => {
@@ -3674,16 +4007,27 @@ export class MockEngine {
       },
       bring_to_front: () => null,
       send_to_back: () => null,
+      // The new take has the track's stem format, or with `duplicate` a copy of the playing
+      // take, and becomes the active one; a repeated uid makes one take, and a frozen track
+      // none (fact 290). A uid that names no track makes none either (the mock's own).
       new_playlists: (data, engine) => {
-        const body = (data ?? {}) as { track_uid?: string[] };
-        for (const t of body.track_uid ?? []) {
-          const n = engine.children(`${base}/playlists`).filter((p) => engine.value(`${base}/playlists/${p}`, 'track_uid') === t).length + 1;
-          engine.addNode(`${base}/playlists/pl_${t}_${n}`, { properties: { uid: `pl_${t}_${n}`, name: `V${n}`, track_uid: t, version: n, stem_format: 'mono', frozen: false, enable_compiled_clips: false } });
-          engine.addNode(`${base}/playlists/pl_${t}_${n}/clips`);
+        const body = (data ?? {}) as { track_uid?: unknown; duplicate?: unknown };
+        const tracks = engine.playlistTargets(uid, body.track_uid);
+        // One version for every track: one past the highest last_version among them (GetNextPlaylistVersion).
+        const version = Math.max(0, ...tracks.map((t) => engine.lastVersionOf(uid, t))) + 1;
+        for (const t of tracks) {
+          // `duplicate` copies the playing take, its stem format and its clips (DuplicateTrackPlaylist).
+          const playing = String(engine.value(`${base}/tracks/${t}`, 'playlist_uid') ?? '');
+          const from = body.duplicate === true && engine.has(`${base}/playlists/${playing}`) ? playing : undefined;
+          const made = engine.makePlaylist(uid, t, version, from ? String(engine.value(`${base}/playlists/${from}`, 'stem_format')) : undefined);
+          if (from) engine.copyPlaylistClips(uid, from, made);
+          engine.setValue(`${base}/tracks/${t}`, 'playlist_uid', made);
+          engine.lastVersions.set(`${uid}/${t}`, version);
         }
         return null;
       },
-      set_playlists: () => null,
+      // Fact 290: as Edit_SetPlaylists, by playlist_uid or by version, without edit groups.
+      set_playlists: (data, engine) => engine.setPlaylists(uid, data),
       set_inserts: (data, engine) => {
         const body = (data ?? {}) as { channel_uid?: string; inserts?: { insert_type?: string; index?: number; plugin_id?: string; plugin_name?: string; preset_name?: string; preset_uid?: string }[] };
         const channel = engine.has(`${base}/tracks/${body.channel_uid}`) ? `${base}/tracks/${body.channel_uid}` : `${base}/buses/${body.channel_uid}`;
@@ -3724,6 +4068,29 @@ export class MockEngine {
           const error = empty ? null : !known ? 'mixer.missing_plug-in' : !fits ? 'mixer.audio_unit_channel_format_mismatch' : null;
           const outcome = (): void => {
             engine.setValue(path, 'plugin_error', error);
+            if (!empty && !error) {
+              // The engine adds a load's parameters uninitialized, then reports the instance
+              // id, then initializes the parameters one by one (fact 287). Every mock plugin
+              // has the same two parameters, so a load over leftovers of the same name (fact 86)
+              // reuses their nodes and announces no add.
+              engine.addControl(`${path}/controls/bypass`, 'parameter', { discrete: true, value: 0, real: false, str: 'in', automatable: true });
+              engine.addControl(`${path}/controls/input`, 'parameter', { discrete: false, value: 0.5, real: 0, str: '0.0', automatable: true, normalized: 0.5 });
+              for (const c of ['bypass', 'input']) {
+                engine.setValue(`${path}/controls/${c}`, 'initialized', null);
+                engine.setValue(`${path}/controls/${c}`, 'normalized_value', null);
+              }
+              engine.afterReply(() => {
+                engine.setValue(`${path}/controls/bypass`, 'normalized_value', 0);
+                engine.setValue(`${path}/controls/bypass`, 'initialized', true);
+                engine.afterReply(() => {
+                  engine.setValue(`${path}/controls/input`, 'normalized_value', 0.5);
+                  engine.setValue(`${path}/controls/input`, 'initialized', true);
+                });
+              });
+            }
+            // The meter nodes change with the instance id (fact 289).
+            if (empty || error) engine.clearPluginMeters(path);
+            else engine.putPluginMeters(path, ins.plugin_id!);
             engine.setValue(path, 'external_sdk_instance_id', !empty && !error ? engine.nextRow() : null);
             if (empty || error) {
               engine.setValue(path, 'bypass_control', null);
@@ -3733,11 +4100,9 @@ export class MockEngine {
                 engine.setValue(`${path}/controls/${c}`, 'normalized_value', null);
               }
             } else {
+              // Not active low, so 0 is IN (fact 29): a new plugin starts IN.
               engine.setValue(path, 'bypass_control', 'bypass');
               engine.setValue(path, 'bypass_control_active_low', false);
-              // Not active low, so 0 is IN (fact 29): a new plugin starts IN.
-              engine.addControl(`${path}/controls/bypass`, 'parameter', { discrete: true, value: 0, real: false, str: 'in', automatable: true });
-              engine.addControl(`${path}/controls/input`, 'parameter', { discrete: false, value: 0.5, real: 0, str: '0.0', automatable: true, normalized: 0.5 });
             }
           };
           // A clear lands with the reply. A load is the mixer's: it reports the outcome after
@@ -4484,7 +4849,8 @@ export class MockEngine {
   addTrack(sessionUid: string, id: string, options: { name?: string; trackType?: string; stemFormat?: string } = {}): void {
     const base = `/sessions/${sessionUid}`;
     const order = this.channelIds(sessionUid).length + 1; // appended to the one shared order (fact 137)
-    const playlist = `pl_${id}_1`;
+    const playlist = this.makePlaylist(sessionUid, id, 1, options.stemFormat ?? 'mono');
+    this.lastVersions.set(`${sessionUid}/${id}`, 1);
     this.addChannel(
       `${base}/tracks/${id}`,
       {
@@ -4529,8 +4895,6 @@ export class MockEngine {
       this.addControl(`${base}/tracks/${id}/controls/solo_safe`, 'solo_safe', { discrete: true, value: on ? 1 : 0, real: on, str: on ? 'true' : 'false', automatable: false });
     }
     this.routeCues(sessionUid, `${base}/tracks/${id}`);
-    this.addNode(`${base}/playlists/${playlist}`, { properties: { uid: playlist, name: 'V1', track_uid: id, version: 1, stem_format: options.stemFormat ?? 'mono', frozen: false, enable_compiled_clips: false } });
-    this.addNode(`${base}/playlists/${playlist}/clips`);
     this.addNode(`${base}/tracks/${id}/midi_output_assignments`);
   }
 
@@ -5213,6 +5577,8 @@ export class MockEngine {
         readOnly: ['uid', 'insert_type', 'plugin_id', 'plugin_name'],
       });
       this.addNode(`${path}/effects/${slot}/controls`);
+      // LUNA has a `meters` folder on every slot, empty until a plugin with meters loads (fact 288).
+      this.addNode(`${path}/effects/${slot}/meters`);
       this.addNode(`${path}/effects/${slot}/commands`, { commands: { preset_browser_increment: () => null, preset_browser_decrement: () => null, preset_browser_toggle: () => null } });
     }
   }
@@ -5984,6 +6350,8 @@ interface MockSubscription {
   wireExcluded: string;
   /** Handlers that subscribed recursively. */
   recursive: Set<EventHandler>;
+  /** LUNA refused it: a plugin meter that did not exist when subscribed, which never delivers (fact 289). */
+  refused?: boolean;
 }
 
 /**
@@ -5994,9 +6362,12 @@ interface MockSubscription {
  * (fact 262). A recursive one never gets what it leaves out.
  */
 function subscriptionWants(sub: MockSubscription, eventPath: string): boolean {
+  if (sub.refused) return false;
   if (!eventMatches(sub.path, eventPath)) return false;
   if (excludedBelow(sub.path, eventPath, sub.wireExcluded)) return false;
-  if (sub.recursive.size === 0 && excludedBelow(sub.path, eventPath, 'meters')) {
+  // A plain subscription on a meters folder is told of meters added and removed, not of their
+  // levels, on both engines (fact 289).
+  if (sub.recursive.size === 0 && (excludedBelow(sub.path, eventPath, 'meters') || sub.path.endsWith('/meters'))) {
     // Non-recursive: LUNA sends it the node's own properties only.
     const rest = eventPath.slice(sub.path.length).split('/').filter((s) => s !== '');
     return rest.length <= 1;
@@ -6040,6 +6411,9 @@ export class MockPort implements Port {
     let sub = this.subscriptions.get(path);
     if (!sub) {
       sub = { path, handlers: new Set(), excluded: new Map(), wireExcluded: '', recursive: new Set() };
+      // LUNA refuses a subscription whose node does not exist; for a plugin's meter that means it
+      // stays silent after the meter appears, until subscribed again (fact 289).
+      if (/\/effects\/[^/]+\/meters\/[^/]+$/.test(path) && !this.engine.has(path)) sub.refused = true;
       this.subscriptions.set(path, sub);
     }
     const created = sub.handlers.size === 0;

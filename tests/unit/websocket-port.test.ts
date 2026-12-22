@@ -38,6 +38,98 @@ describe('WebSocketPort', () => {
     expect(makePort({ url: 'wss://x/luna' }).url).toBe('wss://x/luna');
   });
 
+  describe('scheme (fact 297)', () => {
+    type G = { location?: { protocol?: string } };
+    afterEach(() => {
+      delete (globalThis as G).location;
+    });
+    const onHttps = () => ((globalThis as G).location = { protocol: 'https:' });
+
+    it('uses ws:// on an http: page and wss:// on an https: page', () => {
+      (globalThis as G).location = { protocol: 'http:' };
+      expect(makePort().url).toBe('ws://localhost:4718');
+      onHttps();
+      expect(makePort({ host: '10.0.0.5' }).url).toBe('wss://10.0.0.5:4718');
+      expect(makePort({ url: 'ws://x/luna' }).url).toBe('ws://x/luna');
+    });
+
+    it('secure forces the scheme either way', () => {
+      expect(makePort({ secure: true }).url).toBe('wss://localhost:4718');
+      onHttps();
+      expect(makePort({ secure: false }).url).toBe('ws://localhost:4718');
+    });
+
+    it('falls back to ws:// once when wss:// does not open, staying connecting', async () => {
+      onHttps();
+      const port = makePort();
+      const statuses: PortStatus[] = [];
+      port.onStatus((s) => statuses.push(s));
+      const opening = port.open();
+      expect(FakeSocket.latest.url).toBe('wss://localhost:4718');
+      FakeSocket.latest.drop();
+      expect(FakeSocket.latest.url).toBe('ws://localhost:4718');
+      FakeSocket.latest.open();
+      await opening;
+      expect(port.url).toBe('ws://localhost:4718');
+      expect(statuses).toEqual(['connecting', 'connected']);
+      // Reconnects go to the URL that opened.
+      FakeSocket.latest.drop();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(FakeSocket.latest.url).toBe('ws://localhost:4718');
+    });
+
+    it('falls back when the browser refuses wss:// outright, and after a timeout', async () => {
+      onHttps();
+      class Refusing extends FakeSocket {
+        constructor(url: string) {
+          if (url.startsWith('wss:')) throw new Error('SecurityError');
+          super(url);
+        }
+      }
+      const port = makePort({ WebSocket: Refusing });
+      const opening = port.open();
+      FakeSocket.latest.open();
+      await opening;
+      expect(port.url).toBe('ws://localhost:4718');
+
+      FakeSocket.reset();
+      const slow = makePort();
+      const slowOpening = slow.open();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(FakeSocket.latest.url).toBe('ws://localhost:4718');
+      FakeSocket.latest.open();
+      await slowOpening;
+      expect(slow.connected).toBe(true);
+    });
+
+    it('rejects with NotRunning naming ws:// when neither opens', async () => {
+      onHttps();
+      const port = makePort();
+      const opening = port.open();
+      FakeSocket.latest.refuse();
+      FakeSocket.latest.refuse();
+      await expect(opening).rejects.toBeInstanceOf(NotRunning);
+      await expect(opening).rejects.toMatchObject({ message: expect.stringContaining('ws://localhost:4718') });
+      expect(FakeSocket.instances.map((s) => s.url)).toEqual(['wss://localhost:4718', 'ws://localhost:4718']);
+    });
+
+    it('does not fall back when secure is explicit or once connected', async () => {
+      const port = makePort({ secure: true });
+      const opening = port.open();
+      FakeSocket.latest.drop();
+      await expect(opening).rejects.toBeInstanceOf(NotRunning);
+      expect(FakeSocket.instances).toHaveLength(1);
+
+      onHttps();
+      FakeSocket.reset();
+      const { port: connected } = await openPort();
+      expect(connected.url).toBe('wss://localhost:4718');
+      FakeSocket.latest.drop();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(FakeSocket.latest.url).toBe('wss://localhost:4718');
+    });
+  });
+
   it('opens, reports status, and is connected', async () => {
     const port = makePort();
     const statuses: PortStatus[] = [];

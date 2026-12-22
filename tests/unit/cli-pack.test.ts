@@ -104,6 +104,22 @@ describe('ua-builder pack', () => {
     expect(log).toMatch(/Left out sources, source maps and build configs: .*src.*\(--source-maps keeps the maps\)/);
   });
 
+  it('packs the factory presets folder the manifest names, subfolders included', async () => {
+    const { parent, dir } = await scaffold();
+    mkdirSync(join(dir, 'presets', 'Bass'), { recursive: true });
+    writeFileSync(join(dir, 'presets', 'Init.json'), JSON.stringify({ name: 'Init', data: { a: 1 } }));
+    writeFileSync(join(dir, 'presets', 'Bass', 'Sub.json'), JSON.stringify({ data: 2 }));
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...manifest, presets: 'presets' }, null, 2));
+    const out = join(parent, 'demo.lunaaddon');
+    const { result: code, out: log } = await quietly(() => pack(parseArgs([dir, '--out', out])));
+
+    expect(code, log).toBe(0);
+    const entries = readZip(readFileSync(out));
+    expect(JSON.parse(entries.get('demo/presets/Init.json')!.toString('utf8'))).toEqual({ name: 'Init', data: { a: 1 } });
+    expect(entries.has('demo/presets/Bass/Sub.json')).toBe(true);
+  });
+
   it('keeps source maps with --source-maps', async () => {
     const { parent, dir } = await builtTypeScript();
     const out = join(parent, 'demo.lunaaddon');

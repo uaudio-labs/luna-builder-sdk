@@ -372,7 +372,7 @@ luna-builder-sdk/
 
 The `sdk-luna` Stash repo keeps `LUNA SDK` and the installer tree target that consumes this
 checkout, `sdk/luna/builder/installer`. The StudioLo example Add On, which also consumes it,
-is the `add-ons/studiolo` target in the `add-ons` repo.
+is the `add-ons/luna/studiolo` target in the `add-ons` repo.
 
 ## Risks and dependencies
 

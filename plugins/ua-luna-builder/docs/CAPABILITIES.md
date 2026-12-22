@@ -41,6 +41,8 @@ Everything below is typed in the SDK, and changes are undoable in LUNA unless no
   faders, pans, mutes, solos, record arm, inputs, outputs and sends; meters.
 - **Plugins and presets**: insert, bypass, remove and reorder plugins, set their parameters
   with LUNA's own readouts, search and load presets.
+- **Its own presets**: save the Add On's settings as presets the user names and files in
+  folders, beside factory presets the Add On ships (MANIFEST.md, "Presets").
 - **Automation**: read and write automation lanes and modes.
 - **Clips**: insert, trim, move, split, slip, copy (`seg.copyRange()`), fade, crossfade and
   warp audio clips; draw them as LUNA does, waveforms included ([CLIPS.md](CLIPS.md)).
@@ -113,6 +115,9 @@ does not.
 - **Web MIDI.** LUNA's web view on macOS has none. Use `Luna.MidiInput` and `Luna.SendMidi`,
   which reach the MIDI devices LUNA lists.
 - **Another computer.** A browser page reaches the LUNA running on its own computer only.
+  The exception is an Add On listing `"remote"` in `targets`, which LUNA itself opens on a
+  paired phone, tablet or computer on the same network (MANIFEST.md, "On another device";
+  not in released LUNA builds yet).
 - **More than one session.** LUNA has one session open at a time; creating or opening another
   closes the one that is open.
 - **Taking back an edit.** An Add On cannot remove an undo entry, and LUNA has no command that

@@ -13,8 +13,9 @@
  */
 import type { Client } from '../client/client';
 import { derived, type Prop, type WritableProp } from '../store/prop';
-import { UAError, Unsupported } from '../wire/errors';
+import { Disposed, UAError, Unsupported } from '../wire/errors';
 import { splitPath, type Unsubscribe } from '../wire/port';
+import { lunaUid } from '../wire/uid';
 import { AudioSource, sourceFilePath } from './audio-source';
 import { SourceUsage } from './source-usage';
 import { SessionPackage } from './workspace';
@@ -206,6 +207,19 @@ export interface NewTrackOptions {
   makeNameUnique?: boolean;
   /** Place the new tracks in this folder track. */
   folderUid?: string;
+  /**
+   * The uid for the new track, so an Add On can find the track again in a session it made
+   * earlier. A uuid: 32 hex digits, plain or dashed (8-4-4-4-12), in either case. LUNA keeps it
+   * lowercase without dashes, and so does the track's `id`, so write the constant in that form
+   * to look it up with `session.tracks.byId()` (fact 283).
+   *
+   * Refused before `new_track` is sent: with `count` above 1 (`out_of_range`), as is a uid that
+   * is not a uuid or is the nil uuid; and with `uid_in_use` when a track or bus of the session
+   * already has it (the SDK asks LUNA, not only its own lists), when a track made earlier in the
+   * same batch {@link Session.transaction} has it, or while another `newTrack` call is making a
+   * track with it.
+   */
+  uid?: string;
 }
 
 /**
@@ -769,6 +783,15 @@ export class Session extends Node {
    * 74, 135), so this resolves at once to tracks whose `id` is set and whose props read
    * `undefined` until then. They are the objects `session.tracks` lists after the commit.
    *
+   * With `uid` the track gets that uid (fact 283). {@link NewTrackOptions.uid} lists the uids
+   * the SDK refuses before sending: LUNA would make a second channel under a bus's uid, and a
+   * refusal inside a batch would undo the whole batch. If LUNA still makes the track under
+   * another uid, this rejects `invalid_response`, and that track stays in the session.
+   *
+   * @throws {UAError} `out_of_range` or `uid_in_use` for a `uid` refused as
+   *   {@link NewTrackOptions.uid} says; `invalid_response` when LUNA makes the track under
+   *   another uid; `device.database_error` from LUNA when another client made a track with the
+   *   uid first.
    * @example
    * const [bass] = await session.newTrack({ name: 'Bass', stemFormat: 'mono' });
    * bass.name.value; // 'Bass'
@@ -779,20 +802,80 @@ export class Session extends Node {
    *   const [track] = await session.newTrack({ name: 'Loop', stemFormat: 'stereo' });
    *   await session.insertClip({ trackUid: track.id, sourceUid, startTick: 0, stopTick: Luna.WHOLE_NOTE, sourceStopNs: 2e9 });
    * });
+   *
+   * @example
+   * // One track the Add On finds again whenever it opens the session.
+   * const BACKING_UID = '6f1c2a9e0b7d4e3f8a5c1d2e3f4a5b6c';
+   * await session.ready(); // byId() reads the loaded track list
+   * const backing = session.tracks.byId(BACKING_UID) ?? (await session.newTrack({ name: 'Backing', stemFormat: 'stereo', uid: BACKING_UID }))[0];
    */
   async newTrack(options: NewTrackOptions = {}): Promise<Track[]> {
-    const payload: Record<string, unknown> = { uid: this.uid, name: options.name ?? 'Untitled', track_type: options.trackType ?? 'audio', stem_format: options.stemFormat ?? 'mono' };
-    if (options.count !== undefined) payload['count'] = options.count;
-    if (options.makeNameUnique !== undefined) payload['make_name_unique'] = options.makeNameUnique;
-    if (options.folderUid !== undefined) payload['folder_uid'] = options.folderUid;
-    const uids = replyUids(await this.post('new_track', payload));
-    if (uids.length === 0) throw new UAError('invalid_response', 'new_track answered without a track uid', { path: `${this.path}/new_track` });
-    return this.resolveTracks(uids);
+    // Before ready(): on a closed session it would subscribe to the whole session again.
+    this.assertLive();
+    const where = { path: `${this.path}/new_track` };
+    // Read the options once, before anything is awaited: the caller may change the object meanwhile.
+    const { name, trackType, stemFormat, count, makeNameUnique, folderUid, uid } = options;
+    const payload: Record<string, unknown> = { uid: this.uid, name: name ?? 'Untitled', track_type: trackType ?? 'audio', stem_format: stemFormat ?? 'mono' };
+    if (count !== undefined) payload['count'] = count;
+    if (makeNameUnique !== undefined) payload['make_name_unique'] = makeNameUnique;
+    if (folderUid !== undefined) payload['folder_uid'] = folderUid;
+    const wanted = uid === undefined ? undefined : lunaUid(uid);
+    if (wanted !== undefined) {
+      if (!wanted) throw new UAError('out_of_range', `newTrack(): uid ${JSON.stringify(uid)} is not a uuid (32 hex digits, not all zero)`, where);
+      if ((count ?? 1) > 1) throw new UAError('out_of_range', `newTrack(): a uid names one track, not count ${count}`, where);
+      payload['track_uid'] = wanted;
+      // The in-use check reads the listed tracks and buses, so they must be loaded.
+      await this.ready();
+      // The lists can be behind LUNA (right after a batch commit whose pushes have not landed,
+      // or after a reconnect), so ask LUNA too, without changing what the SDK lists.
+      const [isTrack, isBus] = await Promise.all([this.hasNode(`tracks/${wanted}`), this.hasNode(`buses/${wanted}`)]);
+      if (isTrack || isBus || this.tracks.byId(wanted) || this.buses.byId(wanted) || this.batchTrackUids.has(wanted) || this.trackUidsInFlight.has(wanted)) throw new UAError('uid_in_use', `newTrack(): a track or bus of the session already has uid ${wanted}`, where);
+      // Taken in the same turn as the check, so a call made meanwhile with the uid is refused.
+      this.trackUidsInFlight.add(wanted);
+    }
+    try {
+      const uids = replyUids(await this.post('new_track', payload));
+      if (uids.length === 0) throw new UAError('invalid_response', 'new_track answered without a track uid', where);
+      // LUNA makes a track under its own uid when it cannot use the one asked for (fact 283).
+      if (wanted && uids[0] !== wanted) throw new UAError('invalid_response', `new_track made track ${String(uids[0])}, not uid ${wanted}; that track stays in the session`, where);
+      return await this.resolveTracks(uids);
+    } finally {
+      if (wanted) this.trackUidsInFlight.delete(wanted);
+    }
+  }
+
+  /**
+   * Uids of the tracks made in the open batch transaction (by `newTrack`, from a preset or from
+   * inputs), which LUNA lists only at the commit.
+   */
+  private readonly batchTrackUids = new Set<string>();
+
+  /**
+   * Uids of `newTrack` calls between their in-use check and their end, when the track is
+   * listed (or, in a batch, in {@link batchTrackUids}) or the call failed.
+   */
+  private readonly trackUidsInFlight = new Set<string>();
+
+  /**
+   * True when LUNA has a node at `<session>/<relative>` now, read past the store. A missing one
+   * answers `{}` (fact 10), or `uasrv.invalid_object` on wasm engines from before November 2026;
+   * a track or bus answers its properties. No `propfilter`: a filter naming a property the node
+   * lacks would make a node that is there answer `{}` too.
+   */
+  private async hasNode(relative: string): Promise<boolean> {
+    const reply = await this.wire.get(`${this.path}/${relative}`, { children: false, commands: false, flatvalue: true }).catch((err: unknown) => {
+      if (err instanceof UAError && err.code === 'uasrv.invalid_object') return {};
+      throw err;
+    });
+    return typeof reply === 'object' && reply !== null && Object.keys(reply).length > 0;
   }
 
   /** The tracks `new_track` made: listed and loaded, or handles inside a batch. */
   private async resolveTracks(uids: readonly string[]): Promise<Track[]> {
-    if (this.transactionMode === 'batch') return uids.map((uid) => this.tracks.member(uid));
+    if (this.transactionMode === 'batch') {
+      for (const uid of uids) this.batchTrackUids.add(uid);
+      return uids.map((uid) => this.tracks.member(uid));
+    }
     await settle(() => uids.every((uid) => this.tracks.byId(uid) !== undefined || this.buses.byId(uid) !== undefined), 'new tracks', {
       path: `${this.path}/tracks`,
       refresh: () => Promise.all([this.tracks.reload(), this.buses.reload()]).then(() => undefined),
@@ -1147,6 +1230,7 @@ export class Session extends Node {
       this.post('abort_transaction', { session_uid: this.uid }).catch(() => undefined);
     };
     page.addEventListener?.('pagehide', onPageHide);
+    this.batchTrackUids.clear();
     try {
       const result = await fn();
       open.delete(this.uid);
@@ -1154,11 +1238,22 @@ export class Session extends Node {
       return result;
     } catch (err) {
       open.delete(this.uid);
+      this.discardBatchTracks();
       await this.post('abort_transaction', { session_uid: this.uid }).catch(() => undefined);
       throw err;
     } finally {
+      this.batchTrackUids.clear();
       page.removeEventListener?.('pagehide', onPageHide);
     }
+  }
+
+  /**
+   * Dispose the handles `newTrack` and the other creators gave out in the batch being aborted,
+   * which LUNA will never list: a track made again under one of their uids is a new object.
+   */
+  private discardBatchTracks(): void {
+    for (const uid of this.batchTrackUids) this.tracks.discard(uid);
+    this.batchTrackUids.clear();
   }
 
   /**
@@ -1179,6 +1274,7 @@ export class Session extends Node {
    */
   async abortTransaction(): Promise<boolean> {
     this.client.openTransactions.delete(this.uid);
+    this.discardBatchTracks();
     try {
       await this.post('abort_transaction', { session_uid: this.uid });
       return true;
@@ -1338,9 +1434,103 @@ export class Session extends Node {
     return this.post('new_playlists', { session_uid: this.uid, track_uid: trackUids, context_type: 'main', duplicate: options.duplicate ?? false });
   }
 
-  /** Make a playlist version active on a track. */
+  /**
+   * Make a playlist version active on a track, by its version number. LUNA makes the version
+   * when the track has none with that number (named `V<version>`), and applies the change to
+   * the tracks edit-grouped with it (fact 290). To make one of a track's existing takes
+   * active by its uid, without making one, use {@link setActivePlaylist}.
+   */
   setPlaylist(trackUid: string, version: number): Promise<unknown> {
     return this.post('set_playlists', { session_uid: this.uid, track_uid: [trackUid], version, context_type: 'main' });
+  }
+
+  /**
+   * Make one of a track's existing takes active, by the take's playlist uid, in one undo step.
+   * No take is made, and no other track changes, edit-grouped or not. Resolves once
+   * `track.playlistUid` shows it. A take that is already active resolves without a new undo
+   * entry. Inside a batch {@link transaction} it resolves once LUNA has the command, and
+   * `track.playlistUid` follows at the commit.
+   *
+   * The SDK checks that the take is one of this track's, because LUNA does not: given another
+   * track's take that the other track is not playing, LUNA moves that take onto this track
+   * (fact 290). It checks the session's list of takes, then asks LUNA whose take it is right
+   * before it posts, so a take another client moved away is refused even before that move
+   * reaches this client. The check and the switch are still two steps: a move that lands
+   * between them is undone by the switch, and only LUNA could prevent that. A take or track
+   * made earlier in the same batch is not listed until the commit, so it is refused too: make
+   * it before the batch.
+   *
+   * @throws {UAError} `uasrv.invalid_property` when the session lists no such track, when the
+   * playlist is not one of this track's takes (unknown, another track's, or not listed yet),
+   * when its stem format differs from the track's, or when the track is frozen. The active
+   * take stays as it was.
+   * @throws {Disposed} when `track` is a handle the engine removed, also once a track has been
+   * made again under its uid: look the track up again with `session.tracks.byId()`.
+   *
+   * @example
+   * // List a track's takes, oldest first, and play the first one.
+   * await session.playlists.load();
+   * await session.playlists.membersReady();
+   * const takes = session.playlists.items
+   *   .filter((p) => p.trackUid.value === track.id)
+   *   .sort((a, b) => (a.version.value ?? 0) - (b.version.value ?? 0));
+   * await session.setActivePlaylist(track, takes[0]!);
+   * track.playlistUid.value === takes[0]!.id; // true
+   */
+  async setActivePlaylist(track: Track | string, playlist: Playlist | string): Promise<void> {
+    this.assertLive();
+    const trackUid = typeof track === 'string' ? track : track.id;
+    const playlistUid = typeof playlist === 'string' ? playlist : playlist.id;
+    const where = { path: `${this.path}/set_playlists` };
+    // A disposed handle's props no longer follow LUNA, so neither the already-playing check nor
+    // the settle could trust it: a track deleted and made again under its uid is a new handle.
+    if (typeof track !== 'string' && track.disposed) throw new Disposed('Track', track.path);
+    await Promise.all([this.tracks.load(), this.playlists.load()]);
+    await this.playlists.membersReady();
+    const handle = this.tracks.byId(trackUid);
+    if (!handle || (typeof track !== 'string' && track !== handle)) {
+      throw new UAError('uasrv.invalid_property', `setActivePlaylist(): this session lists no track ${trackUid} (one made in an open batch is listed only at its commit)`, where);
+    }
+    const take = this.playlists.byId(playlistUid);
+    if (take?.trackUid.value !== trackUid) {
+      const why = take ? `it is a take of track ${take.trackUid.value ?? '(none)'}` : 'this session lists no such take (one made in an open batch is listed only at its commit)';
+      throw new UAError('uasrv.invalid_property', `setActivePlaylist(): ${playlistUid} is not a take of track ${trackUid}: ${why}`, where);
+    }
+    const trackPath = handle.path;
+    // The track's playlist_uid alone, read past the store into it by its own path (fact 21). A
+    // `propfilter` read of the track would replace the recursive read the store replays for it
+    // after a reconnect, which would then leave the track's controls unread.
+    const reread = () => this.client.store.load(`${trackPath}/playlist_uid`);
+    const batch = this.transactionMode === 'batch';
+    // Already playing: LUNA would record an undo entry that changes nothing (fact 290). Re-read
+    // first, since the store may not yet hold the take a newPlaylists just made active. In a
+    // batch LUNA's value can be the one before the batch, so the command always goes out.
+    if (!batch) {
+      await reread();
+      if (handle.playlistUid.value === playlistUid) return;
+    }
+    // Last before the post, whose the take is now, read past the store: another client may have
+    // moved it to its own track, and its push may not be in yet. A missing take answers `{}`
+    // (fact 10), or `uasrv.invalid_object` on older wasm engines. Only LUNA can make this check
+    // and the switch one step (fact 290).
+    const owner = await this.wire.get(`${this.path}/playlists/${playlistUid}/track_uid`, { children: false, commands: false, flatvalue: true }).catch((err: unknown) => {
+      if (err instanceof UAError && err.code === 'uasrv.invalid_object') return undefined;
+      throw err;
+    });
+    if (owner !== trackUid) {
+      const why = typeof owner === 'string' ? `it is now a take of track ${owner}` : 'LUNA lists no such take now';
+      throw new UAError('uasrv.invalid_property', `setActivePlaylist(): ${playlistUid} is not a take of track ${trackUid}: ${why}`, where);
+    }
+    // One track as a string, with no version and no context_type: edit groups are left out
+    // and no take is made (fact 290).
+    await this.post('set_playlists', { session_uid: this.uid, track_uid: trackUid, playlist_uid: playlistUid });
+    if (batch) return;
+    await settle(() => handle.playlistUid.value === playlistUid, 'set active playlist', {
+      path: trackPath,
+      disposed: () => handle.disposed,
+      refresh: reread,
+      flush: () => this.client.store.scheduler.flush(),
+    });
   }
 
   /** Add a marker at `tick`. Resolves to the reply (`{ rowid }` on current engines). */
@@ -1783,6 +1973,10 @@ export class Session extends Node {
    */
   async exportMain(options: ExportOptions = {}): Promise<{ render: Render; file: string | undefined }> {
     if (options.range) throw new Unsupported("exportMain(): LUNA's export renders the whole session and ignores a range (fact 252); use session.bounceMain({ range, outputPath })");
+    // The wasm engine has no export_session: it is a command of LUNA's window, not the engine,
+    // and the wasm build has no MP3 encoder (fact 285). Refuse before posting, which would
+    // otherwise fail with uasrv.invalid_object.
+    if (this.client.engine === 'wasm') throw new Unsupported('exportMain(): this engine has no export_session (fact 285); use session.bounceMain({ outputPath }), which writes a WAV');
     const body: Record<string, unknown> = { session_uid: this.uid, realtime: options.realTime === true };
     if (options.name !== undefined) body['bounce_name'] = options.name;
     const reply = (await this.post('export_session', body)) as { render_uid?: string; file?: string } | null;
@@ -1828,7 +2022,8 @@ export class Session extends Node {
 
   /**
    * Apply `range` as the timeline selection for the duration of a render, and hand back a
-   * function that puts the user's selection back. A no-op when no range is given.
+   * function that puts the user's selection back, or clears it when nothing was selected.
+   * A no-op when no range is given.
    */
   private async selectRange(range: { startTick: number; stopTick: number } | undefined): Promise<() => Promise<void>> {
     if (!range) return async () => undefined;
@@ -1840,8 +2035,13 @@ export class Session extends Node {
     const saved = { start: this.context.selectionStart.value, stop: this.context.selectionStop.value };
     await this.context.select({ startTick: Math.round(startTick), stopTick: Math.round(stopTick) });
     return async () => {
-      if (saved.start === null || saved.start === undefined || saved.stop === null || saved.stop === undefined) return;
-      await this.context.select({ startTick: saved.start, stopTick: saved.stop }).catch(() => undefined);
+      const { start, stop } = saved;
+      if (start === undefined || stop === undefined) return; // never read, so there is nothing to put back
+      if (start === null || stop === null) {
+        await Promise.all([this.context.selectionStart.set(start), this.context.selectionStop.set(stop)]).catch(() => undefined);
+        return;
+      }
+      await this.context.select({ startTick: start, stopTick: stop }).catch(() => undefined);
     };
   }
 

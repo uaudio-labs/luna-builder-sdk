@@ -54,6 +54,38 @@ Last path segment: the uid or name the engine addresses this node by.
 
 ## Methods
 
+### addOn()
+
+```ts
+addOn(id): AddOnPresets;
+```
+
+An Add On's own presets (`/presets/add_ons/<id>`, fact 293): JSON data the Add On saves and
+loads, in folders, beside factory presets that come with it (manifest `"presets"`). `id` is
+the manifest id, usually your own; any Add On can reach any id's presets. The same object
+comes back for the same id.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `id` | `string` |
+
+#### Returns
+
+[`AddOnPresets`](AddOnPresets.md)
+
+#### Example
+
+```ts
+const presets = luna.presets.addOn('com.example.my-add-on');
+await presets.watch().ready;
+const saved = await presets.save('Warm', { drive: 3 });
+const { data } = await presets.loadPreset(saved.uid);
+```
+
+***
+
 ### command()
 
 ```ts

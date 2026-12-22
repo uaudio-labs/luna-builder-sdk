@@ -12,6 +12,8 @@ import { Luna } from '@uaudio/luna-builder-sdk';
 const engine = new Luna.MockEngine();
 engine.addSession('abc', { name: 'Demo', tracks: ['Vocal', 'Bass'] });   // LUNA-shaped session
 engine.addPlugin('com.uaudio.uadx.1176', { name: 'UA 1176', categories: ['Compressor'] });
+// A plugin with meters: listed under slot.meters once loaded; engine.setValue('<slot>/meters/gr', 'level', [-6]).
+engine.addPlugin('com.example.gr', { meters: [{ id: 'gr', name: 'Gain Reduction' }] });
 engine.addPackage('pkg1', { name: 'Old Song', lastOpened: 1000 });
 await engine.settled();                            // structural pushes from building the tree
 const luna = await Luna.connect({ port_: engine.port() });
@@ -79,6 +81,10 @@ Make a test prove something:
 - Presets: `engine.addPreset(pluginId, name, { tags })`, `engine.addPresetTagGroup(pluginId,
   group, tags)`, `engine.setAssistantEnabled(true)` (off by default, as when UA Assistant is
   not connected), and `engine.setPresetRecommendations(pluginId, fn)` to script its answer.
+- Add On presets: `engine.addAddOnPresets(id, { factory: [{ name, data, folder }] })` lists
+  the id with its factory presets (load the Add On's own `presets` folder files into it);
+  without it, `luna.presets.addOn(id).listed` is false and commands answer
+  `uasrv.invalid_object`. `engine.uninstallAddOnPresets(id)` keeps the user presets.
 
 Gotchas the mock reproduces on purpose: the writer does not get its own `set` pushed back;
 pushes are asynchronous; a missing path answers `{}`; `set` on a node is

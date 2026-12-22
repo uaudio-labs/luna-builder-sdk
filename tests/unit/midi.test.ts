@@ -183,6 +183,20 @@ describe('Luna.MidiClip', () => {
     expect(calls).toBe(1);
   });
 
+  it('leaves its clip in the playlist, the same object, when disposed', async () => {
+    // A release that forgets a path must not make a collection replace a member still listed.
+    const { engine, luna, clip, midi } = await midiClip([{ rowid: 1, tick: 0, status: NOTE_ON, data1: 60, data2: 100 }]);
+    const session = await luna.session();
+    const playlist = session.playlistFor(session.tracks.byId('Keys')!)!;
+    midi.dispose();
+    engine.addMidiClip('abc', 'Keys', { startTick: 8 * BEAT, stopTick: 12 * BEAT });
+    await engine.settled();
+    await luna.settled();
+    expect(playlist.clips.items).toHaveLength(2);
+    expect(playlist.clips.byId(clip.id)).toBe(clip);
+    expect(clip.disposed).toBe(false);
+  });
+
   it('stops following once disposed', async () => {
     const { engine, clip, midi } = await midiClip([{ rowid: 1, tick: 0, status: NOTE_ON, data1: 60, data2: 100 }]);
     midi.dispose();

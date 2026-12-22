@@ -20,6 +20,8 @@ import { Node } from './node';
 
 export interface PluginManifest {
   manufacturer?: string;
+  /** Who made it, where `manufacturer` is absent (UA's own plugins; fact 291). */
+  author?: string;
   name?: string;
   version?: string;
   plugin_id?: string;
@@ -138,8 +140,18 @@ export class Plugin extends Node {
     this.sdkType = this.prop<PluginSdkType>('sdk_type');
   }
 
+  /**
+   * Who makes it, as LUNA's plugins browser names them (fact 291): the manifest's
+   * `manufacturer`, else its `author`, which is where UA's own plugins say `Universal Audio`.
+   * `undefined` when the manifest has neither.
+   *
+   * @example
+   * await luna.plugins.load();
+   * luna.plugins.byId('uaudio_paradise_guitar_studio')?.manufacturer; // 'Universal Audio'
+   */
   get manufacturer(): string | undefined {
-    return this.manifest.value?.manufacturer;
+    const m = this.manifest.value;
+    return m?.manufacturer !== undefined ? m.manufacturer : m?.author;
   }
 
   /**
@@ -172,7 +184,7 @@ export class Plugins extends Collection<Plugin> {
       return (
         (p.name.value ?? '').toLowerCase().includes(q) ||
         p.id.toLowerCase().includes(q) ||
-        (m?.manufacturer ?? '').toLowerCase().includes(q) ||
+        (p.manufacturer ?? '').toLowerCase().includes(q) ||
         (m?.short_names ?? []).some((s) => s.toLowerCase().includes(q))
       );
     });

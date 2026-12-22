@@ -7,6 +7,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 
 - Connect to LUNA from inside LUNA or from a browser on the same machine with `Luna.connect()`.
 - Reconnect automatically, with a `luna.status` prop to show the connection state.
+- Connect over `wss://` from an `https:` page with no setting, falling back to `ws://`.
 - Run a page on an in-memory engine with no LUNA (`{ engine: 'mock' }` or `?engine=mock`).
 - Tell whether a page runs inside LUNA (`Luna.isEmbeddedInLuna()`) and whether LUNA's UI is
   there (`luna.gui.available()`).
@@ -71,6 +72,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
   (`session.focusedChannel`).
 - List tracks and buses together in LUNA's order, and reorder them.
 - Create and delete tracks and buses; creating one hands back the new track or bus.
+- Create a track under a uid of your own, to find the same track again in a later visit.
 - Folder tracks: create summing or container folders, create tracks inside a folder, move
   tracks and folders between folders, change a folder's mode, and read the hierarchy.
 - Read and set track name, type, colour and record enable.
@@ -114,7 +116,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Copy part of a compiled clip to a new clip, on its lane or another track's, keeping gain and
   time stretch without fades (`seg.copyRange()`).
 - Fades and crossfades on audio clips, with fade shapes and curves.
-- Take lanes: make new playlists and switch the active one.
+- Take lanes: make new playlists and switch the active one, by version or by the take's uid.
 - Select a range across tracks, then duplicate, nudge, move or copy what is selected.
 - Point LUNA's selection at a range of tracks on the timeline (`session.selectTimeline`) and
   select all of it, cut, copy, paste, clear or duplicate it as LUNA's own keys do.
@@ -181,6 +183,7 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Insert plugins on many tracks or buses as one undo step and wait until all have loaded
   (`session.insertPlugins()`).
 - Read and write a plugin's parameters as controls, following undo and redo of a plugin load.
+- Read a plugin's meters, with raw values, following plugin changes (`slot.meters`).
 - Open and close a plugin's window in LUNA, and follow whether it is open.
 - Power an insert on or off, and move or copy one with its state to another slot.
 - Read a plugin's format, and helpers for insert slots and LUNA's own extensions.
@@ -195,6 +198,9 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Make a new track from a track preset, replace a track's preset, and see which preset a track
   has.
 - Mark presets favorites, read their descriptions, and list the plugins a track preset uses.
+- An Add On's own presets: save, load, update, rename, move and delete them, organise them in
+  folders, and export and import them, beside read-only factory presets the Add On ships.
+  An Add On declares them with manifest `presets`: `true`, or its factory presets folder.
 
 ## Markers, tempo, key and chords
 
@@ -286,11 +292,14 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
   `luna.gui.addOns.watch()`), and `addOn.show()` resolving to the page it opened.
 - `show_with_session` windows whose size and open state are saved with each session, and
   app and page Add Ons a session keeps and reopens with.
+- Windows that keep their page's aspect ratio when resized (`keep_aspect_ratio`)
 - Windows of a fixed size (`fixed_size`), pages that keep running while hidden
   (`run_hidden`), and pages unloaded when closed (`unload_on_close`, which new Add Ons
   declare and LUNA now defaults to unless `run_hidden`).
 - Showcase categories (`categories`), checked against `Luna.ADD_ON_CATEGORIES`, with
   `Luna.suggestAddOnCategories()` guessing them from a description.
+- Add Ons that also open in a browser on a paired phone, tablet or computer on the same
+  network (`"remote"` in `targets`), with `Luna.addOnTarget()` reading `'remote'` there.
 - Servers an Add On may reach (`network`), allowed by the user and read back as
   `Luna.AddOn.network` and `Luna.AddOn.networkAllowed`; a page reaches nothing else.
 
@@ -345,5 +354,6 @@ What `@uaudio/luna-builder-sdk` and the `ua-luna-builder` plugin it carries can 
 - Typed API reference, a quickstart, and guides for files, clips, the manifest, the protocol
   and recipes.
 - Example pages for an arrangement view, clip editor, mixer, inserts, presets, track presets,
+  Add On presets,
   sends, automation, ruler, bounce and export, files, folder browsing, import, MIDI input,
   piano roll, SysEx and secrets.

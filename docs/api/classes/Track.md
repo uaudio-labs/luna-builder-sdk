@@ -396,7 +396,7 @@ insert(pluginId, slotOrOptions?): Promise<Effect | undefined>;
 ```
 
 Load a plugin into the first empty effect slot (or a named slot) and resolve to the slot,
-once the plugin has loaded (see [Effect.setPlugin](Effect.md#setplugin) for `wait`, `timeoutMs` and the
+once the plugin has loaded and its parameters are published (see [Effect.setPlugin](Effect.md#setplugin) for `wait`, `timeoutMs` and the
 preset options). `undefined` when there is no empty slot or no slot of that name.
 
 Inside a batch [Session.transaction](Session.md#transaction) it resolves on LUNA's reply without waiting,

@@ -20,6 +20,7 @@
  * slot.pluginName.value;                          // '1176 ...'
  * await slot.setBypassed(true);                   // bypass (IN/OUT, or power where there is none)
  * slot.controls.items.map((c) => c.name.value);   // plugin parameters
+ * slot.meters.get('gain_reduction').value;        // a plugin meter, as the plugin reports it
  * await slot.openEditor();                        // the plugin's window in LUNA
  */
 import type { Client } from '../client/client';
@@ -28,9 +29,21 @@ import { RequestTimeout, UAError, Unsupported } from '../wire/errors';
 import { settle } from './settle';
 import type { Control } from './control';
 import { Controls } from './controls';
+import { Meters } from './meters';
 import { Node } from './node';
 import type { Plugin, PluginQueryOptions, PluginRow } from './plugins';
 import type { Event } from '../wire/port';
+
+/** How long a load's parameters are followed at most, whoever waits for them. */
+const PARAMS_FOLLOW_MS = 30_000;
+
+/** A plugin load whose parameters the slot is following (fact 287). */
+interface ParamsLoad {
+  readonly pluginId: string;
+  /** Resolve once the load has failed, or has loaded with every parameter it added initialized. */
+  wait(timeoutMs: number): Promise<void>;
+  cancel(): void;
+}
 
 /**
  * An insert slot's name, as LUNA writes it in `insert_type` and in the effect's path.
@@ -115,6 +128,8 @@ export class Effect extends Node {
    * not push every parameter change those make (fact 250).
    */
   readonly controls: Controls;
+  /** Made on the first read of {@link meters}. */
+  private metersFolder: Meters | undefined;
 
   /** @internal */
   constructor(
@@ -170,6 +185,9 @@ export class Effect extends Node {
     });
   }
 
+  /** The load whose parameters this slot is following, if any (fact 287). */
+  private paramsLoad: ParamsLoad | undefined;
+
   /**
    * Read the controls again whenever the plugin or its instance changes. An undo of a load
    * leaves the parameters marked initialized for this client, and a redo can rebuild them,
@@ -181,6 +199,41 @@ export class Effect extends Node {
       this.controls.reload().catch(() => undefined);
     });
     this.onDispose(off);
+  }
+
+  /**
+   * The meters of the plugin in this slot, by the engine's meter id, with their raw values: a
+   * plugin meter is the plugin's own number, not LUNA's 0..1 taper (fact 288). Empty for an empty
+   * slot. From its first use the list subscribes to the slot's `meters` folder and so follows the
+   * slot's plugin (a load, swap, clear, undo or redo), which the session's subscription leaves
+   * out (facts 262, 289). To show one meter, follow it as below: only that meter subscribes.
+   * `onAnyChange` with `props: ['level']` subscribes every meter the plugin has (see {@link Meters}).
+   *
+   * @example
+   * // One meter, across a swap, clear or re-insert: rebind when the list changes.
+   * await slot.meters.load();
+   * let meter: Luna.Meter | undefined;
+   * let off: (() => void) | undefined;
+   * const bind = () => {
+   *   if (slot.meters.byId('curnote') === meter) return;
+   *   off?.();
+   *   meter = slot.meters.byId('curnote');
+   *   off = meter?.onChange(draw);
+   *   draw();
+   * };
+   * const stop = slot.meters.onChange(bind);
+   * bind();
+   * function draw() { label.textContent = String(meter?.value ?? ''); }
+   * // later: stop(); off?.();
+   */
+  get meters(): Meters {
+    if (!this.metersFolder) {
+      // Made on first use, as Clip.controls: most slots never show a meter. One made after the
+      // slot was released is released at once, so it subscribes to nothing.
+      this.metersFolder = new Meters(this.client, `${this.path}/meters`);
+      if (this.disposed) this.metersFolder.dispose();
+    }
+    return this.metersFolder;
   }
 
   get isEmpty(): boolean {
@@ -214,7 +267,7 @@ export class Effect extends Node {
 
   /**
    * Load a plugin into this slot (replacing any current one) and resolve once it has
-   * loaded. `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
+   * loaded and its parameters are published: {@link params} lists them all (fact 287). `set_inserts` answers `null` whether or not the plugin exists (fact 86), so the
    * slot is the proof: an unknown or unusable plugin rejects with the slot's
    * `plugin_error` as the code (for example `mixer.missing_plug-in`, or
    * `mixer.audio_unit_channel_format_mismatch` for a stereo-only plugin on a mono track), and
@@ -272,17 +325,23 @@ export class Effect extends Node {
     // from the one before it.
     if (waiting && this.pluginId.value === undefined) await this.client.store.load(this.path, { children: false, commands: false, flatvalue: true }).catch(() => undefined);
     const outcome = waiting && this.pluginId.value !== pluginId ? this.watchLoad(pluginId) : undefined;
+    // Follow the parameters this load adds, waiting or not, so a later waitForPlugin() (after
+    // a batch's commit) can wait for them too. Re-sending the plugin already there loads nothing.
+    const params = pluginId && this.pluginId.value !== pluginId ? this.followParams(pluginId) : undefined;
     let reply: unknown;
     try {
       reply = await this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [insert] });
     } catch (err) {
       outcome?.cancel();
+      params?.cancel();
       throw err;
     }
     if (!waiting) return reply;
     let error: string | null;
     if (outcome) {
+      const started = Date.now();
       error = await outcome.result(options.timeoutMs ?? 10_000);
+      if (!error && params) await params.wait(Math.max(0, (options.timeoutMs ?? 10_000) - (Date.now() - started)));
     } else {
       // The same plugin again: LUNA leaves the slot as it is, so its state is the answer.
       await this.waitForPlugin(options.timeoutMs, pluginId);
@@ -416,19 +475,128 @@ export class Effect extends Node {
 
   /** Remove the plugin from this slot. */
   clear(): Promise<unknown> {
+    this.paramsLoad?.cancel();
     return this.wire.post(`/sessions/${this.sessionUid}/set_inserts`, { session_uid: this.sessionUid, channel_uid: this.channelUid, inserts: [{ insert_type: this.id, plugin_id: '' }] });
   }
 
   /**
+   * Follow the parameters of a load about to be sent: the control nodes the engine adds to
+   * this slot from now on. The engine adds them uninitialized and initializes them one by one
+   * after it reports the instance id (fact 287), so the load is ready once it has a new
+   * instance id and every control it added is `initialized`, or once it reports a
+   * `plugin_error`. Parameters left from an earlier plugin (fact 86) are not added, so they
+   * are not waited for; a load that adds none is ready on its instance id. Replaces a load
+   * still being followed, and stops by itself after `PARAMS_FOLLOW_MS`.
+   */
+  private followParams(pluginId: string): ParamsLoad {
+    this.paramsLoad?.cancel();
+    const slotPrefix = `${this.path}/`;
+    const controlsPrefix = `${this.path}/controls/`;
+    const instanceBefore = this.instanceId.value ?? null;
+    const added = new Map<string, boolean>();   // control id -> initialized
+    const waiters = new Set<() => void>();
+    let failed = false;
+    let finished = false;
+    let scheduled = false;
+    const initializedIn = (data: unknown): boolean => {
+      if (!data || typeof data !== 'object') return false;
+      const props = ((data as { properties?: unknown }).properties ?? data) as Record<string, unknown>;
+      return props['initialized'] === true;
+    };
+    const ready = (): boolean => {
+      if (failed) return true;
+      if (this.pluginId.value !== pluginId) return false;
+      const instance = this.instanceId.value ?? null;
+      if (instance === null || instance === instanceBefore) return false;
+      for (const initialized of added.values()) if (!initialized) return false;
+      return true;
+    };
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(lifetime);
+      for (const off of offs) off();
+      if (this.paramsLoad === load) this.paramsLoad = undefined;
+      for (const wake of waiters) wake();
+      waiters.clear();
+    };
+    const check = (): void => {
+      if (finished || scheduled) return;
+      scheduled = true;
+      // Let the pushes of the same turn land first: the last parameter can arrive with the
+      // instance id.
+      setTimeout(() => {
+        scheduled = false;
+        if (!finished && ready()) finish();
+      }, 0);
+    };
+    const offEvent = this.client.store.onEvent((e: Event) => {
+      if (!e.path.startsWith(slotPrefix)) return;
+      if (e.path.startsWith(controlsPrefix)) {
+        const rest = e.path.slice(controlsPrefix.length);
+        const slash = rest.indexOf('/');
+        if (slash < 0) {
+          if (e.operation === 'added') added.set(rest, initializedIn(e.data));
+          else if (e.operation === 'removed') added.delete(rest);
+        } else if (!e.operation && rest.slice(slash + 1) === 'initialized') {
+          const id = rest.slice(0, slash);
+          if (added.has(id)) added.set(id, e.data === true);
+        }
+      } else if (!e.operation && e.path === `${slotPrefix}plugin_error` && typeof e.data === 'string' && e.data !== '') {
+        failed = true;
+      }
+      check();
+    });
+    // Hold the controls' pushes for the load even where nothing else watches the slot.
+    const watch = this.client.store.watch(`${this.path}/controls`, { recursive: true, load: false });
+    const offs = [offEvent, watch.release, this.pluginId.onChange(check), this.instanceId.onChange(check), this.onDispose(finish)];
+    const lifetime = setTimeout(finish, PARAMS_FOLLOW_MS);
+    const load: ParamsLoad = {
+      pluginId,
+      wait: (timeoutMs) =>
+        finished
+          ? Promise.resolve()
+          : new Promise<void>((resolve, reject) => {
+              const wake = (): void => {
+                clearTimeout(timer);
+                resolve();
+              };
+              const timer = setTimeout(() => {
+                waiters.delete(wake);
+                reject(new RequestTimeout('set_inserts', this.path, timeoutMs));
+              }, timeoutMs);
+              waiters.add(wake);
+              check();
+            }),
+      cancel: finish,
+    };
+    this.paramsLoad = load;
+    return load;
+  }
+
+  /**
    * Resolve once the slot holds a loaded plugin (it has an instance id) or reports a
-   * `plugin_error` (fact 86). With `pluginId`, wait for that plugin rather than whatever
-   * the slot held before. Rejects with {@link RequestTimeout} after `timeoutMs`.
+   * `plugin_error` (fact 86). For a load this client sent ({@link setPlugin}, waiting or not),
+   * it also waits for the plugin's parameters, which the engine publishes after the instance id
+   * (fact 287): {@link params} lists them all once this resolves. With `pluginId`, wait for that
+   * plugin rather than whatever the slot held before. Rejects with {@link RequestTimeout} after
+   * `timeoutMs`.
    *
    * @example
    * await slot.waitForPlugin();
    * if (slot.pluginError.value) show(slot.pluginError.value);
    */
-  waitForPlugin(timeoutMs = 10_000, pluginId?: string): Promise<void> {
+  async waitForPlugin(timeoutMs = 10_000, pluginId?: string): Promise<void> {
+    const started = Date.now();
+    await this.waitForLoad(timeoutMs, pluginId);
+    const params = this.paramsLoad;
+    if (params && (pluginId === undefined || params.pluginId === pluginId) && this.pluginId.value === params.pluginId) {
+      await params.wait(Math.max(0, timeoutMs - (Date.now() - started)));
+    }
+  }
+
+  /** {@link waitForPlugin} without the parameters: the instance id or a `plugin_error`. */
+  private waitForLoad(timeoutMs: number, pluginId?: string): Promise<void> {
     const done = () => {
       if (pluginId !== undefined && this.pluginId.value !== pluginId) return false;
       return this.loaded.value === true || Boolean(this.pluginError.value);
@@ -673,6 +841,7 @@ export class Effect extends Node {
 
   protected override release(): void {
     this.controls.dispose();
+    this.metersFolder?.dispose();
   }
 }
 

@@ -17,6 +17,7 @@ import { Cell, derived, listOf, writable, type List, type Prop, type WritablePro
 import { UAError } from '../wire/errors';
 import type { Unsubscribe } from '../wire/port';
 import { Node } from './node';
+import { AddOnPresets } from './add-on-presets';
 
 export interface PresetRow {
   uid: string;
@@ -124,10 +125,32 @@ export interface PresetRecommendation {
 
 export class Presets extends Node {
   private instrumentList: Promise<InstrumentSource[]> | undefined;
+  private readonly addOns = new Map<string, AddOnPresets>();
 
   /** @internal */
   constructor(client: Client) {
     super(client, '/presets');
+  }
+
+  /**
+   * An Add On's own presets (`/presets/add_ons/<id>`, fact 293): JSON data the Add On saves and
+   * loads, in folders, beside factory presets that come with it (manifest `"presets"`). `id` is
+   * the manifest id, usually your own; any Add On can reach any id's presets. The same object
+   * comes back for the same id.
+   *
+   * @example
+   * const presets = luna.presets.addOn('com.example.my-add-on');
+   * await presets.watch().ready;
+   * const saved = await presets.save('Warm', { drive: 3 });
+   * const { data } = await presets.loadPreset(saved.uid);
+   */
+  addOn(id: string): AddOnPresets {
+    let presets = this.addOns.get(id);
+    if (!presets) {
+      presets = new AddOnPresets(this.client, id);
+      this.addOns.set(id, presets);
+    }
+    return presets;
   }
 
   /**

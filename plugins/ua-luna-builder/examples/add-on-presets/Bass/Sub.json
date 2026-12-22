@@ -1,0 +1,1 @@
+{ "name": "Sub", "data": { "wave": "sine", "cutoff": 400, "resonance": 0.7, "attack": 0.005, "release": 0.2, "gain": 0.7 } }

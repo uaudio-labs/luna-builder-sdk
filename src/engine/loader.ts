@@ -80,6 +80,15 @@ export interface BootOptions {
    * `<meta name="luna-engine-store">`.
    */
   store?: string;
+  /**
+   * The plug-ins the engine loads, by plug-in id (`uaudio_polymax`): exactly these, `[]` for
+   * none, with `'@default'` standing for the engine's default set. Each loaded plug-in costs
+   * memory in every engine thread; one not loaded is missing for the page's lifetime
+   * (`mixer.missing_plug-in` on insert). An id the engine lacks is ignored. Default: the engine's
+   * default set, which leaves out some of the plug-ins it carries. An ejected page names them in
+   * `<meta name="luna-engine-plugins">`, from its Add Ons' `requires_plugins`.
+   */
+  plugins?: string[];
   /** Ask the server for a DWARF-stripped `.wasm` (`?strip=1`, honoured by the engine's own serve scripts). */
   strip?: boolean;
   /** Engine stdout/stderr. Default: `console.debug` / `console.warn`. */
@@ -390,6 +399,7 @@ async function doBoot(options: BootOptions): Promise<WasmEngine> {
       locateFile: (path: string, prefix: string) => `${prefix || engineUrl}${path}${options.strip && path.endsWith('.wasm') ? '?strip=1' : ''}`,
       UAPersistDisabled: options.persist === false,
       ...(options.store !== undefined ? { UAPersistStore: options.store } : {}),
+      ...(options.plugins !== undefined ? { UAPlugins: [...options.plugins] } : {}),
       UAPersistLog: (t: string) => log(`persist ${t}`, 'out'),
     });
     engine = new WasmEngine(module, engineUrl);

@@ -40,7 +40,8 @@ get storage(): SecretStorage;
 ```
 
 `'keychain'` inside a LUNA that stores secrets; `'memory'` elsewhere, where values last
-only until the page reloads. Tell the user when it is `'memory'`.
+only until the page reloads. Tell the user when it is `'memory'`. `'none'` on a page
+LUNA opened on another device, where get, set and delete reject with `Luna.Unsupported`.
 
 ##### Example
 

@@ -25,7 +25,8 @@ const luna = await Luna.connect();               // inside LUNA (?port= on the U
 const luna = await Luna.connect({ engine: 'mock', setup: (e) => e.addSession('s', { tracks: ['Vox'] }) }); // no engine (or ?engine=mock)
 ```
 
-Throws `Luna.NotRunning` if nothing answers; afterwards it reconnects by itself. `luna.status`
+Throws `Luna.NotRunning` if nothing answers; afterwards it reconnects by itself. An `https:` page
+tries `wss://` first and `ws://` if that does not open; `{ secure: true | false }` picks one. `luna.status`
 is a Prop (`connecting | connected | disconnected | closed`); `luna.engine` names the engine.
 
 Inside LUNA, every key the page does not `preventDefault()` goes on to LUNA's own shortcuts. Bind the standard
@@ -154,7 +155,7 @@ await c.trim(a, b); await c.move(b); await c.split(a); await c.slip(10e6); await
 await c.setFadeIn(Luna.QUARTER_NOTE, { shape: 'equal_power' }); await c.crossfade(next, Luna.EIGHTH_NOTE); await c.addNote(60, 0, Luna.QUARTER_NOTE);
 await c.addNotes([60, 64, 67].map((pitch) => ({ pitch, tick: 0, lengthTicks: Luna.QUARTER_NOTE })));  // one undo step
 const ov = await session.sources.byId(c.sourceUid.value).overview({ index: 0, count: 1024 });   // min/max floats -1..1, one page
-await session.newPlaylists([track.id], { duplicate: true }); await session.setPlaylist(track.id, 2);
+const first = track.playlistUid.value; await session.newPlaylists([track.id], { duplicate: true }); await session.setActivePlaylist(track, first);   // the new take plays until you switch back by uid (setPlaylist goes by version)
 ```
 
 Clips can overlap, and the higher layer plays: draw a lane from its compiled clips, which resolve that, with their fades as `seg.fadeIn`/`seg.fadeOut` in ticks (fact 116). A stretched clip draws LUNA's render (fact 73):
@@ -180,7 +181,7 @@ for (const seg of pl.compiledClips.inOrder()) {             // non-overlapping, 
 await luna.plugins.load();
 const comp = luna.plugins.find('1176')[0];          // or byCategory('Compressor')
 const slot = await track.insert(comp.id);           // first empty slot; resolves once loaded, rejects with plugin_error (fact 86); in a batch transaction it does not wait: use session.insertPlugins([{ channel, pluginId }]) for many in one undo step
-slot.loaded.value; slot.params; await slot.setBypassed(true); // parameters are Controls, touched on write; bypass is setBypassed (or setIn), not `enabled`
+slot.loaded.value; slot.params; await slot.meters.load(); slot.meters.items[0]?.value; await slot.setBypassed(true); // parameters are Controls, touched on write; bypass is setBypassed (or setIn), not `enabled`
 const sel = luna.presets.selection(slot.pluginId.value); await sel.ready();   // preset picker; sel.groups = tag chips by group (fact 120)
 await sel.search.set('warm'); await sel.toggleTag('Clean'); await sel.settled(); // filters names + tags, debounced, stale replies dropped
 sel.presets.items; sel.recommendations.items;  // UA Assistant's picks for the text, within the tags: need luna.assistant.enabled and the plugin inserted after it connected (fact 121)
@@ -297,4 +298,4 @@ bundle there. No WebSocket auth. Files differ most ([FILES.md](FILES.md)); so do
 
 ## 16. Units, in one line
 
-Ticks (96e9 per beat) on the timeline, nanoseconds in source files, seconds for lyrics, 0..1 meters, packed ARGB colors. The SDK converts nothing.
+Ticks (96e9 per beat) on the timeline, nanoseconds in source files, seconds for lyrics, 0..1 track and bus meters (a plugin's meters are its own numbers), packed ARGB colors. The SDK converts nothing.

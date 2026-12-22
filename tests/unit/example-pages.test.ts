@@ -256,6 +256,37 @@ describe('examples/inserts.html', () => {
     page.close();
   });
 
+  it("lists a plugin's meters with their raw values and follows them (facts 288-289)", async () => {
+    const engine = engineWithSession(['Vocal']);
+    engine.addPlugin('com.example.tuner', { name: 'Tuner', meters: [{ id: 'devcents', name: 'Dev_cents' }, { id: 'curnote', name: 'CurNote' }] });
+    const page = await loadExamplePage('inserts.html', engine);
+    await page.waitFor(() => page.all('#plugin option').length > 0, 'the plugin list');
+    (page.all('#add')[0] as HTMLButtonElement).click();
+    await page.waitFor(() => page.all('.slot .meter').length === 2, 'the meter rows');
+    expect(page.all('.slot .meter .label').map((l) => l.textContent)).toEqual(['Dev_cents', 'CurNote']);
+    const meter = '/sessions/abc/tracks/Vocal/effects/effect_0/meters/devcents';
+    engine.setValue(meter, 'level', [-12.5]);
+    await page.waitFor(() => page.all('.slot .meter .value')[0]?.textContent === '-12.5', 'the pushed raw value');
+    engine.setValue('/sessions/abc/tracks/Vocal/effects/effect_0/meters/curnote', 'level', [45]);
+    await page.waitFor(() => page.all('.slot .meter .value')[1]?.textContent === '45', 'a value above 1');
+    page.close();
+  });
+
+  it('subscribes each meter of a plug-in already loaded once, and never twice', async () => {
+    const engine = engineWithSession(['Vocal']);
+    engine.addPlugin('com.example.tuner', { name: 'Tuner', meters: [{ id: 'devcents' }, { id: 'curnote' }, { id: 'status' }] });
+    await engine.port().post('/sessions/abc/set_inserts', { session_uid: 'abc', channel_uid: 'Vocal', inserts: [{ insert_type: 'effect_0', plugin_id: 'com.example.tuner' }] });
+    await engine.settled();
+    const page = await loadExamplePage('inserts.html', engine);
+    await page.waitFor(() => page.all('.slot .meter').length === 3, 'the meter rows');
+    await engine.settled();
+    const under = '/sessions/abc/tracks/Vocal/effects/effect_0/meters/';
+    const count = (verb: string) => engine.requests.filter((r) => r.verb === verb && r.path.replace(/\?.*/, '').startsWith(under)).length;
+    // The page listens once the list is read, so the read does not make each subscription again.
+    expect([count('subscribe'), count('unsubscribe')]).toEqual([3, 0]);
+    page.close();
+  });
+
   describe('plugin selection (fact 127)', () => {
     function engineWithPlugins() {
       const engine = engineWithSession(['Vocal']); // a mono track
@@ -338,6 +369,82 @@ describe('examples/inserts.html', () => {
       await page.waitFor(() => options(page, 'plugin').length === 2, 'the catalog EQs');
       page.close();
     });
+  });
+});
+
+describe('examples/plugins.html', () => {
+  function engineWithPlugins() {
+    const engine = engineWithSession(['Vocal']);
+    engine.addPlugin('com.uaudio.uadx.1176', { name: 'UA 1176', manufacturer: 'Universal Audio', categories: ['Compressors & Limiters'] });
+    engine.addPlugin('uaudio_pultec', { name: 'Pultec EQP-1A', manufacturer: 'Universal Audio', categories: ['Equalization'] });
+    engine.addPlugin('com.appl.au.aufx_bpas', { name: 'AUBandpass', manufacturer: 'Apple', categories: ['Equalization', 'Filter'] });
+    // UA's own plugins name their maker in `author` (fact 291); a plugin can name none.
+    engine.addPlugin('uaudio_shape', { name: 'Shape', author: 'Universal Audio', categories: ['Synthesizer'] });
+    engine.addPlugin('example_gain', { name: 'Example Gain', author: '' });
+    return engine;
+  }
+  const cells = (page: Awaited<ReturnType<typeof loadExamplePage>>) =>
+    page.all('#rows tr').map((tr) => [...tr.querySelectorAll('td')].map((td) => td.textContent));
+  const search = (page: Awaited<ReturnType<typeof loadExamplePage>>, text: string) => {
+    const el = page.document.getElementById('search') as HTMLInputElement;
+    el.value = text;
+    el.dispatchEvent(new page.window.Event('input'));
+  };
+
+  it('lists manufacturer, name, category and plugin id, sorted by manufacturer then name, no manufacturer last', async () => {
+    const page = await loadExamplePage('plugins.html', engineWithPlugins());
+    await page.waitFor(() => page.all('#rows tr').length === 5, 'five plugin rows');
+    expect(cells(page)).toEqual([
+      ['Apple', 'AUBandpass', 'Equalization, Filter', 'com.appl.au.aufx_bpas'],
+      ['Universal Audio', 'Pultec EQP-1A', 'Equalization', 'uaudio_pultec'],
+      ['Universal Audio', 'Shape', 'Synthesizer', 'uaudio_shape'],
+      ['Universal Audio', 'UA 1176', 'Compressors & Limiters', 'com.uaudio.uadx.1176'],
+      ['', 'Example Gain', '', 'example_gain'],
+    ]);
+    expect(page.text('#count')).toBe('5 plugins');
+    page.close();
+  });
+
+  it('filters on every column, each word matching somewhere', async () => {
+    const page = await loadExamplePage('plugins.html', engineWithPlugins());
+    await page.waitFor(() => page.all('#rows tr').length === 5, 'five plugin rows');
+
+    search(page, 'equal');                          // category
+    expect(cells(page).map((r) => r[1])).toEqual(['AUBandpass', 'Pultec EQP-1A']);
+    search(page, 'universal EQ');                   // manufacturer + category
+    expect(cells(page).map((r) => r[1])).toEqual(['Pultec EQP-1A']);
+    search(page, 'universal synth');                // a manufacturer from the manifest's author
+    expect(cells(page).map((r) => r[1])).toEqual(['Shape']);
+    search(page, 'uadx.1176');                      // plugin id
+    expect(cells(page).map((r) => r[1])).toEqual(['UA 1176']);
+    search(page, 'nothing like this');
+    expect(page.all('#rows tr')).toHaveLength(0);
+    expect(page.text('#empty')).toBe('No plugin matches.');
+    expect(page.text('#count')).toBe('0 of 5');
+    page.close();
+  });
+
+  it('hides plugins that are not installed unless asked, and follows a rescan', async () => {
+    const engine = engineWithPlugins();
+    engine.setValue('/plugins/uaudio_pultec', 'installed', false);
+    const page = await loadExamplePage('plugins.html', engine);
+    await page.waitFor(() => page.all('#rows tr').length === 4, 'the installed plugins');
+    expect(cells(page).map((r) => r[1])).not.toContain('Pultec EQP-1A');
+
+    const installed = page.document.getElementById('installed') as HTMLInputElement;
+    installed.checked = false;
+    installed.dispatchEvent(new page.window.Event('change'));
+    expect(page.all('#rows tr.not-installed').map((tr) => tr.querySelector('.name')?.textContent)).toEqual(['Pultec EQP-1A']);
+
+    engine.addPlugin('com.fab.vst3.pro_q', { name: 'Pro-Q 4', manufacturer: 'FabFilter', categories: ['Equalization'] });
+    await page.waitFor(() => page.all('#rows tr').length === 6, 'the rescanned plugin');
+    // Never shown before LUNA has given its properties: no row is a bare id.
+    expect(cells(page).map((r) => r[1])).not.toContain('com.fab.vst3.pro_q');
+    expect(cells(page)[1]).toEqual(['FabFilter', 'Pro-Q 4', 'Equalization', 'com.fab.vst3.pro_q']);
+
+    engine.setValue('/plugins/uaudio_pultec', 'installed', true);
+    await page.waitFor(() => page.all('#rows tr.not-installed').length === 0, 'the plugin installed');
+    page.close();
   });
 });
 
@@ -490,8 +597,10 @@ describe('examples/sends.html', () => {
     const menu = page.all('#sends tr')[0]!.querySelector('select') as HTMLSelectElement;
     menu.value = 'master_abc';
     menu.dispatchEvent(new page.window.Event('change'));
-    await page.waitFor(() => page.text('#status').includes('1 of 8 sends routed'), 'the send to route');
-    expect(page.all('#sends .dest')[0]?.textContent).toBe('Main Output');
+    // Wait on the row, not #status: the routed count and run()'s "route: done" both write
+    // #status, in either order, so the count can be overwritten before a poll sees it.
+    await page.waitFor(() => page.all('#sends .dest')[0]?.textContent === 'Main Output', 'the send to route');
+    expect(page.all('#sends .dest').filter((d) => d.textContent !== '—')).toHaveLength(1);
     page.close();
   });
 });
@@ -2236,6 +2345,152 @@ describe('examples/midi-input.html', () => {
     engine.addMidiDevice('Out Only', { input: false });
     const page = await loadExamplePage('midi-input.html', engine);
     await page.waitFor(() => page.text('#status').includes('no MIDI input devices'), 'the message');
+    page.close();
+  });
+});
+
+describe('examples/add-on-presets.html', () => {
+  const ID = 'com.uaudio.builder.add-on-presets';
+  const logText = (page: Awaited<ReturnType<typeof loadExamplePage>>) => (page.document.querySelector('#log') as HTMLTextAreaElement).value;
+
+  /** The mock as LUNA sets it up for the examples: the factory presets are the files the page ships with. */
+  async function withFactoryPresets() {
+    const { readdirSync, readFileSync, statSync } = await import('node:fs');
+    const { join, relative, sep } = await import('node:path');
+    const root = join(process.cwd(), 'examples', 'add-on-presets');
+    const factory: { name: string; data: unknown; folder: string }[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) walk(path);
+        else if (name.endsWith('.json')) {
+          const file = JSON.parse(readFileSync(path, 'utf8')) as { name?: string; data: unknown };
+          factory.push({ name: file.name ?? name.slice(0, -5), data: file.data, folder: relative(root, dir).split(sep).join('/') });
+        }
+      }
+    };
+    walk(root);
+    const engine = engineWithSession();
+    engine.addAddOnPresets(ID, { name: 'Add On Presets (Builder)', factory });
+    return engine;
+  }
+
+  async function opened(engine: Luna.MockEngine, search = '') {
+    const page = await loadExamplePage('add-on-presets.html', engine, { search });
+    await page.waitFor(() => page.text('#status').startsWith('Connected') || page.text('#status').includes('no presets'), 'the page to connect');
+    return page;
+  }
+
+  const input = (page: Awaited<ReturnType<typeof loadExamplePage>>, id: string) => page.document.querySelector(`#${id}`) as HTMLInputElement;
+  const click = (page: Awaited<ReturnType<typeof loadExamplePage>>, id: string) => (page.document.querySelector(`#${id}`) as HTMLButtonElement).click();
+  const presetRow = (page: Awaited<ReturnType<typeof loadExamplePage>>, name: string) => page.all('#list .preset').find((li) => li.textContent === name) as HTMLElement | undefined;
+
+  it('lists the factory presets in their folders and loads one into the settings, read-only', async () => {
+    const page = await opened(await withFactoryPresets());
+    expect(page.text('#status')).toContain('5 factory, 0 of yours');
+    expect(page.all('#list .folder').map((f) => f.textContent)).toEqual(['▸ Bass', '▸ Leads']);
+    expect(page.all('#list .preset.factory').map((li) => li.textContent).sort()).toEqual(['Bright', 'Init', 'Pluck', 'Sub', 'Warm Pad']);
+    presetRow(page, 'Sub')!.click();
+    await page.waitFor(() => page.text('#current') === 'Bass/Sub (factory)', 'the preset to load');
+    expect(input(page, 'wave').value).toBe('sine');
+    expect(input(page, 'cutoff').value).toBe('400');
+    expect((page.document.querySelector('#save') as HTMLButtonElement).disabled).toBe(true);
+    expect((page.document.querySelector('#delete') as HTMLButtonElement).disabled).toBe(true);
+    page.close();
+  });
+
+  it('saves a new preset, updates it, numbers a repeated name, and moves and deletes it', async () => {
+    const engine = await withFactoryPresets();
+    const page = await opened(engine);
+    presetRow(page, 'Init')!.click();
+    await page.waitFor(() => page.text('#current') === 'Init (factory)', 'Init to load');
+    input(page, 'name').value = 'Mine';
+    input(page, 'cutoff').value = '2000';
+    input(page, 'cutoff').dispatchEvent(new Event('input'));
+    expect(page.document.querySelector('#current')!.classList.contains('dirty')).toBe(true);
+    click(page, 'save-as');
+    await page.waitFor(() => page.text('#current') === 'Mine', 'the save');
+    await page.waitFor(() => presetRow(page, 'Mine') !== undefined, 'the new preset in the list');
+    expect(page.document.querySelector('#current')!.classList.contains('dirty')).toBe(false);
+
+    input(page, 'gain').value = '0.9';
+    input(page, 'gain').dispatchEvent(new Event('input'));
+    click(page, 'save');
+    await page.waitFor(() => logText(page).includes('save: Mine, version 2'), 'the update');
+
+    click(page, 'save-as');
+    await page.waitFor(() => logText(page).includes('save as: Mine 1'), 'a second save with the same name');
+
+    input(page, 'folder-name').value = 'Live';
+    click(page, 'new-folder');
+    await page.waitFor(() => (page.document.querySelector('#folder') as HTMLSelectElement).value === 'Live', 'the new folder');
+    click(page, 'move');
+    await page.waitFor(() => page.text('#current') === 'Live/Mine 1', 'the move');
+    await page.waitFor(() => page.all('#list .folder').some((f) => f.textContent === '▸ Live'), 'the folder in the list');
+    click(page, 'delete');
+    await page.waitFor(() => logText(page).includes('delete: Mine 1'), 'the delete');
+    await page.waitFor(() => presetRow(page, 'Mine 1') === undefined, 'the deleted preset to leave the list');
+    expect(page.text('#current')).toBe('none loaded');
+
+    // What was saved is what loads back.
+    presetRow(page, 'Mine')!.click();
+    await page.waitFor(() => logText(page).includes('load: Mine, saved by 0.1.0'), 'Mine to load');
+    expect(input(page, 'cutoff').value).toBe('2000');
+    expect(input(page, 'gain').value).toBe('0.9');
+    page.close();
+  });
+
+  it('follows presets another client saves and deletes', async () => {
+    const engine = await withFactoryPresets();
+    const page = await opened(engine);
+    const other = await Luna.connect({ port_: engine.port() });
+    const saved = await other.presets.addOn(ID).save('From elsewhere', { wave: 'square' });
+    await page.waitFor(() => presetRow(page, 'From elsewhere') !== undefined, 'the other client\'s preset');
+    await other.presets.addOn(ID).delete(saved.uid);
+    await page.waitFor(() => presetRow(page, 'From elsewhere') === undefined, 'the other client\'s delete');
+    page.close();
+  });
+
+  it('exports the user\'s presets and imports them into a folder', async () => {
+    const page = await opened(await withFactoryPresets());
+    const file = { text: async () => JSON.stringify({ presets: [{ name: 'Shared', data: { wave: 'triangle' } }, { name: 'Shared', data: { wave: 'sine' } }] }) };
+    const picker = input(page, 'import');
+    Object.defineProperty(picker, 'files', { value: [file], configurable: true });
+    picker.dispatchEvent(new Event('change'));
+    await page.waitFor(() => logText(page).includes('import: 2 preset(s): Shared, Shared 1'), 'the import');
+    click(page, 'export');
+    await page.waitFor(() => logText(page).includes('export: 2 preset(s)'), 'the export');
+    page.close();
+  });
+
+  it('uses its own Add On id when LUNA opened it', async () => {
+    const engine = await withFactoryPresets();
+    engine.addAddOnPresets('com.example.demo', { factory: [{ name: 'Demo Only', data: { wave: 'sine' } }] });
+    const inst = engine.openAddOnInstance('com.example.demo');
+    await engine.settled();
+    // thisInstance() reads add_on_inst from the URL; the SDK runs in the test's own window.
+    window.history.replaceState(null, '', `?add_on_inst=${inst}`);
+    try {
+      const page = await opened(engine);
+      expect(page.text('#status')).toContain('Presets for com.example.demo: 1 factory');
+      expect(page.all('#list .preset').map((li) => li.textContent)).toEqual(['Demo Only']);
+      page.close();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('says when LUNA has no Add On presets at all', async () => {
+    const engine = engineWithSession();
+    engine.removeNode('/presets/add_ons');
+    const page = await loadExamplePage('add-on-presets.html', engine);
+    await page.waitFor(() => page.text('#status').includes('newer LUNA'), 'the older-LUNA message');
+    page.close();
+  });
+
+  it('says so when LUNA lists no presets for the id', async () => {
+    const page = await opened(engineWithSession(), '?id=com.example.nobody');
+    expect(page.text('#status')).toContain('LUNA lists no presets for com.example.nobody');
     page.close();
   });
 });
